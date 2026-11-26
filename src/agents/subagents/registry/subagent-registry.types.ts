@@ -131,6 +131,8 @@ export type RequesterSettleWakeState = {
   nextAttemptAt?: number;
   /** Frozen wave membership after delivery admission or requester-yield re-admission. */
   batchRunIds?: string[];
+  /** Exact offered results of an early wake; the remaining cohort keeps its own outbox. */
+  partitionRunIds?: string[];
   /** Batch frozen while its spawning requester turn was yielding. */
   requesterYieldBatch?: true;
   /** Present only when an idle requester needs a new turn after yielding. */
@@ -177,11 +179,17 @@ export type SubagentRunRecord = Omit<SubagentRunReadRecord, "execution" | "colle
   childSessionIdentity?: Pick<SessionEntry, "sessionId" | "lifecycleRevision">;
   /** Exact requester attempt for cancellation, independent of completion messaging. */
   requesterTurnRunId?: string;
+  /** Message-only yield remains distinguishable after its requester notice is consumed. */
+  waitingForRequesterMessage?: true;
   /** Durable proof that this requester attempt invoked sessions_yield. */
   requesterTurnYielded?: true;
   /** Completion-producing row retirement deferred until requesterTurnRunId settles. */
   retireAfterRequesterTurn?: boolean;
   requesterOrigin?: DeliveryContext;
+  /** Private original principal; never an outward route or an executable grant. */
+  operatorRecoverySource?: import("../../../gateway/operator-run-recovery-source.js").RestartRecoveryOperatorSource;
+  /** Missing evidence must not regain ambient system authority after a restart. */
+  completionAuthorityRequired?: true;
   /** Durable source locator for transport-neutral progress presentation. */
   progressOrigin?: SubagentProgressOrigin;
   requesterDisplayKey: string;
@@ -226,12 +234,8 @@ export type SubagentRunRecord = Omit<SubagentRunReadRecord, "execution" | "colle
   retainAttachmentsOnKeep?: boolean;
   /** Spawner plus ancestor sessions authorized to wait, frozen when the collector is registered. */
   swarmWaitOwnerSessionKeys?: string[];
-  /** Stable scheduler slot identity across gateway-assigned run id replacements. */
-  schedulerSlotId?: string;
   /** Exact host-reserved Gateway request identity for the current collector turn. */
   swarmLaunchIdempotencyKey?: string;
-  /** Replay-safe host bridge identity used to recover a collector after restart. */
-  swarmLaunchReplayKey?: string;
   /** Canonical collector request hash paired with a host-reserved launch identity. */
   swarmLaunchRequestFingerprint?: string;
   /** True only between host reservation and accepted Gateway dispatch. */

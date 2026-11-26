@@ -28,7 +28,9 @@ vi.mock("../state/openclaw-state-db.js", () => ({
   openOpenClawStateDatabase: mocks.native,
   runOpenClawStateWriteTransaction: mocks.native,
 }));
+// mock-isolation: Synthetic APNs admission must not inspect the real shared-state cache.
 vi.mock("../state/openclaw-state-db-cache.js", () => ({
+  openClawStateDatabaseCache: { getKnownOpenClawStateDatabaseIdentity: () => undefined },
   captureOpenClawStateDatabaseReadAdmission: (databasePath: string) => ({
     databasePath,
     identity: { key: `path:${databasePath}`, canonicalPath: databasePath },
@@ -46,7 +48,8 @@ vi.mock("./push-apns-store-transaction.js", () => ({
   clearApnsRegistrationFromDatabase: mocks.native,
   nextApnsRegistrationVersion: mocks.native,
 }));
-vi.mock("./push-apns.relay.js", () => ({
+// mock-isolation: Worker-read forwarding must not decode or validate APNs rows on the host.
+vi.mock("./push-apns-relay-url.js", () => ({
   normalizeApnsRelayBaseUrl: mocks.native,
   normalizePersistedApnsRelayBaseUrl: mocks.native,
 }));

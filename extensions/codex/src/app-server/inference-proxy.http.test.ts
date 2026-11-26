@@ -14,8 +14,14 @@ import { createDeferred } from "openclaw/plugin-sdk/extension-shared";
 import { PROXY_FIXTURE_CERTIFICATE, PROXY_FIXTURE_KEY } from "openclaw/plugin-sdk/test-env";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CODEX_INFERENCE_GENERATION_KEY } from "./inference-context.js";
+import { createCodexInferenceModelBinding } from "./inference-dispatch.js";
 import { createCodexInferenceProxy, type CodexInferenceProxy } from "./inference-proxy.js";
 import { MAX_BODY_BYTES } from "./inference-upload.js";
+import { codexNativeSubagentMonitorRuntime } from "./native-subagent-monitor.js";
+import {
+  createClient,
+  createNativeModelSourceFixture,
+} from "./native-subagent-monitor.test-support.js";
 import { isJsonObject } from "./protocol.js";
 
 const transport = vi.hoisted(() => ({ origin: "" }));
@@ -198,8 +204,258 @@ describe("inference HTTP transport ownership", () => {
     },
   );
 
+  it.each(["", "?client_version=0.164.0"])(
+    "relays catalog GETs%s without mixing native accounts or requiring a turn",
+    async (query) => {
+      const bindModelExecution = vi.fn(() => {
+        throw new Error("Catalog discovery must not bind a model execution");
+      });
+      proxy.close();
+      proxy = await createCodexInferenceProxy({
+        upstream: new URL("https://api.openai.com/v1"),
+        assertCurrent: () => {},
+        bindModelExecution,
+      });
+      const seen: string[] = [];
+      handle = (req, res) => {
+        expect(req.url).toBe("/v1/models" + query);
+        expect(req.method).toBe("GET");
+        const account = String(req.headers["chatgpt-account-id"]);
+        seen.push(account);
+        expect(req.headers.authorization).toBe(`Bearer synthetic-${account}`);
+        expect(req.headers).not.toHaveProperty("x-openai-chatpass-test");
+        res.writeHead(account === "expired" ? 401 : 200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ account }));
+      };
+      for (const account of ["first", "second", "expired"]) {
+        const response = await fetch(proxy.baseUrl + "/models" + query, {
+          headers: { authorization: `Bearer synthetic-${account}`, "chatgpt-account-id": account },
+        });
+        expect(response.status).toBe(account === "expired" ? 401 : 200);
+        expect(await response.json()).toEqual({ account });
+      }
+      expect(seen).toEqual(["first", "second", "expired"]);
+      expect(bindModelExecution).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    ["GET", "/responses"],
+    ["DELETE", "/models"],
+    ["GET", "/models?redirect=https://elsewhere.invalid"],
+    ["GET", "/models?client_version=one&client_version=two"],
+  ])("rejects unsupported discovery %s %s without a retryable failure", async (method, path) => {
+    let forwarded = false;
+    handle = (_req, res) => {
+      forwarded = true;
+      res.end();
+    };
+    const response = await fetch(proxy.baseUrl + path, { method });
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ error: { code: "unsupported_relay_operation" } });
+    expect(forwarded).toBe(false);
+  });
+
+  it("rejects catalog requests with bodies before forwarding", async () => {
+    let forwarded = false;
+    handle = (_req, res) => {
+      forwarded = true;
+      res.end();
+    };
+    const response = await new Promise<IncomingMessage>((resolve, reject) => {
+      const req = request(
+        proxy.baseUrl + "/models",
+        { method: "GET", headers: { "content-length": "4" } },
+        resolve,
+      );
+      req.once("error", reject);
+      req.end("body");
+    });
+    expect(response.statusCode).toBe(400);
+    await readBody(response);
+    expect(forwarded).toBe(false);
+  });
+
+  it("replays completed-parent prompt bytes through the HTTP serializer", async () => {
+    const received: Buffer[] = [];
+    handle = (req, res) => {
+      void readBody(req).then((bytes) => {
+        received.push(bytes);
+        res.end("answer");
+      });
+    };
+    const register = (threadId: string) =>
+      proxy.context.register({
+        threadId,
+        text: "private parent prefix",
+        signal: new AbortController().signal,
+        assertCurrent: () => {},
+      });
+    const send = async (threadId: string, generation: string, prompt: object) => {
+      const upload = post(
+        Buffer.from(
+          JSON.stringify({
+            model: "allowed",
+            ...prompt,
+            client_metadata: {
+              "x-codex-turn-metadata": JSON.stringify({
+                thread_id: threadId,
+                request_kind: "turn",
+                [CODEX_INFERENCE_GENERATION_KEY]: generation,
+              }),
+            },
+          }),
+        ),
+      );
+      const response = await upload.response;
+      expect(response.statusCode).toBe(200);
+      await readBody(response);
+      await upload.closed;
+    };
+    const parent = await register("parent");
+    const input = [
+      { role: "developer", content: "exact environment λ\n".repeat(16000) },
+      { role: "user", content: "parent task" },
+      { role: "assistant", content: "previous tool call" },
+      { type: "function_call_output", call_id: "call", output: "exact result" },
+    ];
+    await send("parent", parent.generation, {
+      instructions: "native base",
+      tools: [{ type: "function", name: "read", parameters: { type: "object" } }],
+      input,
+    });
+    parent.release();
+    const fork = await proxy.context.fork({
+      sourceThreadId: "parent",
+      threadId: "fork",
+      signal: new AbortController().signal,
+      assertCurrent: () => {},
+    });
+    const question = { role: "user", content: "side question" };
+    const finalAnswer = { role: "assistant", content: "Parent final answer 4837" };
+    await send("fork", fork.generation, {
+      instructions: "rebuilt base",
+      previous_response_id: "child-prewarm-response",
+      tools: [],
+      input: [...input, finalAnswer, question],
+    });
+    const [parentBytes, forkBytes] = received;
+    if (!parentBytes || !forkBytes) {
+      throw new Error("Expected both parent and fork wire requests");
+    }
+    const parentWire = JSON.parse(parentBytes.toString());
+    const forkWire = JSON.parse(forkBytes.toString());
+    expect(forkWire.instructions).toBe(parentWire.instructions);
+    expect(JSON.stringify(forkWire.tools)).toBe(JSON.stringify(parentWire.tools));
+    expect(JSON.stringify(forkWire.input.slice(0, -2))).toBe(JSON.stringify(parentWire.input));
+    expect(forkWire.input.at(-2)).toEqual(finalAnswer);
+    expect(forkWire.input.at(-1)).toEqual(question);
+    expect(forkWire.tool_choice).toBe("none");
+    expect(forkWire).not.toHaveProperty("previous_response_id");
+    fork.release();
+  });
+
+  it.each([false, true])(
+    "authorizes a fork after early parent cleanup=%s",
+    async (earlyCleanup) => {
+      const client = createClient();
+      proxy.close();
+      proxy = await createCodexInferenceProxy({
+        upstream: new URL("https://api.openai.com/v1"),
+        assertCurrent: () => {},
+        bindModelExecution: createCodexInferenceModelBinding({
+          client: client.client,
+          provider: "test-provider",
+          assertCurrent: () => {},
+          memoryConfigured: () => false,
+          captureModelSource: codexNativeSubagentMonitorRuntime.captureModelSource,
+          resolveModelThreadId: codexNativeSubagentMonitorRuntime.resolveModelThreadId,
+        }),
+      });
+      const parent = await proxy.context.register({
+        threadId: "parent-thread",
+        text: "private parent prefix",
+        signal: new AbortController().signal,
+        assertCurrent: () => {},
+      });
+      if (earlyCleanup) {
+        parent.release();
+      }
+      const fork = await proxy.context.fork({
+        sourceThreadId: "parent-thread",
+        threadId: "fork-thread",
+        signal: new AbortController().signal,
+        assertCurrent: () => {},
+      });
+      const source = createNativeModelSourceFixture(["allowed"]);
+      const owner = await codexNativeSubagentMonitorRuntime.register({
+        client: client.client,
+        parentThreadId: "fork-thread",
+        modelSource: source,
+        configurationQualification: { assertCurrent: () => {}, hasProvider: () => true },
+      });
+      await owner.ready;
+      owner.bindTurn("fork-turn");
+      const metadata = {
+        session_id: "fork-session",
+        thread_id: "fork-thread",
+        turn_id: "fork-turn",
+        request_kind: "turn",
+        [CODEX_INFERENCE_GENERATION_KEY]: fork.generation,
+      };
+      const body = {
+        model: "allowed",
+        instructions: "native instructions",
+        prompt_cache_key: "parent-session",
+        client_metadata: {
+          session_id: metadata.session_id,
+          turn_id: metadata.turn_id,
+          "x-codex-turn-metadata": JSON.stringify(metadata),
+        },
+      };
+      const headers = {
+        "session-id": body.prompt_cache_key,
+        "thread-id": metadata.thread_id,
+        "x-codex-turn-metadata": JSON.stringify(metadata),
+      };
+      const received = createDeferred<Buffer>();
+      handle = (req, res) => {
+        void readBody(req).then((bytes) => {
+          received.resolve(bytes);
+          res.end("fork response");
+        }, received.reject);
+      };
+      try {
+        // Parent completion must not revoke the independently admitted fork.
+        parent.release();
+        const upload = post(Buffer.from(JSON.stringify(body)), headers);
+        const response = await upload.response;
+        const responseBody = (await readBody(response)).toString();
+        expect({ status: response.statusCode, body: responseBody }).toEqual({
+          status: 200,
+          body: "fork response",
+        });
+        expect(JSON.parse((await received.promise).toString())).toEqual({
+          ...body,
+          instructions: "native instructions\n\nprivate parent prefix",
+          tool_choice: "none",
+        });
+        await upload.closed;
+        await owner.unregister();
+        const revoked = post(Buffer.from(JSON.stringify(body)), headers);
+        const denied = await revoked.response;
+        expect(denied.statusCode).toBe(403);
+        expect((await readBody(denied)).toString()).toContain("cannot verify the owner");
+        await revoked.closed;
+      } finally {
+        fork.release();
+        await owner.unregister();
+      }
+    },
+  );
+
   it("preserves guarded TLS, length, auth and SSE when rewriting zstd requests", async () => {
-    const registration = proxy.context.register({
+    const registration = await proxy.context.register({
       threadId: "root",
       text: "synthetic root context",
       signal: new AbortController().signal,
@@ -249,7 +505,7 @@ describe("inference HTTP transport ownership", () => {
   });
 
   it("preserves unchanged compressed native request bytes", async () => {
-    const registration = proxy.context.register({
+    const registration = await proxy.context.register({
       threadId: "root",
       text: "",
       signal: new AbortController().signal,

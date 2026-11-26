@@ -4,15 +4,18 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import { afterEach, expect, test, vi } from "vitest";
+import { captureMethodCall } from "../../test/helpers/capture-method-call.js";
 import { useAutoCleanupTempDirTracker } from "../../test/helpers/temp-dir.js";
 import {
   findLiveRegistryWorktreeByOwner,
   getRegistryWorktree,
   listRegistryWorktrees,
-} from "../agents/worktrees/registry.js";
-import { managedWorktrees } from "../agents/worktrees/service.js";
+} from "../agents/worktrees/registry.test-support.js";
+import { managedWorktrees, ManagedWorktreeService } from "../agents/worktrees/service.js";
 import { loadSessionEntry, loadTranscriptEvents } from "../config/sessions/session-accessor.js";
+import { emitAgentEvent } from "../infra/agent-events.js";
 import { isSessionLifecycleMutationActive } from "../sessions/session-lifecycle-admission.js";
+import { sessionChanges } from "../sessions/session-row-changes.js";
 import { createDeferredCore } from "../shared/deferred.js";
 import { GATEWAY_CLIENT_MODES, GATEWAY_CLIENT_NAMES } from "../utils/message-channel.js";
 import { disposeSessionReadContexts } from "./server-methods/sessions-read-cache.test-support.js";
@@ -39,48 +42,6 @@ const { createSessionStoreDir, openClient } = setupSessionCreateTestHarness(asyn
 });
 const execFileAsync = promisify(execFile);
 const tempDirs = useAutoCleanupTempDirTracker(afterEach);
-
-test("sessions.create atomically arms a private workspace diff claim", async () => {
-  const root = tempDirs.make("openclaw-session-diff-baseline-");
-  const workspace = await copyGitWorkspace(gitWorkspaceTemplate, root);
-  await fs.appendFile(path.join(workspace, "README.md"), "dirty at session start\n");
-  const { storePath } = await createSessionStoreDir();
-  sessionDiffBaselineMocks.useReal = true;
-  const { ws } = await openClient({
-    browserOrigin: "http://127.0.0.1",
-    client: {
-      id: GATEWAY_CLIENT_NAMES.CONTROL_UI,
-      version: "dev",
-      platform: "web",
-      mode: GATEWAY_CLIENT_MODES.WEBCHAT,
-    },
-  });
-  try {
-    const created = await rpcReq<{
-      entry?: Record<string, unknown>;
-      key?: string;
-      sessionId?: string;
-    }>(ws, "sessions.create", { agentId: "main", cwd: workspace });
-    expect(created.ok, JSON.stringify(created.error)).toBe(true);
-    const sessionKey = requireNonEmptyString(created.payload?.key, "baseline session key");
-    const sessionId = requireNonEmptyString(created.payload?.sessionId, "baseline session id");
-    expect(created.payload?.entry).not.toHaveProperty("sessionDiffBaselineCapture");
-    expect(loadSessionEntry({ sessionKey, storePath })).toMatchObject({
-      sessionId,
-      spawnedCwd: workspace,
-      sessionDiffBaselineCapture: {
-        version: 1,
-        captureId: expect.any(String),
-        status: "pending",
-      },
-    });
-    expect(sessionDiffBaselineMocks.ensure).not.toHaveBeenCalled();
-    expect(sessionDiffBaselineMocks.capture).not.toHaveBeenCalled();
-  } finally {
-    sessionDiffBaselineMocks.useReal = false;
-    ws.close();
-  }
-});
 
 test("sessions.create fences the first workspace write behind its diff baseline", async () => {
   const root = tempDirs.make("openclaw-session-diff-first-write-");
@@ -144,6 +105,7 @@ test("sessions.create fences the first workspace write behind its diff baseline"
       ok: true,
       payload: { runStarted: true, sessionId: expect.any(String) },
     });
+    expect(created.payload).not.toHaveProperty("entry.sessionDiffBaselineCapture");
     await captureStarted.promise;
     await expect(fs.stat(path.join(workspace, "first-turn.txt"))).rejects.toThrow();
 
@@ -170,23 +132,35 @@ test("sessions.create rolls back failed provisioning before a same-key creator p
   const root = tempDirs.make("openclaw-session-worktree-rollback-");
   const workspace = await copyGitWorkspace(gitWorkspaceTemplate, root);
   testState.agentConfig = { workspace };
-  testState.sessionConfig = { sharing: { drafts: false } };
+  testState.sessionConfig = { sharing: { drafts: true } };
   const { storePath } = await createSessionStoreDir();
   const key = "agent:main:dashboard:worktree-rollback";
   const adminClient = { connect: { scopes: ["operator.admin"] } } as never;
-  const originalRollback = managedWorktrees.rollbackPreparation.bind(managedWorktrees);
+  const cfg = loadGatewayTestConfig();
+  const options = { client: adminClient, context: { getRuntimeConfig: () => cfg } };
+  const create = captureMethodCall("createWithOutcome")(ManagedWorktreeService.prototype);
+  const preparation = vi
+    .spyOn(ManagedWorktreeService.prototype, "createWithOutcome")
+    .mockImplementationOnce(async function (this: ManagedWorktreeService, params) {
+      const result = await create(this, params);
+      cfg.session = { ...cfg.session, sharing: { drafts: false } };
+      return result;
+    });
+  const originalRollback = captureMethodCall("rollbackPreparation")(
+    ManagedWorktreeService.prototype,
+  );
   let failedWorktreeId: string | undefined;
   let successorWorktreeId: string | undefined;
   const { promise: rollbackGate, resolve: releaseRollback } = createDeferredCore();
   const { promise: rollbackStarted, resolve: markRollbackStarted } = createDeferredCore();
   const rollbackSpy = vi
-    .spyOn(managedWorktrees, "rollbackPreparation")
-    .mockImplementation(async (record, withRollback) => {
+    .spyOn(ManagedWorktreeService.prototype, "rollbackPreparation")
+    .mockImplementation(async function (this: ManagedWorktreeService, record, withRollback) {
       failedWorktreeId = record.id;
       markRollbackStarted();
       expect(isSessionLifecycleMutationActive(storePath, [key])).toBe(true);
       await rollbackGate;
-      await originalRollback(record, withRollback);
+      await originalRollback(this, record, withRollback);
     });
   try {
     const failedPromise = directSessionReq(
@@ -197,7 +171,7 @@ test("sessions.create rolls back failed provisioning before a same-key creator p
         visibility: "draft",
         worktree: true,
       },
-      { client: adminClient },
+      options,
     );
     await Promise.race([
       rollbackStarted,
@@ -216,12 +190,10 @@ test("sessions.create rolls back failed provisioning before a same-key creator p
         };
       };
       worktree: { id: string; path: string; branch: string };
-    }>("sessions.create", { key, agentId: "main", worktree: true }, { client: adminClient }).then(
-      (result) => {
-        successorSettled = true;
-        return result;
-      },
-    );
+    }>("sessions.create", { key, agentId: "main", worktree: true }, options).then((result) => {
+      successorSettled = true;
+      return result;
+    });
     await Promise.resolve();
     expect(successorSettled).toBe(false);
 
@@ -231,7 +203,7 @@ test("sessions.create rolls back failed provisioning before a same-key creator p
       ok: false,
       error: {
         code: "INVALID_REQUEST",
-        message: "session visibility is disabled: draft",
+        message: expect.stringContaining("session visibility is disabled: draft"),
         details: { code: "SESSION_VISIBILITY_DISABLED", visibility: "draft" },
       },
     });
@@ -254,7 +226,7 @@ test("sessions.create rolls back failed provisioning before a same-key creator p
     const adoptedFailure = await directSessionReq(
       "sessions.create",
       { key, agentId: "main", visibility: "draft", worktree: true },
-      { client: adminClient },
+      options,
     );
     expect(adoptedFailure).toMatchObject({
       ok: false,
@@ -267,6 +239,7 @@ test("sessions.create rolls back failed provisioning before a same-key creator p
   } finally {
     releaseRollback();
     rollbackSpy.mockRestore();
+    preparation.mockRestore();
     if (
       successorWorktreeId &&
       getRegistryWorktree(process.env, successorWorktreeId)?.removedAt === undefined
@@ -304,6 +277,11 @@ test.each([
       bavail: (100 * 1024 ** 3) / 4096,
       bfree: (100 * 1024 ** 3) / 4096,
     });
+    const { storePath } = await createSessionStoreDir();
+    testState.agentConfig = { workspace };
+    testState.sessionConfig = { sharing: { drafts: true } };
+    const cfg = loadGatewayTestConfig();
+    (await getGatewayConfigModule()).setRuntimeConfigSnapshot(cfg);
     const key = "agent:main:dashboard:worktree-allocation-outcome";
     const owner = { ownerKind: "session" as const, ownerId: key, name: "allocation-outcome" };
     const worktree =
@@ -314,30 +292,27 @@ test.each([
     if (change === "restore") {
       await managedWorktrees.remove({ id: worktree.id, reason: "manual-delete" });
     }
-    const { storePath } = await createSessionStoreDir();
-    testState.agentConfig = { workspace };
-    testState.sessionConfig = { sharing: { drafts: false } };
-    const cfg = loadGatewayTestConfig();
-    (await getGatewayConfigModule()).setRuntimeConfigSnapshot(cfg);
     const entered = createDeferredCore();
     const proceed = createDeferredCore();
     const beforeAllocation = async () => {
       entered.resolve();
       await proceed.promise;
     };
-    const create = managedWorktrees.createWithOutcome.bind(managedWorktrees);
-    const createEmpty = managedWorktrees.createEmptyWithOutcome.bind(managedWorktrees);
+    const create = captureMethodCall("createWithOutcome")(ManagedWorktreeService.prototype);
+    const createEmpty = captureMethodCall("createEmptyWithOutcome")(
+      ManagedWorktreeService.prototype,
+    );
     const createSpy = vi
-      .spyOn(managedWorktrees, "createWithOutcome")
-      .mockImplementationOnce(async (params) => {
+      .spyOn(ManagedWorktreeService.prototype, "createWithOutcome")
+      .mockImplementationOnce(async function (this: ManagedWorktreeService, params) {
         await beforeAllocation();
-        return await create(params);
+        return await create(this, params);
       });
     const createEmptySpy = vi
-      .spyOn(managedWorktrees, "createEmptyWithOutcome")
-      .mockImplementationOnce(async (params) => {
+      .spyOn(ManagedWorktreeService.prototype, "createEmptyWithOutcome")
+      .mockImplementationOnce(async function (this: ManagedWorktreeService, params) {
         await beforeAllocation();
-        return await createEmpty(params);
+        return await createEmpty(this, params);
       });
     const client = soloClient();
     client.connect.scopes = ["operator.admin"];
@@ -365,10 +340,14 @@ test.each([
       } else {
         await managedWorktrees.remove({ id: worktree.id, reason: "manual-delete" });
       }
+      cfg.session = { ...cfg.session, sharing: { drafts: false } };
       proceed.resolve();
       await expect(creation).resolves.toMatchObject({
         ok: false,
-        error: { code: "INVALID_REQUEST", message: "session visibility is disabled: draft" },
+        error: {
+          code: "INVALID_REQUEST",
+          message: expect.stringContaining("session visibility is disabled: draft"),
+        },
       });
       expect(loadSessionEntry({ sessionKey: key, storePath })).toBeUndefined();
       const record = getRegistryWorktree(process.env, worktree.id);
@@ -417,12 +396,12 @@ test("sessions.create provisions and reuses a session worktree for later runs", 
   await execFileAsync("git", ["-C", workspace, "branch", "selected-base"]);
   testState.agentConfig = { workspace };
   const { dir, storePath } = await createSessionStoreDir();
-  const originalCreate = managedWorktrees.createWithOutcome.bind(managedWorktrees);
+  const originalCreate = captureMethodCall("createWithOutcome")(ManagedWorktreeService.prototype);
   const createSpy = vi
-    .spyOn(managedWorktrees, "createWithOutcome")
-    .mockImplementation(async (params) => {
+    .spyOn(ManagedWorktreeService.prototype, "createWithOutcome")
+    .mockImplementation(async function (this: ManagedWorktreeService, params) {
       expect(isSessionLifecycleMutationActive(storePath, [params.ownerId])).toBe(true);
-      return await originalCreate(params);
+      return await originalCreate(this, params);
     });
   let sessionKey: string | undefined;
   try {
@@ -567,9 +546,41 @@ test("sessions.create runs an existing managed worktree cwd for initial and foll
         },
         defaultRuntime,
       );
+      const terminalPersisted = createDeferredCore();
+      const stopTerminalObserver = sessionChanges.subscribe((change) => {
+        if ("sessionKey" in change && change.sessionKey === sessionKey) {
+          const entry = loadSessionEntry({ agentId: "roboclaw", sessionKey, storePath });
+          if (entry?.status === "done" && entry.lastRunId === prepared.runId) {
+            terminalPersisted.resolve();
+          }
+        }
+      });
       try {
+        opts?.onSessionPrepared?.({
+          sessionKey: prepared.sessionKey,
+          sessionId: prepared.sessionId,
+          storePath: prepared.storePath,
+          lifecycleRevision: prepared.sessionEntry?.lifecycleRevision,
+        });
+        opts?.onAgentRunStart?.(prepared.runId);
+        // Completed mock turns must settle the same recovery custody as the real runtime.
+        const lifecycle = {
+          runId: prepared.runId,
+          sessionKey: prepared.sessionKey,
+          sessionId: prepared.sessionId,
+          agentId: prepared.sessionAgentId,
+        };
+        const startedAt = Date.now();
+        emitAgentEvent({ ...lifecycle, stream: "lifecycle", data: { phase: "start", startedAt } });
         preparedRuntime({ cwd: prepared.cwd, workspaceDir: prepared.workspaceDir });
+        emitAgentEvent({
+          ...lifecycle,
+          stream: "lifecycle",
+          data: { phase: "end", startedAt, endedAt: Date.now() },
+        });
+        await terminalPersisted.promise;
       } finally {
+        stopTerminalObserver();
         await prepared.runLease?.release();
       }
       return { text: "ok" };

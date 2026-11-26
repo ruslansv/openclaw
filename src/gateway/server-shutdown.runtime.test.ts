@@ -9,6 +9,8 @@ const state = vi.hoisted(() => ({
   drainSessionPublications: vi.fn(),
   stopPlugins: vi.fn(),
   preparePluginRegistryShutdown: vi.fn(async () => undefined),
+  prepareSqliteWorkerBrokerClose: vi.fn(async () => undefined),
+  prepareSupervisorLog: vi.fn(async () => undefined),
   artifactsAvailable: true,
   waitForPluginCacheRetirement: vi.fn(async () => undefined),
 }));
@@ -97,6 +99,15 @@ vi.mock("../agents/subagents/registry/subagent-session-cleanup.js", () => ({
   loadSubagentSessionCleanupRuntime: async () => undefined,
 }));
 
+// mock-isolation: The fixture closes a synthetic broker, never a process-global SQLite worker owner.
+vi.mock("../infra/sqlite-worker-store.js", () => ({
+  prepareSqliteWorkerBrokerClose: state.prepareSqliteWorkerBrokerClose,
+}));
+// mock-isolation: Test preloading and retirement with a synthetic supervisor, not live process owners.
+vi.mock("../process/supervisor/supervisor.js", () => ({
+  loadSupervisorLogRuntime: state.prepareSupervisorLog,
+}));
+
 const { prepareGatewayShutdownRuntime } = await import("./server-shutdown.runtime.js");
 
 describe("gateway shutdown runtime", () => {
@@ -127,6 +138,8 @@ describe("gateway shutdown runtime", () => {
     expect(runtime.flushPendingSessionsChangedEvents).toBe(state.flushSessionChanges);
     expect(runtime.runGlobalGatewayStopSafely).toBe(state.stopPlugins);
     expect(state.preparePluginRegistryShutdown).toHaveBeenCalledOnce();
+    expect(state.prepareSqliteWorkerBrokerClose).toHaveBeenCalledOnce();
+    expect(state.prepareSupervisorLog).toHaveBeenCalledOnce();
     expect(state.waitForPluginCacheRetirement).not.toHaveBeenCalled();
     expect(state.drainSessionPublications).not.toHaveBeenCalled();
     state.artifactsAvailable = false;

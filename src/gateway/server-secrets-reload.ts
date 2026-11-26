@@ -4,7 +4,6 @@ import {
   getRuntimeConfigSourceSnapshot,
 } from "../config/runtime-snapshot.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
-import { isTruthyEnvValue } from "../infra/env.js";
 import {
   isTrustedSecretSurfaceUnavailableError,
   listActiveCredentialDegradedOwners,
@@ -13,6 +12,7 @@ import {
 import {
   getActiveSecretsRuntimeSnapshotRevisionState,
   getActiveSecretsRuntimeSnapshotState,
+  hasActiveSecretsRuntimeSnapshotLineage,
   type PreparedSecretsRuntimeSnapshot,
 } from "../secrets/runtime-state.js";
 import { diffConfigPaths } from "./config-diff.js";
@@ -29,6 +29,7 @@ import {
   type SharedGatewaySessionGenerationOwnership,
   type SharedGatewaySessionGenerationState,
 } from "./server-shared-auth-generation.js";
+import { isChannelStartupSuppressedByEnvironment } from "./server-sidecar-startup-mode.js";
 import type { ActivateRuntimeSecrets } from "./server-startup-config.types.js";
 
 type ReloadSecretsResult = { warningCount: number };
@@ -72,8 +73,10 @@ export function createGatewaySecretsReloader(params: GatewaySecretsReloaderParam
     if (!runtimeConfig) {
       throw new Error("Secrets runtime activation did not publish config.");
     }
+    // An in-lineage auth refresh can advance the snapshot revision without replacing
+    // this reload. Keep the exact config and shared-auth owner fences in force.
     const isCurrent = () =>
-      getActiveSecretsRuntimeSnapshotRevisionState() === publishedSnapshotRevision &&
+      hasActiveSecretsRuntimeSnapshotLineage(publishedSnapshotRevision) &&
       getRuntimeConfigSnapshot() === runtimeConfig &&
       params.sharedGatewaySessionGenerationState.owns(generationOwnership);
     // This publisher retires captured model config synchronously at the secrets commit edge.
@@ -125,12 +128,20 @@ export function createGatewaySecretsReloader(params: GatewaySecretsReloaderParam
       const touchedTargets: Array<{ target: ReloadChannelTarget; restarted: boolean }> = [];
       const startTarget = ({ channel, accountId }: ReloadChannelTarget) =>
         accountId
-          ? manager.startChannel(channel, accountId, { preserveManualStop: true })
-          : manager.startChannel(channel);
+          ? manager.startChannel(channel, accountId, {
+              reason: "secrets-reload",
+              preserveManualStop: true,
+            })
+          : manager.startChannel(channel, undefined, { reason: "secrets-reload" });
       const stopTarget = ({ channel, accountId }: ReloadChannelTarget) =>
         accountId
           ? manager.stopChannel(channel, accountId, { manual: false })
           : manager.stopChannel(channel);
+      const assertGenerationOwned = () => {
+        if (!transaction?.isCurrent()) {
+          throw new Error("secrets.reload was superseded by a newer config write");
+        }
+      };
 
       try {
         for (;;) {
@@ -206,17 +217,13 @@ export function createGatewaySecretsReloader(params: GatewaySecretsReloaderParam
           if (!transaction) {
             throw new Error("Secrets runtime activation did not publish ownership.");
           }
-          if (!transaction.isCurrent()) {
-            throw new Error("secrets.reload was superseded by a newer config write");
-          }
+          assertGenerationOwned();
           break;
         }
 
         const { prepared, plan, credentialOwners, generationOwnership, isCurrent } = transaction;
         await transaction.modelPublication;
-        if (!isCurrent()) {
-          throw new Error("secrets.reload was superseded by a newer config write");
-        }
+        assertGenerationOwned();
         const targets: ReloadChannelTarget[] = [...plan.restartChannels].map((channel) => ({
           channel,
         }));
@@ -270,10 +277,7 @@ export function createGatewaySecretsReloader(params: GatewaySecretsReloaderParam
         );
         if (restartTargets.length > 0) {
           const restartChannels = [...new Set(restartTargets.map(({ channel }) => channel))];
-          if (
-            isTruthyEnvValue(process.env.OPENCLAW_SKIP_CHANNELS) ||
-            isTruthyEnvValue(process.env.OPENCLAW_SKIP_PROVIDERS)
-          ) {
+          if (isChannelStartupSuppressedByEnvironment()) {
             throw new Error(
               `secrets.reload requires restarting channels: ${restartChannels.join(", ")}`,
             );
@@ -287,11 +291,6 @@ export function createGatewaySecretsReloader(params: GatewaySecretsReloaderParam
           for (const target of restartTargets) {
             const { channel, accountId, credentialOwnerId, inspectOnly } = target;
             const label = accountId ? `${channel} account ${accountId}` : `${channel} channel`;
-            const assertGenerationOwned = () => {
-              if (!isCurrent()) {
-                throw new Error("secrets.reload was superseded by a newer config write");
-              }
-            };
             assertGenerationOwned();
             params.logChannels.info(
               `${inspectOnly ? "reinspecting" : "restarting"} ${label} after secrets reload`,

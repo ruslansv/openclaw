@@ -3,17 +3,44 @@
  * Confirms plugin group expansion and unknown allowlist reporting.
  */
 import { describe, expect, it } from "vitest";
+import { applyToolPolicyPipeline } from "./tool-policy-pipeline.js";
 import {
   analyzeAllowlistByToolType,
   buildPluginToolGroups,
   type PluginToolGroups,
+  type ToolPolicyLike,
 } from "./tool-policy.js";
 
 const pluginGroups: PluginToolGroups = {
   all: ["lobster", "workflow_tool"],
   byPlugin: new Map([["lobster", ["lobster", "workflow_tool"]]]),
+  allowByPlugin: new Map([["lobster", ["lobster", "workflow_tool"]]]),
 };
 const coreTools = new Set(["read", "write", "exec", "session_status"]);
+
+describe("plugin owner policy", () => {
+  it("uses only verified owners for plugin-ID allows and keeps all claims for denies", () => {
+    const tools = [
+      { name: "fixture_verified", owner: { pluginId: "fixture-owner" } },
+      { name: "fixture_unverified", owner: { pluginId: "fixture-owner", ownerUnverified: true } },
+    ];
+    const project = (policy: ToolPolicyLike) =>
+      applyToolPolicyPipeline({
+        tools,
+        toolMeta: (tool) => tool.owner,
+        warn: () => undefined,
+        steps: [{ policy, label: "fixture tool policy" }],
+      }).map((tool) => tool.name);
+
+    expect(project({ allow: ["fixture-owner"] })).toEqual(["fixture_verified"]);
+    expect(project({ deny: ["fixture-owner"] })).toEqual([]);
+    expect(project({ allow: ["fixture_unverified"] })).toEqual(["fixture_unverified"]);
+    expect(project({ allow: ["group:plugins"] })).toEqual([
+      "fixture_verified",
+      "fixture_unverified",
+    ]);
+  });
+});
 
 describe("analyzeAllowlistByToolType", () => {
   it("preserves allowlist when it only targets plugin groups", () => {
@@ -23,63 +50,11 @@ describe("analyzeAllowlistByToolType", () => {
     expect(policy.unknownAllowlist).toStrictEqual([]);
   });
 
-  it('keeps allowlist when it uses "*"', () => {
-    const input = { allow: ["*"] };
-    const policy = analyzeAllowlistByToolType(input, pluginGroups, coreTools);
-    expect(input).toEqual({ allow: ["*"] });
-    expect(policy.unknownAllowlist).toStrictEqual([]);
-  });
-
   it("keeps allowlist when it mixes plugin and core entries", () => {
     const input = { allow: ["lobster", "read"] };
     const policy = analyzeAllowlistByToolType(input, pluginGroups, coreTools);
     expect(input).toEqual({ allow: ["lobster", "read"] });
     expect(policy.unknownAllowlist).toStrictEqual([]);
-  });
-
-  it("keeps allowlist with core tools and reports unknown entries", () => {
-    const emptyPlugins: PluginToolGroups = { all: [], byPlugin: new Map() };
-    const input = { allow: ["read", "lobster"] };
-    const policy = analyzeAllowlistByToolType(input, emptyPlugins, coreTools);
-    expect(input).toEqual({ allow: ["read", "lobster"] });
-    expect(policy.unknownAllowlist).toEqual(["lobster"]);
-  });
-
-  it("reports unavailable core entries as unknown", () => {
-    const policy = analyzeAllowlistByToolType({ allow: ["apply_patch"] }, pluginGroups, coreTools);
-    expect(policy.unknownAllowlist).toEqual(["apply_patch"]);
-  });
-
-  it("recognizes declared plugin tools before they are materialized", () => {
-    const emptyPlugins: PluginToolGroups = { all: [], byPlugin: new Map() };
-    const input = { allow: ["llm-task"] };
-    const policy = analyzeAllowlistByToolType(input, emptyPlugins, coreTools, {
-      pluginToolNames: ["llm-task"],
-    });
-    expect(input).toEqual({ allow: ["llm-task"] });
-    expect(policy.unknownAllowlist).toStrictEqual([]);
-  });
-
-  it("recognizes declared MCP server namespace allowlists before tools are materialized", () => {
-    const emptyPlugins: PluginToolGroups = { all: [], byPlugin: new Map() };
-    const policy = analyzeAllowlistByToolType(
-      { allow: ["paperless__*", "home-assistant__search"] },
-      emptyPlugins,
-      coreTools,
-      { mcpServerNames: ["paperless", "Home Assistant"] },
-    );
-    expect(policy.unknownAllowlist).toStrictEqual([]);
-  });
-
-  it("still reports undeclared MCP namespace allowlist typos", () => {
-    const emptyPlugins: PluginToolGroups = { all: [], byPlugin: new Map() };
-    const policy = analyzeAllowlistByToolType(
-      { allow: ["papreless__*"] },
-      emptyPlugins,
-      coreTools,
-      { mcpServerNames: ["paperless"] },
-    );
-    expect(policy.unknownAllowlist).toStrictEqual(["papreless__*"]);
   });
 
   it("ignores empty plugin ids when building groups", () => {

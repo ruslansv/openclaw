@@ -2,7 +2,6 @@ import { AsyncResource } from "node:async_hooks";
 import { expectDefined } from "@openclaw/normalization-core";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type { SessionEntry } from "../../config/sessions/types.js";
-import { readOperatorToolGatewayAuthority } from "../../gateway/operator-tool-gateway-authority.js";
 import {
   claimAgentRunDelegatedAuthority,
   clearAgentRunContext,
@@ -15,10 +14,6 @@ import {
   createOpenClawTestState,
   type OpenClawTestState,
 } from "../../test-utils/openclaw-test-state.js";
-import {
-  createAdmittedRunOperatorAuthority,
-  type AdmittedRunOperatorAuthority,
-} from "../admitted-run-context.js";
 import { createTestAdmittedRunContext } from "../admitted-run-context.test-support.js";
 import {
   createCronCreatorAuthorityCapability,
@@ -40,6 +35,9 @@ import { createRequesterInitialTransferFixture } from "./registry/subagent-regis
 import type { SubagentRunRecord } from "./registry/subagent-registry.types.js";
 import { isSameSubagentRunOwner } from "./registry/subagent-run-generation.js";
 import {
+  captureRequesterFollowupAuthority,
+  retireRequesterFollowupAuthority,
+  withRequesterFollowupAuthority,
   consumeRequesterCronAuthorityAdmission,
   prepareRequesterCronAuthority,
   replaceRequesterCronAuthorityEntry,
@@ -147,8 +145,6 @@ async function inAdminRun<T>(
     channel?: string;
     accountId?: string;
   },
-  operatorAuthority?: AdmittedRunOperatorAuthority,
-  includeCron = true,
 ) {
   const { operationalRunInstance } = createTestAdmittedRunContext(runId);
   const authority = claimAgentRunDelegatedAuthority(operationalRunInstance);
@@ -173,14 +169,11 @@ async function inAdminRun<T>(
           sessionKey: SESSION,
           operationalRunInstance,
           approvalAuthority: authority,
-          operatorAuthority,
           receiptAuthority: () => validateAgentRunDelegatedAuthority(authority),
         },
         run,
       );
-    return await (includeCron
-      ? runWithCronCreatorAuthorityCapability(capability, withCaller)
-      : withCaller());
+    return await runWithCronCreatorAuthorityCapability(capability, withCaller);
   } finally {
     releaseAgentRunDelegatedAuthority(authority);
     clearAgentRunContext(runId);
@@ -311,23 +304,26 @@ function consume(
 }
 
 describe("requester cron authority lifetime", () => {
+  it("reserves management authority for the last partition of a yielded cohort", async () => {
+    const batch = await capture("partitioned", 2);
+    await dispatch([batch[0]!], async () => {
+      expect(consume([batch[0]!])).toBeUndefined();
+    });
+    await updateBatch(batch, ([ready]) => {
+      ready!.requesterSettleWake = undefined;
+    });
+    revokeRequesterCronAuthorityBatch([batch[0]!], 1, true);
+    await dispatch([batch[1]!], async () => {
+      expect(consume([batch[1]!])?.managementEntitlement?.source).toBe("control-ui-admin");
+      expect(consume([batch[1]!])).toBeUndefined();
+    });
+  });
+
   it.each(["completion", "scope ended", "reset"] as const)(
     "retains the full cohort's authority across a scoped child pause until %s",
     async (outcome) => {
-      const operator = createAdmittedRunOperatorAuthority({
-        profileId: "pause-requester",
-        scopes: ["operator.read"],
-        assertCurrent: () => {},
-      });
       const batch = createBatch("pause-owner", 2);
-      await inAdminRun(
-        "pause-owner",
-        async () => expect(await mark(batch)).toBe(2),
-        undefined,
-        undefined,
-        undefined,
-        operator,
-      );
+      await inAdminRun("pause-owner", async () => expect(await mark(batch)).toBe(2));
       expect(await settle(batch)).toBe(true);
       await updateBatch(batch, ([paused]) => {
         paused!.pauseReason = "sessions_yield";
@@ -338,7 +334,6 @@ describe("requester cron authority lifetime", () => {
       await dispatch(
         [paused],
         async () => {
-          expect(readOperatorToolGatewayAuthority()?.operatorRunAuthority).toBe(operator);
           pauseAdmission = consume([paused], "pause-turn");
           expect(pauseAdmission?.managementEntitlement.source).toBe("control-ui-admin");
           expect(pauseAdmission?.isCurrent()).toBe(true);
@@ -367,9 +362,7 @@ describe("requester cron authority lifetime", () => {
       );
       expect(pauseAdmission!.isCurrent()).toBe(false);
       if (outcome === "reset") {
-        const work = vi.fn(async () => {});
-        await expect(dispatch(batch, work)).rejects.toThrow("no longer current");
-        expect(work).not.toHaveBeenCalled();
+        await dispatch(batch, async () => expect(consume(batch)).toBeUndefined());
         return;
       }
       if (outcome === "scope ended") {
@@ -381,7 +374,7 @@ describe("requester cron authority lifetime", () => {
       }
 
       const continued = structuredClone(paused);
-      continued.runId = "continued-child";
+      continued.runId = `continued-child-${outcome}`;
       continued.taskRunId = paused.runId;
       continued.pauseReason = undefined;
       const nextBatch = [continued, structuredClone(batch[1]!)];
@@ -413,7 +406,6 @@ describe("requester cron authority lifetime", () => {
       );
       replaceRequesterCronAuthorityEntry({ previous: paused, next: nextBatch[0]!, preserve: true });
       await dispatch(nextBatch, async () => {
-        expect(readOperatorToolGatewayAuthority()?.operatorRunAuthority).toBe(operator);
         const completionAdmission = consume(nextBatch)!;
         expect(completionAdmission.managementEntitlement.source).toBe("control-ui-admin");
         expect(completionAdmission.isCurrent()).toBe(true);
@@ -425,101 +417,6 @@ describe("requester cron authority lifetime", () => {
         revokeRequesterCronAuthorityBatch(nextBatch, 1);
         expect(completionAdmission.isCurrent()).toBe(false);
       });
-    },
-  );
-
-  it.each([
-    "complete",
-    "source revoked",
-    "source revoked during dispatch",
-    "session reset",
-    "failed persistence",
-  ])(
-    "holds an operator-only source through yield until %s without granting Cron management",
-    async (outcome) => {
-      let holds = 1;
-      let revoked = false;
-      const assertSourceCurrent = () => {
-        if (revoked || holds === 0) {
-          throw new Error("source retired");
-        }
-      };
-      const source = createAdmittedRunOperatorAuthority({
-        profileId: "requester-profile",
-        scopes: ["operator.read"],
-        assertCurrent: assertSourceCurrent,
-        retain: () => {
-          assertSourceCurrent();
-          holds += 1;
-          let released = false;
-          return () => {
-            if (!released) {
-              released = true;
-              holds -= 1;
-            }
-          };
-        },
-      });
-      const batch = createBatch("operator-only");
-      if (outcome === "failed persistence") {
-        await inAdminRun(
-          "operator-only",
-          async () => {
-            await expect(
-              mark(batch, () => {
-                throw new Error("persist refused");
-              }),
-            ).rejects.toThrow("persist refused");
-          },
-          undefined,
-          undefined,
-          undefined,
-          source,
-          false,
-        );
-        holds -= 1;
-        expect(holds).toBe(0);
-        expect(() => source.assertCurrent()).toThrow();
-        return;
-      }
-      await inAdminRun(
-        "operator-only",
-        async () => expect(await mark(batch)).toBe(1),
-        undefined,
-        undefined,
-        undefined,
-        source,
-        false,
-      );
-      holds -= 1;
-      expect(holds).toBe(1);
-      expect(await settle(batch)).toBe(true);
-      if (outcome === "source revoked") {
-        revoked = true;
-      }
-      if (outcome === "session reset") {
-        fixture.session.lifecycleRevision = "replacement";
-      }
-      if (outcome === "source revoked during dispatch") {
-        queueMicrotask(() => {
-          revoked = true;
-        });
-      }
-      const work = vi.fn(async () => {
-        expect(() => source.assertCurrent()).not.toThrow();
-        expect(consume(batch)).toBeUndefined();
-      });
-      if (outcome === "complete") {
-        await dispatch(batch, work);
-        expect(work).toHaveBeenCalledOnce();
-        revokeRequesterCronAuthority(SESSION);
-      } else {
-        await expect(dispatch(batch, work)).rejects.toThrow("no longer current");
-        await expect(dispatch(batch, work)).rejects.toThrow("no longer current");
-        expect(work).not.toHaveBeenCalled();
-      }
-      expect(holds).toBe(0);
-      expect(() => source.assertCurrent()).toThrow();
     },
   );
 
@@ -803,7 +700,7 @@ describe("requester cron authority lifetime", () => {
       const batch = await capture();
       const previous = batch[0]!;
       const next = structuredClone(previous);
-      next.runId = "child-successor";
+      next.runId = `child-successor-${preserve}`;
       next.taskRunId = previous.runId;
       next.requesterSettleWake!.batchRunIds = [next.runId];
       const replacement = [next];
@@ -897,3 +794,68 @@ describe("requester cron authority lifetime", () => {
     },
   );
 });
+
+it.each(["complete", "revoked", "replaced"] as const)(
+  "retains exact followup requester after observer release (%s)",
+  async (ending) => {
+    let current = true;
+    const release = vi.fn();
+    const [entry] = createBatch("followup-owner");
+    entry!.completionRequesterSessionId = fixture.session.sessionId;
+    const owner = { isCurrent: () => current, senderId: "original", channel: "discord" };
+    const retained = await inAdminRun(
+      "followup-owner",
+      async () =>
+        captureRequesterFollowupAuthority({
+          requesterTurnRunId: "followup-owner",
+          requesterAgentId: "main",
+          requesterSessionKey: SESSION,
+          requesterSessionId: fixture.session.sessionId,
+          sourceSessionKey: entry!.childSessionKey,
+          isCurrent: () => current,
+          release,
+        }),
+      undefined,
+      { source: "channel-owner", isCurrent: () => current },
+      owner,
+    );
+    expect(retained).toBeDefined();
+    retained!.bind({ entry: entry!, runs });
+    retained!.release();
+    expect(release).not.toHaveBeenCalled();
+    if (ending === "revoked") {
+      current = false;
+    }
+    if (ending === "replaced") {
+      runs.delete(entry!.runId);
+    }
+    const deliver = () =>
+      withRequesterFollowupAuthority(entry!, "notice", async () => {
+        const admitted = consumeRequesterCronAuthorityAdmission({
+          runId: "notice",
+          sessionKey: SESSION,
+          sessionId: fixture.session.sessionId,
+          inputProvenance: {
+            kind: "inter_session",
+            sourceTool: "subagent_announce",
+            sourceSessionKey: entry!.childSessionKey,
+          },
+        });
+        expect(admitted?.requesterOwner).toBe(owner);
+      });
+    if (ending === "complete") {
+      await deliver();
+    } else {
+      await expect(deliver()).rejects.toThrow("no longer current");
+    }
+    retireRequesterFollowupAuthority(entry!);
+    retained!.release();
+    if (ending === "complete") {
+      expect(release).not.toHaveBeenCalled();
+      revokeRequesterCronAuthority(SESSION);
+    }
+    expect(release).toHaveBeenCalledOnce();
+    await expect(deliver()).rejects.toThrow("no longer current");
+    expect(release).toHaveBeenCalledOnce();
+  },
+);

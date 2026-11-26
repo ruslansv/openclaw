@@ -5,6 +5,7 @@ import {
   installWithSourceFallback,
   resolveClawHubInstallSpecsForUpdateChannel,
   resolveNpmInstallSpecsForUpdateChannel,
+  resolveStableOfficialPluginSpec,
 } from "./install-channel-specs.js";
 
 vi.mock("../infra/install-source-utils.js", () => ({ resolveNpmSpecMetadata: vi.fn() }));
@@ -45,6 +46,34 @@ describe("installWithSourceFallback", () => {
       expect(attempted).toEqual(["npm"]);
     },
   );
+});
+
+describe("resolveStableOfficialPluginSpec", () => {
+  it.each(["alpha", "beta", "next", "rc", "canary", "nightly", "dev", "latest"])(
+    "keeps the stable policy for the declared official @%s tag",
+    (tag) => {
+      expect(
+        resolveStableOfficialPluginSpec({
+          spec: `@openclaw/codex@${tag}`,
+          officialPackageName: "@openclaw/codex",
+          updateChannel: "stable",
+        }),
+      ).toBe("@openclaw/codex@latest");
+    },
+  );
+  it.each([
+    ["@openclaw/codex@custom", "@openclaw/codex", "stable"],
+    ["@openclaw/codex@2026.11.4", "@openclaw/codex", "stable"],
+    ["@openclaw/codex@^2026.11.0", "@openclaw/codex", "stable"],
+    ["@openclaw/codex@beta", undefined, "stable"],
+    ["@acme/codex@beta", "@acme/codex", "stable"],
+    ["@openclaw/codex@beta", "@openclaw/codex", "beta"],
+    ["@openclaw/codex@beta", "@openclaw/codex", "extended-stable"],
+  ] as const)("preserves %s declared as %s on %s", (spec, officialPackageName, updateChannel) => {
+    expect(
+      resolveStableOfficialPluginSpec({ spec, officialPackageName, updateChannel }),
+    ).toBeUndefined();
+  });
 });
 
 describe("resolveNpmInstallSpecsForUpdateChannel", () => {
@@ -104,21 +133,6 @@ describe("resolveNpmInstallSpecsForUpdateChannel", () => {
         }),
       ).toEqual({ installSpec: spec, recordSpec: spec });
       expect(resolveNpmSpecMetadata).not.toHaveBeenCalled();
-    },
-  );
-
-  it.each(["stable", "extended-stable"] as const)(
-    "preserves explicit beta on %s",
-    async (updateChannel) => {
-      const spec = "@openclaw/codex@beta";
-      expect(
-        await resolveNpmInstallSpecsForUpdateChannel({
-          spec,
-          updateChannel,
-          officialPackageName: "@openclaw/codex",
-          coreVersion: "2026.8.1-beta.3",
-        }),
-      ).toEqual({ installSpec: spec, recordSpec: spec });
     },
   );
 
@@ -226,13 +240,14 @@ describe("resolveNpmInstallSpecsForUpdateChannel", () => {
 
 describe("resolveClawHubInstallSpecsForUpdateChannel", () => {
   it.each([
-    ["stable", false, "2026.7.33", undefined],
-    ["stable", true, "2026.7.33", "2026.7.33"],
-    ["beta", false, "2026.8.1-beta.3", "beta"],
-    ["extended-stable", false, "2026.7.33", "2026.7.33"],
+    ["stable", false, "2026.7.33", undefined, false],
+    ["stable", false, "2026.7.33", "2026.7.33", true],
+    ["stable", true, "2026.7.33", "2026.7.33", false],
+    ["beta", false, "2026.8.1-beta.3", "beta", false],
+    ["extended-stable", false, "2026.7.33", "2026.7.33", false],
   ] as const)(
-    "resolves declared ClawHub defaults on %s (bound: %s, core: %s)",
-    (updateChannel, versionBoundToCore, coreVersion, selector) => {
+    "resolves ClawHub defaults: channel=%s, bound=%s, core=%s, selector=%s, preferCore=%s",
+    (updateChannel, versionBoundToCore, coreVersion, selector, preferCoreVersion) => {
       for (const spec of ["clawhub:@openclaw/discord", "clawhub:@openclaw/discord@latest"]) {
         const installSpec = selector ? `clawhub:@openclaw/discord@${selector}` : spec;
         expect(
@@ -242,11 +257,14 @@ describe("resolveClawHubInstallSpecsForUpdateChannel", () => {
             officialPackageName: "@openclaw/discord",
             coreVersion,
             versionBoundToCore,
+            preferCoreVersion,
           }),
         ).toEqual({
           installSpec,
           recordSpec: spec,
-          ...(updateChannel === "beta" ? { fallbackSpec: spec, fallbackLabel: installSpec } : {}),
+          ...(updateChannel === "beta" || (updateChannel === "stable" && preferCoreVersion)
+            ? { fallbackSpec: spec, fallbackLabel: installSpec }
+            : {}),
         });
       }
     },
@@ -270,15 +288,18 @@ describe("resolveClawHubInstallSpecsForUpdateChannel", () => {
     },
   );
 
-  it("does not rewrite ClawHub on extended-stable", () => {
-    expect(
-      resolveClawHubInstallSpecsForUpdateChannel({
-        spec: "clawhub:@openclaw/discord",
-        updateChannel: "extended-stable",
-      }),
-    ).toEqual({
-      installSpec: "clawhub:@openclaw/discord",
-      recordSpec: "clawhub:@openclaw/discord",
-    });
-  });
+  it.each(["stable", "extended-stable"] as const)(
+    "does not rewrite non-official ClawHub on %s",
+    (updateChannel) => {
+      expect(
+        resolveClawHubInstallSpecsForUpdateChannel({
+          spec: "clawhub:@openclaw/discord",
+          updateChannel,
+        }),
+      ).toEqual({
+        installSpec: "clawhub:@openclaw/discord",
+        recordSpec: "clawhub:@openclaw/discord",
+      });
+    },
+  );
 });

@@ -1,6 +1,10 @@
 import { createServer, type IncomingMessage } from "node:http";
-import { Writable, type Duplex } from "node:stream";
-import { createPermitPool } from "openclaw/plugin-sdk/concurrency-runtime";
+import type { Duplex } from "node:stream";
+import {
+  createDeferred,
+  createPermitPool,
+  runInDetachedAsyncContext,
+} from "openclaw/plugin-sdk/concurrency-runtime";
 import { createNodeProxyAgent } from "openclaw/plugin-sdk/fetch-runtime";
 import { generateSecureToken } from "openclaw/plugin-sdk/secure-random-runtime";
 import {
@@ -28,7 +32,12 @@ import {
 import {
   OVERLOAD_BODY,
   OVERLOAD_HEADERS,
+  REQUEST_TIMEOUT_MS,
+  isCodexCatalogRequest,
   rejectBusyUpgrade,
+  rejectUnsupportedHttpOperation,
+  relayCodexCatalogRequest,
+  relayHttpResponse,
   relayHeaders,
   respondToRefusedUpload,
 } from "./inference-proxy-http.js";
@@ -45,7 +54,6 @@ const MAX_ERROR_BODY_BYTES = 1024 * 1024;
 const MAX_WEBSOCKETS = 64;
 // Preserve the former 64 WS + 16 HTTP envelope; uploads no longer own response slots.
 const MAX_RESIDENTS = MAX_WEBSOCKETS + MAX_UPLOADS;
-const REQUEST_TIMEOUT_MS = 30_000;
 const HANDSHAKE_TIMEOUT_MS = 10_000;
 const IDLE_WEBSOCKET_MS = 60_000;
 
@@ -57,9 +65,10 @@ type ResidentTicket = {
   retiring: boolean;
 };
 
-/** Private, fixed-destination relay. No upstream credentials or model content are retained. */
+/** Private, fixed-destination relay. Upstream credentials are never retained. */
 export async function createCodexInferenceProxy(params: {
   upstream: URL;
+  configurationIdentity?: string;
   assertCurrent: () => void;
   oauth?: CodexResponsesOAuth;
   preserveAzureUrlFeatures?: boolean;
@@ -211,7 +220,7 @@ export async function createCodexInferenceProxy(params: {
     return {
       target,
       path: incoming.pathname,
-      sampling: incoming.pathname === "/responses",
+      query: incoming.searchParams,
     };
   };
   const { prepare, prepareHttp } = createCodexInferenceDispatch({
@@ -235,11 +244,14 @@ export async function createCodexInferenceProxy(params: {
     const abort = () => controller.abort();
     req.once("aborted", abort);
     res.once("close", abort);
-    void (async () => {
+    // A fresh request owns its admission, not the listener's closed startup lease.
+    void runInDetachedAsyncContext(async () => {
       try {
-        const { target, sampling, path } = resolveTarget(req);
-        if (req.method !== "POST") {
-          throw new Error(FAILURE);
+        const { target, path, query } = resolveTarget(req);
+        const catalog = !params.oauth && isCodexCatalogRequest(req, path, query);
+        if (!catalog && req.method !== "POST") {
+          rejectUnsupportedHttpOperation(res);
+          return;
         }
         resident = reserveResident(socket, signal, deadlineAtMs);
         const admitted = resident && (await resident.ready);
@@ -249,6 +261,10 @@ export async function createCodexInferenceProxy(params: {
           res.writeHead(503, OVERLOAD_HEADERS).end(OVERLOAD_BODY);
           return;
         }
+        if (catalog) {
+          await relayCodexCatalogRequest(req, res, target, signal, assertCurrent);
+          return;
+        }
         releasePermit = await acquireUpload(signal, deadlineAtMs);
         signal.throwIfAborted();
         assertCurrent();
@@ -256,14 +272,7 @@ export async function createCodexInferenceProxy(params: {
           res.writeHead(503, OVERLOAD_HEADERS).end(OVERLOAD_BODY);
           return;
         }
-        upload = await prepareHttp(
-          req,
-          sampling,
-          path,
-          signal,
-          releasePermit,
-          Boolean(params.oauth),
-        );
+        upload = await prepareHttp(req, path, signal, releasePermit, Boolean(params.oauth));
         const preparedUpload = upload;
         let body = upload.body;
         for (let attempt = 0; attempt < (params.oauth ? 2 : 1); attempt++) {
@@ -276,7 +285,6 @@ export async function createCodexInferenceProxy(params: {
             preparedUpload.assertCurrent();
             auth?.assertCurrent();
           };
-          assertAuthorized();
           if (auth) {
             for (const key of [
               "authorization",
@@ -323,15 +331,7 @@ export async function createCodexInferenceProxy(params: {
           throw new Error(FAILURE);
         }
         upload.assertCurrent();
-        // fetch decodes response content encodings. Never forward stale encoding/length headers.
-        const headers = Object.fromEntries(guarded.response.headers);
-        delete headers["content-encoding"];
-        res.writeHead(guarded.response.status, relayHeaders(headers));
-        if (!guarded.response.body) {
-          res.end();
-        } else {
-          await guarded.response.body.pipeTo(Writable.toWeb(res), { signal: upload.signal });
-        }
+        await relayHttpResponse(guarded.response, res, upload.signal);
       } catch (error) {
         // Errors can contain headers, bodies, or the private URL: never log/reflect them.
         if (!res.headersSent && !res.destroyed) {
@@ -356,7 +356,7 @@ export async function createCodexInferenceProxy(params: {
         upload?.releaseModelExecution();
         resident?.finish();
       }
-    })();
+    });
   });
   // Leave HTTP/failure-response headroom beyond the separately bounded WS pool.
   // This last-resort TCP ceiling must not be the normal inference admission limit.
@@ -369,13 +369,13 @@ export async function createCodexInferenceProxy(params: {
       let local: WebSocket | undefined;
       let proxyAgent: ReturnType<typeof createNodeProxyAgent>;
       let upstreamClosed = Promise.resolve();
-      let finishSetup = () => {};
-      const setupSettled = new Promise<void>((resolve) => {
-        finishSetup = resolve;
-      });
+      const { promise: setupSettled, resolve: finishSetup } = createDeferred();
       let resident: ReturnType<typeof reserveResident> = null;
       const controller = new AbortController();
+      // Permit-pool admission uses epoch time; handshake timers and callbacks
+      // share an elapsed-time deadline so wall-clock jumps cannot skew the budget.
       const deadlineAtMs = Date.now() + HANDSHAKE_TIMEOUT_MS;
+      const deadlineAtMonotonicMs = performance.now() + HANDSHAKE_TIMEOUT_MS;
       let releasePermit: (() => void) | null = null;
       let framePending = false;
       let idleTimer: ReturnType<typeof setTimeout> | undefined;
@@ -419,13 +419,13 @@ export async function createCodexInferenceProxy(params: {
           });
       };
       const close = () => finish();
-      const failHandshake = () => finish(Date.now() >= deadlineAtMs ? 504 : 502);
+      const failHandshake = () => finish(performance.now() >= deadlineAtMonotonicMs ? 504 : 502);
       try {
-        const { target, sampling, path } = resolveTarget(req);
+        const { target, path } = resolveTarget(req);
         if (params.oauth) {
           throw new Error(FAILURE);
         }
-        if (!sampling && path !== "/guardian" && path !== "/guardian-classifier") {
+        if (path !== "/responses" && path !== "/guardian" && path !== "/guardian-classifier") {
           throw new Error(FAILURE);
         }
         if (connections.size >= MAX_WEBSOCKETS) {
@@ -461,12 +461,15 @@ export async function createCodexInferenceProxy(params: {
           return;
         }
         // Queueing, DNS and the remote handshake share one native-compatible deadline.
-        handshakeTimer = setTimeout(() => finish(504), Math.max(1, deadlineAtMs - Date.now()));
+        handshakeTimer = setTimeout(
+          () => finish(504),
+          Math.max(1, deadlineAtMonotonicMs - performance.now()),
+        );
         handshakeTimer.unref();
         const assertHandshakeCurrent = () => {
           assertCurrent();
           signal.throwIfAborted();
-          if (Date.now() >= deadlineAtMs) {
+          if (performance.now() >= deadlineAtMonotonicMs) {
             throw new Error(FAILURE);
           }
         };
@@ -489,7 +492,7 @@ export async function createCodexInferenceProxy(params: {
           followRedirects: false,
           perMessageDeflate: false,
           maxPayload: MAX_BODY_BYTES,
-          handshakeTimeout: Math.max(1, deadlineAtMs - Date.now()),
+          handshakeTimeout: Math.max(1, deadlineAtMonotonicMs - performance.now()),
           finishRequest(request) {
             let socketClosed = Promise.resolve();
             request.once("socket", (upstreamSocket) => {
@@ -624,7 +627,6 @@ export async function createCodexInferenceProxy(params: {
                     }
                     prepared = await prepare(
                       codexWebSocketDataToBuffer(data),
-                      sampling,
                       path,
                       req.headers,
                       signal,
@@ -723,6 +725,7 @@ export async function createCodexInferenceProxy(params: {
     return {
       context,
       upstream: upstream.toString(),
+      configurationIdentity: params.configurationIdentity ?? upstream.toString(),
       baseUrl: "http://127.0.0.1:" + address.port + pathPrefix,
       assertCurrent,
       close,

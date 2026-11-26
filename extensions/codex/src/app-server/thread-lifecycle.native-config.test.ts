@@ -1,8 +1,14 @@
+import fs from "node:fs/promises";
 import path from "node:path";
 import { patchSessionEntry, resolveStorePath } from "openclaw/plugin-sdk/session-store-runtime";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { hasCodexAppServerLiveThread, retainCodexAppServerLiveThread } from "./client-runtime.js";
+import {
+  ensureCodexAppServerClientRuntime,
+  hasCodexAppServerLiveThread,
+  retainCodexAppServerLiveThread,
+} from "./client-runtime.js";
 import { CodexAppServerClient, CodexAppServerRpcError } from "./client.js";
+import { createFakeCodexAppServerClient } from "./codex-app-server.test-fixtures.js";
 import { createCodexTestHostCapabilities } from "./host-capability.test-support.js";
 import {
   getCodexInferenceThread,
@@ -20,6 +26,7 @@ import {
 import {
   readCodexAppServerBinding,
   registerCodexTestSessionIdentity,
+  testCodexAppServerBindingStore,
   writeCodexAppServerBinding,
 } from "./session-binding.test-helpers.js";
 import {
@@ -29,37 +36,145 @@ import {
 } from "./thread-lifecycle.test-fixtures.js";
 setupRunAttemptTestHooks();
 
-let sessionFile: string;
-let workspaceDir: string;
-let params: ReturnType<typeof createParams>;
-beforeEach(() => {
-  sessionFile = path.join(tempDir, "session.jsonl");
-  workspaceDir = path.join(tempDir, "workspace");
-  params = createParams(sessionFile, workspaceDir);
-});
-
-function lifecycleParams(client: Parameters<typeof startOrResumeThread>[0]["client"]) {
-  return {
-    client,
-    params,
-    cwd: workspaceDir,
-    dynamicTools: [],
-    appServer: createAppServerOptions(),
-    userMcpServersEnabled: false,
-  };
-}
-
-function readNativeConfig(method: string, config: JsonObject = {}) {
-  if (method === "config/read") {
-    return { config, origins: {}, layers: [] };
-  }
-  if (method === "configRequirements/read") {
-    return { requirements: null };
-  }
-  throw new Error(`unexpected method: ${method}`);
-}
-
 describe("Codex native configuration lifecycle", () => {
+  let sessionFile: string;
+  let workspaceDir: string;
+  let params: ReturnType<typeof createParams>;
+  beforeEach(() => {
+    sessionFile = path.join(tempDir, "session.jsonl");
+    workspaceDir = path.join(tempDir, "workspace");
+    params = createParams(sessionFile, workspaceDir);
+  });
+
+  function lifecycleParams(client: Parameters<typeof startOrResumeThread>[0]["client"]) {
+    return {
+      client,
+      params,
+      cwd: workspaceDir,
+      dynamicTools: [],
+      appServer: createAppServerOptions(),
+      userMcpServersEnabled: false,
+    };
+  }
+
+  function readNativeConfig(method: string, config: JsonObject = {}) {
+    if (method === "config/read") {
+      return { config, origins: {}, layers: [] };
+    }
+    if (method === "configRequirements/read") {
+      return { requirements: null };
+    }
+    throw new Error(`unexpected method: ${method}`);
+  }
+
+  it("resumes the bound thread after replacing the inference proxy client", async () => {
+    const createClient = (persistedThreads: string[] = []) =>
+      createLeasedCodexLifecycleHarness({
+        agentDir: path.join(tempDir, "agent"),
+        persistedThreads,
+        respond: async (method) => {
+          if (method === "account/read") {
+            return { account: { type: "apiKey" } };
+          }
+          if (method === "thread/start" || method === "thread/resume") {
+            return threadStartResult("proxy-thread");
+          }
+          return readNativeConfig(method);
+        },
+      });
+    const first = await createClient();
+    ownCodexInferenceClient(first.client);
+    let firstUrl: string | undefined;
+    try {
+      const binding = await startOrResumeThread({
+        ...lifecycleParams(first.client),
+        nativeCodeModeEnabled: false,
+      });
+      firstUrl = getCodexInferenceThread(first.client, binding.threadId)?.baseUrl;
+      expect(binding.threadId).toBe("proxy-thread");
+      expect(binding.restrictedThreadConfigFingerprint).toBeDefined();
+    } finally {
+      first.client.close();
+    }
+    const second = await createClient(["proxy-thread"]);
+    ownCodexInferenceClient(second.client);
+    try {
+      const binding = await startOrResumeThread({
+        ...lifecycleParams(second.client),
+        nativeCodeModeEnabled: false,
+      });
+      expect(binding.threadId).toBe("proxy-thread");
+      expect(binding.lifecycle.action).toBe("resumed");
+      expect(getCodexInferenceThread(second.client, binding.threadId)?.baseUrl).not.toBe(firstUrl);
+      expect(second.request.mock.calls.some(([method]) => method === "thread/start")).toBe(false);
+    } finally {
+      second.client.close();
+    }
+  });
+
+  it.each([
+    "unused",
+    "recorded history",
+    "recorded history after restart",
+    "loaded unowned",
+  ] as const)("continues a managed conversation with a lost inference route: %s", async (state) => {
+    registerCodexTestSessionIdentity(sessionFile, "session-1", "agent:main:session-1");
+    const fixture = await createLeasedCodexLifecycleHarness({
+      agentDir: path.join(tempDir, "agent"),
+      respond: async (method) => {
+        if (method === "account/read") {
+          return { account: { type: "apiKey" } };
+        }
+        if (method === "thread/start") {
+          return threadStartResult("replacement-thread");
+        }
+        return readNativeConfig(method);
+      },
+    });
+    ownCodexInferenceClient(fixture.client);
+    if (state === "loaded unowned") {
+      fixture.seed(threadStartResult("lost-thread"), { loaded: true, subscribed: false });
+    }
+    await writeCodexAppServerBinding(sessionFile, {
+      threadId: "lost-thread",
+      clientId:
+        state === "recorded history after restart"
+          ? "previous-client"
+          : fixture.client.getInstanceId(),
+      cwd: workspaceDir,
+      modelProvider: "openai",
+      dynamicToolsFingerprint: "[]",
+      webSearchThreadConfigFingerprint: JSON.stringify({
+        "features.standalone_web_search": false,
+        web_search: "disabled",
+      }),
+      ...(state.startsWith("recorded history")
+        ? { historyCoveredThrough: "2026-10-01T00:00:00.000Z" }
+        : {}),
+    });
+    const before = await readCodexAppServerBinding(sessionFile);
+    try {
+      const next = startOrResumeThread(lifecycleParams(fixture.client));
+      if (state === "unused") {
+        await expect(next).resolves.toMatchObject({ threadId: "replacement-thread" });
+        await expect(readCodexAppServerBinding(sessionFile)).resolves.toMatchObject({
+          threadId: "replacement-thread",
+        });
+        expect(getCodexInferenceThread(fixture.client, "replacement-thread")).toBeDefined();
+      } else {
+        await expect(next).rejects.toThrow(
+          state.startsWith("recorded history") ? "thread not loaded" : "no owned inference route",
+        );
+        await expect(readCodexAppServerBinding(sessionFile)).resolves.toEqual(before);
+      }
+      expect(
+        fixture.request.mock.calls.filter(([method]) => method === "thread/start"),
+      ).toHaveLength(state === "unused" ? 1 : 0);
+    } finally {
+      fixture.client.close();
+    }
+  });
+
   it.each([false, true])(
     "validates every operator parent provider in final native config (overridden: %s)",
     async (overridden) => {
@@ -183,7 +298,7 @@ describe("Codex native configuration lifecycle", () => {
     },
   );
 
-  it.each(["missing issuer", "policy introduced during preparation"] as const)(
+  it.each(["missing issuer", "policy present at admission"] as const)(
     "refuses an unowned route before native dispatch when %s",
     async (restriction) => {
       const fixture = await createLeasedCodexLifecycleHarness({
@@ -195,7 +310,6 @@ describe("Codex native configuration lifecycle", () => {
           return readNativeConfig(method);
         },
       });
-      let modelPolicyRequired = false;
       const closeHost =
         restriction === "missing issuer"
           ? undefined
@@ -203,9 +317,7 @@ describe("Codex native configuration lifecycle", () => {
               profileId: "restricted-caller",
               scopes: ["operator.write"],
               assertCurrent: () => {},
-              get modelPolicy() {
-                return modelPolicyRequired ? { models: [], allows: () => false } : undefined;
-              },
+              modelPolicy: { models: [], allows: () => false },
             });
       if (restriction === "missing issuer") {
         params.hostCapabilities = createCodexTestHostCapabilities({
@@ -213,16 +325,9 @@ describe("Codex native configuration lifecycle", () => {
         });
       }
       try {
-        await expect(
-          startOrResumeThread({
-            ...lifecycleParams(fixture.client),
-            buildFinalConfigPatch: async () => {
-              await Promise.resolve();
-              modelPolicyRequired = true;
-              return {};
-            },
-          }),
-        ).rejects.toThrow("cannot enforce your operator role's model policy");
+        await expect(startOrResumeThread(lifecycleParams(fixture.client))).rejects.toThrow(
+          "cannot enforce your operator role's model policy",
+        );
         expect(
           fixture.request.mock.calls.some(([method]) =>
             ["thread/start", "thread/resume", "thread/fork", "turn/start"].includes(method),
@@ -280,13 +385,12 @@ describe("Codex native configuration lifecycle", () => {
   });
 
   it.each([
-    { nativeModel: false, changeModel: false, rotateLineage: false },
-    { nativeModel: true, changeModel: true, rotateLineage: false },
-    { nativeModel: true, changeModel: false, rotateLineage: false },
-    { nativeModel: true, changeModel: false, rotateLineage: true },
+    { changeModel: true, rotateLineage: false, revokeDuringBindingRead: false },
+    { changeModel: false, rotateLineage: true, revokeDuringBindingRead: false },
+    { changeModel: false, rotateLineage: false, revokeDuringBindingRead: true },
   ])(
-    "rebinds before warm reuse (native: $nativeModel, changed model: $changeModel, rotated lineage: $rotateLineage)",
-    async ({ nativeModel, changeModel, rotateLineage }) => {
+    "rebinds before native warm reuse (changed model: $changeModel, rotated lineage: $rotateLineage, revoked binding read: $revokeDuringBindingRead)",
+    async ({ changeModel, rotateLineage, revokeDuringBindingRead }) => {
       registerCodexTestSessionIdentity(sessionFile, "session-1", "agent:main:session-1");
       await writeCodexAppServerBinding(sessionFile, {
         webSearchThreadConfigFingerprint: JSON.stringify({
@@ -295,13 +399,9 @@ describe("Codex native configuration lifecycle", () => {
         }),
         threadId: "thread-reused",
         clientId: "client-before-restart",
-        ...(nativeModel
-          ? {
-              preserveNativeModel: true,
-              model: threadStartResult().model,
-              modelProvider: threadStartResult().modelProvider,
-            }
-          : {}),
+        preserveNativeModel: true,
+        model: threadStartResult().model,
+        modelProvider: threadStartResult().modelProvider,
         cwd: workspaceDir,
         dynamicToolsFingerprint: "[]",
       });
@@ -324,7 +424,6 @@ describe("Codex native configuration lifecycle", () => {
         appServer: {
           ...createAppServerOptions(),
           connectionClass: "local-loopback" as const,
-          remoteAppsSubstrate: "preconfigured" as const,
         },
       };
 
@@ -360,16 +459,18 @@ describe("Codex native configuration lifecycle", () => {
         clientId: client.getInstanceId(),
       });
       expect(request.mock.calls.map(([method]) => method)).toEqual([
+        "skills/list",
         "config/read",
         "configRequirements/read",
         "thread/read",
         "thread/resume",
         "thread/inject_items",
+        "skills/list",
         "config/read",
         "configRequirements/read",
-        ...(nativeModel ? ["thread/read"] : []),
+        "thread/read",
       ]);
-      if (nativeModel && !changeModel) {
+      if (rotateLineage || revokeDuringBindingRead) {
         await retainCodexAppServerLiveThread(
           client,
           warm.threadId,
@@ -385,22 +486,50 @@ describe("Codex native configuration lifecycle", () => {
           ([method]) => method === "thread/resume",
         ).length;
         const retainedBinding = await readCodexAppServerBinding(sessionFile);
+        const closeHost = revokeDuringBindingRead
+          ? await bindProductionHarnessHostCapabilitiesForTest(params)
+          : undefined;
+        let nativeReadCompleted = false;
+        const readBinding = testCodexAppServerBindingStore.readAsync.bind(
+          testCodexAppServerBindingStore,
+        );
+        const bindingRead = revokeDuringBindingRead
+          ? vi
+              .spyOn(testCodexAppServerBindingStore, "readAsync")
+              .mockImplementation(async (identity) => {
+                const binding = await readBinding(identity);
+                if (nativeReadCompleted) {
+                  closeHost?.();
+                }
+                return binding;
+              })
+          : undefined;
         const nativeRequest = CodexAppServerClient.prototype.request.bind(client);
         request.mockImplementation(async (...args) => {
           const response = await nativeRequest(...args);
-          if (rotateLineage && args[0] === "thread/read") {
+          if (args[0] === "thread/read") {
+            nativeReadCompleted = true;
             // The wire read still completes normally. Change the durable lineage
             // while warm admission awaits it, without changing the native binding.
-            await patchSessionEntry({
-              agentId: "main",
-              sessionKey: "agent:main:session-1",
-              storePath: resolveStorePath(undefined, { agentId: "main" }),
-              update: () => ({ previousSessionId: "replaced-predecessor" }),
-            });
+            if (rotateLineage) {
+              await patchSessionEntry({
+                agentId: "main",
+                sessionKey: "agent:main:session-1",
+                storePath: resolveStorePath(undefined, { agentId: "main" }),
+                update: () => ({ previousSessionId: "replaced-predecessor" }),
+              });
+            }
           }
           return response;
         });
-        await expect(startOrResumeThread(common)).rejects.toThrow("active");
+        try {
+          await expect(startOrResumeThread(common)).rejects.toThrow(
+            "Codex warm thread ownership changed",
+          );
+        } finally {
+          bindingRead?.mockRestore();
+          closeHost?.();
+        }
         expect(request.mock.calls.filter(([method]) => method === "thread/resume")).toHaveLength(
           resumeCount,
         );
@@ -410,25 +539,144 @@ describe("Codex native configuration lifecycle", () => {
           ),
         ).toBe(false);
         await expect(readCodexAppServerBinding(sessionFile)).resolves.toEqual(retainedBinding);
-        expect(hasCodexAppServerLiveThread(client, warm.threadId)).toBe(!rotateLineage);
+        expect(hasCodexAppServerLiveThread(client, warm.threadId)).toBe(false);
         expect(client.getCloseError()).toBeUndefined();
         expect(
           request.mock.calls.filter(([method]) => method === "thread/unsubscribe"),
-        ).toHaveLength(rotateLineage ? 1 : 0);
-        if (rotateLineage) {
-          return;
-        }
-        fixture.seed(native, { loaded: true, subscribed: true });
-        await expect(startOrResumeThread(common)).resolves.toMatchObject({
-          threadId: "thread-reused",
-        });
-        expect(request.mock.calls.filter(([method]) => method === "thread/resume")).toHaveLength(
-          resumeCount,
-        );
-        expect(
-          request.mock.calls.filter(([method]) => method === "thread/unsubscribe"),
-        ).toHaveLength(0);
+        ).toHaveLength(1);
       }
     },
   );
+});
+
+it("reuses isolated retained threads until native skills change", async () => {
+  vi.stubEnv("HOME", tempDir);
+  vi.stubEnv("OPENCLAW_STATE_DIR", path.join(tempDir, "isolated-state"));
+  const sessionFile = path.join(tempDir, "warm-isolated-session.jsonl");
+  const workspaceDir = path.join(tempDir, "warm-isolated-workspace");
+  const personalSkill = path.join(tempDir, ".claude", "skills", "personal", "SKILL.md");
+  await fs.mkdir(path.dirname(personalSkill), { recursive: true });
+  await fs.writeFile(personalSkill, "personal");
+  const personalSkillRealPath = await fs.realpath(personalSkill);
+  const nativeSkillPaths = [personalSkillRealPath];
+  let starts = 0;
+  const request = vi.fn(async (method: string, _requestParams?: unknown) => {
+    if (method === "config/read") {
+      return { config: {}, origins: {}, layers: [] };
+    }
+    if (method === "configRequirements/read") {
+      return { requirements: null };
+    }
+    if (method === "skills/list") {
+      return {
+        data: [
+          {
+            cwd: workspaceDir,
+            errors: [],
+            skills: nativeSkillPaths.map((skillPath) => ({
+              name: path.basename(path.dirname(skillPath)),
+              description: "Personal skill",
+              path: skillPath,
+              scope: "user",
+              enabled: true,
+            })),
+          },
+        ],
+      };
+    }
+    if (method === "thread/start") {
+      starts += 1;
+      return threadStartResult(
+        starts === 1 ? "thread-warm-isolated" : "thread-refreshed-isolation",
+      );
+    }
+    if (method === "thread/unsubscribe") {
+      return {};
+    }
+    throw new Error(`unexpected method: ${method}`);
+  });
+  const fixture = createFakeCodexAppServerClient(request);
+  const { client } = fixture;
+  ensureCodexAppServerClientRuntime(client, { agentDir: workspaceDir });
+  const params = createParams(sessionFile, workspaceDir);
+  params.disableTools = false;
+  params.config = undefined;
+  registerCodexTestSessionIdentity(sessionFile, params.sessionId, params.sessionKey);
+  const common: Parameters<typeof startOrResumeThread>[0] = {
+    client,
+    params,
+    cwd: workspaceDir,
+    dynamicTools: [],
+    appServer: {
+      ...createAppServerOptions(),
+      connectionClass: "local-loopback",
+    },
+    userMcpServersEnabled: false,
+  };
+
+  try {
+    const started = await startOrResumeThread(common);
+    await expect(
+      retainCodexAppServerLiveThread(
+        client,
+        started.threadId,
+        undefined,
+        started.liveThreadConfigFingerprint,
+      ),
+    ).resolves.toBe(true);
+    const warm = await startOrResumeThread(common);
+    expect(warm).toMatchObject({
+      threadId: "thread-warm-isolated",
+      lifecycle: { action: "resumed" },
+    });
+
+    expect(request.mock.calls.map(([method]) => method)).toEqual([
+      "skills/list",
+      "config/read",
+      "configRequirements/read",
+      "thread/start",
+      "config/read",
+      "configRequirements/read",
+    ]);
+    const startRequest = request.mock.calls.find(([method]) => method === "thread/start")?.[1];
+    expect(startRequest).toMatchObject({
+      config: {
+        "skills.include_instructions": false,
+        "skills.config": [{ path: personalSkillRealPath, enabled: false }],
+      },
+    });
+    await expect(
+      retainCodexAppServerLiveThread(
+        client,
+        warm.threadId,
+        warm.liveThreadOwnership?.release,
+        warm.liveThreadConfigFingerprint,
+      ),
+    ).resolves.toBe(true);
+
+    const newPersonalSkill = path.join(tempDir, ".claude", "skills", "updated", "SKILL.md");
+    await fs.mkdir(path.dirname(newPersonalSkill), { recursive: true });
+    await fs.writeFile(newPersonalSkill, "updated");
+    const newPersonalSkillRealPath = await fs.realpath(newPersonalSkill);
+    nativeSkillPaths.push(newPersonalSkillRealPath);
+    await fixture.notify({ method: "skills/changed", params: {} });
+
+    await expect(startOrResumeThread(common)).resolves.toMatchObject({
+      threadId: "thread-refreshed-isolation",
+      lifecycle: { action: "started" },
+    });
+    const startRequests = request.mock.calls.filter(([method]) => method === "thread/start");
+    expect(startRequests).toHaveLength(2);
+    expect(startRequests[1]?.[1]).toMatchObject({
+      config: {
+        "skills.include_instructions": false,
+        "skills.config": [
+          { path: personalSkillRealPath, enabled: false },
+          { path: newPersonalSkillRealPath, enabled: false },
+        ],
+      },
+    });
+  } finally {
+    fixture.close();
+  }
 });

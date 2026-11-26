@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { applyMemoryWikiMutation } from "./apply.js";
 import { importChatGptConversations } from "./chatgpt-import.js";
 import { ingestMemoryWikiSource } from "./ingest.js";
+import { importMemoryWikiOkfBundle } from "./okf.js";
 import { writeImportedSourcePage } from "./source-page-shared.js";
 import { buildSourcePage } from "./source-page.test-helpers.js";
 import { createMemoryWikiTestHarness } from "./test-helpers.js";
@@ -23,26 +24,20 @@ vi.mock("openclaw/plugin-sdk/security-runtime", async (importOriginal) => {
   const actual = await importOriginal<typeof import("openclaw/plugin-sdk/security-runtime")>();
   return {
     ...actual,
+    readRegularFile: async (params: Parameters<typeof actual.readRegularFile>[0]) => {
+      injectPageReadFailure(params.filePath);
+      return actual.readRegularFile(params);
+    },
     root: async (...args: Parameters<typeof actual.root>) => {
       const vault = await actual.root(...args);
       return new Proxy(vault, {
         get(target, prop, receiver) {
-          if (prop !== "readText") {
+          if (prop !== "readText" && prop !== "readBytes") {
             return Reflect.get(target, prop, receiver);
           }
           return async (relativePath: string) => {
-            if (securityRuntimeMock.failReadTextAlwaysFor === relativePath) {
-              securityRuntimeMock.readTextFailureInjected = true;
-              throw securityRuntimeMock.readTextError;
-            }
-            if (
-              securityRuntimeMock.failReadTextOnceFor === relativePath &&
-              !securityRuntimeMock.readTextFailureInjected
-            ) {
-              securityRuntimeMock.readTextFailureInjected = true;
-              throw securityRuntimeMock.readTextOnceError;
-            }
-            return target.readText(relativePath);
+            injectPageReadFailure(relativePath);
+            return target[prop](relativePath);
           };
         },
       });
@@ -50,7 +45,29 @@ vi.mock("openclaw/plugin-sdk/security-runtime", async (importOriginal) => {
   };
 });
 
+function injectPageReadFailure(pagePath: string) {
+  if (securityRuntimeMock.failReadTextAlwaysFor === pagePath) {
+    securityRuntimeMock.readTextFailureInjected = true;
+    throw securityRuntimeMock.readTextError;
+  }
+  if (
+    securityRuntimeMock.failReadTextOnceFor === pagePath &&
+    !securityRuntimeMock.readTextFailureInjected
+  ) {
+    securityRuntimeMock.readTextFailureInjected = true;
+    throw securityRuntimeMock.readTextOnceError;
+  }
+}
+
 const { createTempDir, createVault } = createMemoryWikiTestHarness();
+
+async function addNotes(pagePath: string, note: string) {
+  const page = (await fs.readFile(pagePath, "utf8")).replace(
+    "<!-- openclaw:human:start -->\n<!-- openclaw:human:end -->",
+    () => `<!-- openclaw:human:start -->\n${note}\n<!-- openclaw:human:end -->`,
+  );
+  await fs.writeFile(pagePath, page, "utf8");
+}
 
 async function createChatGptImportFixture(prefix: string) {
   const { rootDir, config } = await createVault({ prefix });
@@ -116,50 +133,47 @@ describe("memory-wiki existing-page read retry", () => {
     securityRuntimeMock.readTextFailureInjected = false;
   });
 
-  it("preserves ingest notes after a transient existing-page read failure", async () => {
-    const rootDir = await createTempDir("memory-wiki-reingest-read-retry-");
-    const inputPath = path.join(rootDir, "roadmap.txt");
-    const { config } = await createVault({ rootDir: path.join(rootDir, "vault") });
+  it.each([undefined, "ENOENT"])(
+    "preserves ingest notes after a transient read failure (%s)",
+    async (code) => {
+      const rootDir = await createTempDir("memory-wiki-reingest-read-retry-");
+      const inputPath = path.join(rootDir, "roadmap.txt");
+      const { config } = await createVault({ rootDir: path.join(rootDir, "vault") });
 
-    await fs.writeFile(inputPath, "v1 content\n", "utf8");
-    await ingestMemoryWikiSource({
-      config,
-      inputPath,
-      nowMs: Date.UTC(2026, 3, 5, 12, 0, 0),
-    });
+      await fs.writeFile(inputPath, "v1 content\n", "utf8");
+      await ingestMemoryWikiSource({
+        config,
+        inputPath,
+        nowMs: Date.UTC(2026, 3, 5, 12, 0, 0),
+      });
 
-    const pagePath = path.join(config.vault.path, "sources", "roadmap.md");
-    const userNote = "KEY INSIGHT: covers the Q2 roadmap";
-    const edited = (await fs.readFile(pagePath, "utf8")).replace(
-      "<!-- openclaw:human:start -->\n<!-- openclaw:human:end -->",
-      `<!-- openclaw:human:start -->\n${userNote}\n<!-- openclaw:human:end -->`,
-    );
-    await fs.writeFile(pagePath, edited, "utf8");
+      const pagePath = path.join(config.vault.path, "sources", "roadmap.md");
+      const userNote = "KEY INSIGHT: covers the Q2 roadmap";
+      const edited = (await fs.readFile(pagePath, "utf8")).replace(
+        "<!-- openclaw:human:start -->\n<!-- openclaw:human:end -->",
+        `<!-- openclaw:human:start -->\n${userNote}\n<!-- openclaw:human:end -->`,
+      );
+      await fs.writeFile(pagePath, edited, "utf8");
 
-    await fs.writeFile(inputPath, "v2 content updated\n", "utf8");
-    const originalReadFile = fs.readFile.bind(fs);
-    let injectedFailure = false;
-    vi.spyOn(fs, "readFile").mockImplementation(
-      async (...args: Parameters<typeof fs.readFile>): ReturnType<typeof fs.readFile> => {
-        if (!injectedFailure && args[0] === pagePath && args[1] === "utf8") {
-          injectedFailure = true;
-          throw new Error("transient existing-page read failure");
-        }
-        return originalReadFile(...args);
-      },
-    );
+      await fs.writeFile(inputPath, "v2 content updated\n", "utf8");
+      securityRuntimeMock.failReadTextOnceFor = pagePath;
+      securityRuntimeMock.readTextOnceError = Object.assign(
+        new Error("transient page read failure"),
+        { code },
+      );
 
-    await ingestMemoryWikiSource({
-      config,
-      inputPath,
-      nowMs: Date.UTC(2026, 3, 6, 12, 0, 0),
-    });
+      await ingestMemoryWikiSource({
+        config,
+        inputPath,
+        nowMs: Date.UTC(2026, 3, 6, 12, 0, 0),
+      });
 
-    const after = await originalReadFile(pagePath, "utf8");
-    expect(injectedFailure).toBe(true);
-    expect(after).toContain("v2 content updated");
-    expect(after).toContain(userNote);
-  });
+      const after = await fs.readFile(pagePath, "utf8");
+      expect(securityRuntimeMock.readTextFailureInjected).toBe(true);
+      expect(after).toContain("v2 content updated");
+      expect(after).toContain(userNote);
+    },
+  );
 
   it("preserves imported notes after a transient existing-page read failure", async () => {
     const suiteRoot = await fs.mkdtemp(path.join(os.tmpdir(), "memory-wiki-source-page-"));
@@ -270,43 +284,6 @@ describe("memory-wiki existing-page read retry", () => {
     }
   });
 
-  it("updates ingested source pages when the existing page stays missing across retry", async () => {
-    const rootDir = await createTempDir("memory-wiki-reingest-persistent-read-");
-    const inputPath = path.join(rootDir, "roadmap.txt");
-    const { config } = await createVault({ rootDir: path.join(rootDir, "vault") });
-
-    await fs.writeFile(inputPath, "v1 content\n", "utf8");
-    await ingestMemoryWikiSource({
-      config,
-      inputPath,
-      nowMs: Date.UTC(2026, 3, 5, 12, 0, 0),
-    });
-
-    const pagePath = path.join(config.vault.path, "sources", "roadmap.md");
-    await fs.writeFile(inputPath, "v2 content updated\n", "utf8");
-    const originalReadFile = fs.readFile.bind(fs);
-    let remainingExistingPageReadFailures = 2;
-    vi.spyOn(fs, "readFile").mockImplementation(
-      async (...args: Parameters<typeof fs.readFile>): ReturnType<typeof fs.readFile> => {
-        if (remainingExistingPageReadFailures > 0 && args[0] === pagePath && args[1] === "utf8") {
-          remainingExistingPageReadFailures -= 1;
-          throw Object.assign(new Error("page disappeared"), { code: "ENOENT" });
-        }
-        return originalReadFile(...args);
-      },
-    );
-
-    const result = await ingestMemoryWikiSource({
-      config,
-      inputPath,
-      nowMs: Date.UTC(2026, 3, 6, 12, 0, 0),
-    });
-
-    expect(result.created).toBe(false);
-    expect(remainingExistingPageReadFailures).toBe(0);
-    await expect(originalReadFile(pagePath, "utf8")).resolves.toContain("v2 content updated");
-  });
-
   it("leaves ingested source pages unchanged after a persistent existing-page read failure", async () => {
     const rootDir = await createTempDir("memory-wiki-reingest-persistent-read-");
     const inputPath = path.join(rootDir, "roadmap.txt");
@@ -322,15 +299,9 @@ describe("memory-wiki existing-page read retry", () => {
     const pagePath = path.join(config.vault.path, "sources", "roadmap.md");
     const before = await fs.readFile(pagePath, "utf8");
     await fs.writeFile(inputPath, "v2 content updated\n", "utf8");
-    const originalReadFile = fs.readFile.bind(fs);
-    vi.spyOn(fs, "readFile").mockImplementation(
-      async (...args: Parameters<typeof fs.readFile>): ReturnType<typeof fs.readFile> => {
-        if (args[0] === pagePath && args[1] === "utf8") {
-          throw Object.assign(new Error("resource busy"), { code: "EBUSY" });
-        }
-        return originalReadFile(...args);
-      },
-    );
+    securityRuntimeMock.failReadTextAlwaysFor = pagePath;
+    const error = Object.assign(new Error("resource busy"), { code: "EBUSY" });
+    securityRuntimeMock.readTextError = error;
 
     await expect(
       ingestMemoryWikiSource({
@@ -338,9 +309,10 @@ describe("memory-wiki existing-page read retry", () => {
         inputPath,
         nowMs: Date.UTC(2026, 3, 6, 12, 0, 0),
       }),
-    ).rejects.toMatchObject({ code: "EBUSY" });
+    ).rejects.toMatchObject({ cause: error });
 
-    await expect(originalReadFile(pagePath, "utf8")).resolves.toBe(before);
+    expect(securityRuntimeMock.readTextFailureInjected).toBe(true);
+    await expect(fs.readFile(pagePath, "utf8")).resolves.toBe(before);
   });
 
   it("preserves synthesis notes and frontmatter after a transient existing-page read failure", async () => {
@@ -425,39 +397,27 @@ describe("memory-wiki existing-page read retry", () => {
     await expect(fs.readFile(pagePath, "utf8")).resolves.toBe(before);
   });
 
-  it("preserves chatgpt conversation notes after a transient existing-page read failure", async () => {
-    const { config, exportDir, pagePath } = await createChatGptImportFixture(
-      "memory-wiki-chatgpt-read-retry-",
+  it("leaves OKF concept pages unchanged after a persistent existing-page read failure", async () => {
+    const { rootDir, config } = await createVault({ prefix: "memory-wiki-okf-read-failure-" });
+    const bundlePath = path.join(rootDir, "bundle");
+    await fs.mkdir(bundlePath);
+    await fs.writeFile(
+      path.join(bundlePath, "customers.md"),
+      "---\ntype: Concept\ntitle: Customers\n---\nCustomer body.\n",
     );
-    const userNote = "HUMAN NOTE: verified against the airline booking.";
-    const edited = (await fs.readFile(pagePath, "utf8")).replace(
-      "<!-- openclaw:human:start -->\n<!-- openclaw:human:end -->",
-      `<!-- openclaw:human:start -->\n${userNote}\n<!-- openclaw:human:end -->`,
-    );
-    await fs.writeFile(pagePath, edited, "utf8");
+    const first = await importMemoryWikiOkfBundle({ config, bundlePath });
+    const pagePath = expectDefined(first.pagePaths[0], "imported OKF concept page");
+    const absolutePath = path.join(config.vault.path, pagePath);
+    await addNotes(absolutePath, "Handwritten note must survive the read failure.");
+    const before = await fs.readFile(absolutePath, "utf8");
+    securityRuntimeMock.failReadTextAlwaysFor = pagePath;
 
-    const originalReadFile = fs.readFile.bind(fs);
-    let injectedFailure = false;
-    vi.spyOn(fs, "readFile").mockImplementation(
-      async (...args: Parameters<typeof fs.readFile>): ReturnType<typeof fs.readFile> => {
-        if (!injectedFailure && args[0] === pagePath && args[1] === "utf8") {
-          injectedFailure = true;
-          throw Object.assign(new Error("page temporarily missing"), { code: "ENOENT" });
-        }
-        return originalReadFile(...args);
-      },
+    await expect(importMemoryWikiOkfBundle({ config, bundlePath })).rejects.toThrow(
+      "persistent existing-page read failure",
     );
 
-    const second = await importChatGptConversations({
-      config,
-      exportPath: exportDir,
-      nowMs: Date.UTC(2026, 3, 6, 12, 0, 0),
-    });
-
-    const after = await originalReadFile(pagePath, "utf8");
-    expect(injectedFailure).toBe(true);
-    expect(second.createdCount).toBe(0);
-    expect(after).toContain(userNote);
+    expect(securityRuntimeMock.readTextFailureInjected).toBe(true);
+    await expect(fs.readFile(absolutePath, "utf8")).resolves.toBe(before);
   });
 
   it("preserves chatgpt conversation notes containing replacement-pattern dollar sequences", async () => {
@@ -487,31 +447,5 @@ describe("memory-wiki existing-page read retry", () => {
     expect(second.updatedCount).toBe(0);
     expect(second.skippedCount).toBe(1);
     expect(after).toContain(userNote);
-  });
-
-  it("leaves a ChatGPT page unchanged after a persistent existing-page read failure", async () => {
-    const { config, exportDir, pagePath } = await createChatGptImportFixture(
-      "memory-wiki-chatgpt-persistent-read-",
-    );
-    const before = await fs.readFile(pagePath, "utf8");
-    const originalReadFile = fs.readFile.bind(fs);
-    vi.spyOn(fs, "readFile").mockImplementation(
-      async (...args: Parameters<typeof fs.readFile>): ReturnType<typeof fs.readFile> => {
-        if (args[0] === pagePath && args[1] === "utf8") {
-          throw Object.assign(new Error("resource busy"), { code: "EBUSY" });
-        }
-        return originalReadFile(...args);
-      },
-    );
-
-    await expect(
-      importChatGptConversations({
-        config,
-        exportPath: exportDir,
-        nowMs: Date.UTC(2026, 3, 6, 12, 0, 0),
-      }),
-    ).rejects.toMatchObject({ code: "EBUSY" });
-
-    await expect(originalReadFile(pagePath, "utf8")).resolves.toBe(before);
   });
 });

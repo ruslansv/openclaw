@@ -1,4 +1,4 @@
-import { lstatSync, symlinkSync, unlinkSync, type Stats } from "node:fs";
+import { lstatSync, statSync, symlinkSync, unlinkSync, type Stats } from "node:fs";
 // Links plugin peer packages for local development installs.
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -8,6 +8,7 @@ import { hasErrnoCode } from "../infra/errors.js";
 import { resolveUserPath } from "../infra/home-dir.js";
 import { readRootJsonObjectSync } from "../infra/json-files.js";
 import { resolveOpenClawPackageRootSync } from "../infra/openclaw-root.js";
+import { sameFsObject } from "../infra/path-case.js";
 import { isPathInside } from "../infra/path-guards.js";
 import { resolvePluginInstallDir } from "./install-paths.js";
 import { listNpmPackageDirs } from "./npm-package-dirs.js";
@@ -174,6 +175,19 @@ function auditOpenClawPeerDependency(params: {
   }
   const expectedTarget = safeRealpathSync(params.hostRoot) ?? params.hostRoot;
   if (currentTarget !== expectedTarget) {
+    // Native realpath can preserve the Windows junction's spelling. Compare the
+    // full filesystem identity, not a rounded inode or a case-folded string.
+    try {
+      const identity = statSync(currentTarget, { bigint: true });
+      if (
+        identity.ino !== 0n &&
+        sameFsObject(identity, statSync(expectedTarget, { bigint: true }))
+      ) {
+        return null;
+      }
+    } catch {
+      // Keep the mismatch visible if physical identity cannot be established.
+    }
     return issue(`${linkPath} points to ${currentTarget} instead of ${expectedTarget}`);
   }
   return null;
@@ -269,6 +283,15 @@ async function linkOpenClawPeerDependency(params: {
   if (currentTarget === expectedTarget) {
     return "unchanged";
   }
+  if (currentTarget) {
+    const identity = await fs.stat(currentTarget, { bigint: true }).catch(() => null);
+    if (identity && identity.ino !== 0n) {
+      const hostIdentity = await fs.stat(expectedTarget, { bigint: true }).catch(() => null);
+      if (hostIdentity && sameFsObject(identity, hostIdentity)) {
+        return "unchanged";
+      }
+    }
+  }
 
   const warn = (error: unknown): "skipped" => {
     params.beforePersistentApply?.();
@@ -276,6 +299,7 @@ async function linkOpenClawPeerDependency(params: {
     return "skipped";
   };
   let existing: Stats | null;
+  let previousTarget = currentTarget;
   try {
     existing = await fs.lstat(linkPath).catch((error: unknown) => {
       if (hasErrnoCode(error, "ENOENT")) {
@@ -283,6 +307,9 @@ async function linkOpenClawPeerDependency(params: {
       }
       throw error;
     });
+    if (existing?.isSymbolicLink()) {
+      previousTarget = path.resolve(nodeModulesDir, await fs.readlink(linkPath));
+    }
     if (
       existing &&
       !existing.isSymbolicLink() &&
@@ -315,6 +342,11 @@ async function linkOpenClawPeerDependency(params: {
   params.beforePersistentApply?.();
   try {
     symlinkSync(params.hostRoot, linkPath, "junction");
+    if (previousTarget) {
+      params.logger.warn?.(
+        `Repaired OpenClaw host link at ${linkPath}: ${previousTarget} -> ${expectedTarget}`,
+      );
+    }
     params.logger.info?.(`Linked peerDependency "openclaw" -> ${params.hostRoot}`);
     return "linked";
   } catch (error) {

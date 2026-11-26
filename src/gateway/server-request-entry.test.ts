@@ -15,6 +15,7 @@ import { dispatchGatewayRequestInProcessRaw } from "./server-in-process-dispatch
 import { createGatewayKernel } from "./server-kernel.js";
 import { createLazyCoreHandlers } from "./server-methods/lazy-core-handlers.js";
 import type { GatewayRequestHandler } from "./server-methods/types.js";
+import { GatewayRequestEntryLifetime } from "./server-request-entry.js";
 import {
   createDispatchTestHarness,
   createOperatorWsClient,
@@ -43,6 +44,18 @@ vi.mock("./server/ws-connection/request-start.js", async (importOriginal) => {
       return started?.then(() => boundaries.start()) ?? null;
     },
   };
+});
+
+it("separates admission fencing from retained execution retirement", async () => {
+  const lifetime = new GatewayRequestEntryLifetime();
+  lifetime.beginClose();
+  expect(lifetime.signal.aborted).toBe(true);
+  expect(lifetime.retainedSignal.aborted).toBe(false);
+  const restart = new Error("typed restart reason");
+  lifetime.retire(restart);
+  expect(lifetime.retainedSignal.reason).toBe(restart);
+  await lifetime.sealAndJoin();
+  expect(lifetime.retainedSignal.reason).toBe(restart);
 });
 
 describe("Gateway request entry lifetime", { concurrent: false }, () => {
@@ -170,7 +183,7 @@ describe("Gateway request entry lifetime", { concurrent: false }, () => {
           client,
         );
         await reached.promise;
-        closing = kernel.beginClosePrelude().then(() => {
+        closing = kernel.prepareClose().then(() => {
           closeSettled = true;
         });
         await nextTurn();
@@ -232,7 +245,7 @@ describe("Gateway request entry lifetime", { concurrent: false }, () => {
         await nextTurn();
         expect(waiter).not.toHaveBeenCalled();
         expect(harness.send).not.toHaveBeenCalled();
-        closing = kernel.beginClosePrelude().then(() => {
+        closing = kernel.prepareClose().then(() => {
           events.push("closed");
         });
         await vi.waitFor(() => expect(events).toContain("closed"));
@@ -308,7 +321,7 @@ describe("Gateway request entry lifetime", { concurrent: false }, () => {
             owner: { kind: "aux", area: "entry-test" },
             scope: "operator.admin",
             handler: async ({ respond }: Parameters<GatewayRequestHandler>[0]) => {
-              await kernel.beginClosePrelude();
+              await kernel.prepareClose();
               respond(true, { closed: true });
             },
           },
@@ -337,7 +350,7 @@ describe("Gateway request entry lifetime", { concurrent: false }, () => {
     registry.register(node, { pairingIdentity: "paired", pairingGeneration: "current" });
     const context = { ...kernel.gatewayRequestContext, nodeRegistry: registry };
     const ready = createDeferredCore<string>();
-    await kernel.beginClosePrelude();
+    await kernel.prepareClose();
     markGatewayRestartDraining();
     const invoked = registry.invokeLifecycle({
       nodeId: "entry-node",
@@ -433,7 +446,7 @@ describe("Gateway request entry lifetime", { concurrent: false }, () => {
     let closing: Promise<void> | undefined;
     try {
       await reached.promise;
-      closing = kernel.beginClosePrelude().then(() => {
+      closing = kernel.prepareClose().then(() => {
         closeSettled = true;
       });
       await nextTurn();

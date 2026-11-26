@@ -3,11 +3,9 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import type { LookupFn } from "openclaw/plugin-sdk/ssrf-runtime";
 import { withFetchPreconnect } from "openclaw/plugin-sdk/test-env";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import {
-  FeishuStreamingFinalizationError,
-  FeishuStreamingSession,
-  mergeStreamingText,
-} from "./streaming-card.js";
+import { readRequestBody, stripDispatcher, writeOversizedJson } from "./http.test-support.js";
+import { FeishuStreamingFinalizationError, FeishuStreamingSession } from "./streaming-card.js";
+import { createStreamingSession, type StreamingFetchDeps } from "./streaming-card.test-support.js";
 
 const FEISHU_JSON_MAX_BYTES = 16 * 1024 * 1024;
 type FeishuStreamingFetch = typeof fetch;
@@ -26,12 +24,6 @@ type LocalServer = {
   stop: () => Promise<void>;
 };
 
-type DispatcherInit = RequestInit & { dispatcher?: unknown };
-type StreamingFetchDeps = {
-  fetchImpl: FeishuStreamingFetch;
-  lookupFn: LookupFn;
-};
-
 type StreamingRequest = {
   url: URL;
   body: string;
@@ -45,14 +37,6 @@ const HERMETIC_PUBLIC_LOOKUP_ADDRESS = "93.184.216.34";
 const hermeticPublicLookup: LookupFn = async () => [
   { address: HERMETIC_PUBLIC_LOOKUP_ADDRESS, family: 4 },
 ];
-
-async function readRequestBody(req: IncomingMessage): Promise<string> {
-  let body = "";
-  for await (const chunk of req) {
-    body += String(chunk);
-  }
-  return body;
-}
 
 async function startLocalServer(
   handler: (request: StreamingRequest) => void | Promise<void>,
@@ -86,14 +70,6 @@ async function startLocalServer(
       });
     });
   });
-}
-
-function stripDispatcher(init: RequestInit | undefined): RequestInit | undefined {
-  if (!init || !("dispatcher" in init)) {
-    return init;
-  }
-  const { dispatcher: _dispatcher, ...rest } = init as DispatcherInit;
-  return rest;
 }
 
 function createLocalRedirectFetch(port: number): FeishuStreamingFetch {
@@ -146,48 +122,6 @@ function jsonResponse(payload: unknown, status = 200): Response {
   });
 }
 
-function writeOversizedJson(
-  res: ServerResponse,
-  totalBytes: number,
-): { bytesPulled: () => number; canceled: () => boolean } {
-  const chunk = Buffer.alloc(1024 * 1024, 0x20);
-  let bytesPulled = 0;
-  let canceled = false;
-  let ended = false;
-  res.writeHead(200, { "content-type": "application/json" });
-  res.on("close", () => {
-    if (!ended && bytesPulled < totalBytes) {
-      canceled = true;
-    }
-  });
-  const prefix = Buffer.from('{"code":0,"msg":"ok","tenant_access_token":"token","padding":"');
-  bytesPulled += prefix.byteLength;
-  res.write(prefix);
-  const sendChunk = () => {
-    if (bytesPulled >= totalBytes) {
-      if (!res.destroyed) {
-        ended = true;
-        res.end('"}');
-      }
-      return;
-    }
-    const remaining = totalBytes - bytesPulled;
-    const size = Math.min(chunk.byteLength, remaining);
-    bytesPulled += size;
-    const ok = res.write(chunk.subarray(0, size));
-    if (ok) {
-      setImmediate(sendChunk);
-      return;
-    }
-    res.once("drain", sendChunk);
-  };
-  setImmediate(sendChunk);
-  return {
-    bytesPulled: () => bytesPulled,
-    canceled: () => canceled || (!ended && bytesPulled < totalBytes),
-  };
-}
-
 function setStreamingSessionInternals(
   session: FeishuStreamingSession,
   values: {
@@ -216,7 +150,7 @@ function createActiveSession(
     log?: (message: string) => void;
   },
 ): FeishuStreamingSession {
-  const session = new FeishuStreamingSession(
+  const session = createStreamingSession(
     {} as never,
     { appId: options.cardId, appSecret: "secret" },
     options.log,
@@ -351,7 +285,7 @@ describe("FeishuStreamingSession", () => {
     const client = {
       im: { message: { create, reply, delete: remove } },
     } as unknown as ConstructorParameters<typeof FeishuStreamingSession>[0];
-    const session = new FeishuStreamingSession(
+    const session = createStreamingSession(
       client,
       { appId: params.accountId, appSecret: "test-secret" },
       undefined,
@@ -506,21 +440,20 @@ describe("FeishuStreamingSession", () => {
   });
 
   it("rejects oversized streaming tenant-token JSON before buffering the full body", async () => {
-    let streamState:
-      | {
-          bytesPulled: () => number;
-          canceled: () => boolean;
-        }
-      | undefined;
+    let streamState: ReturnType<typeof writeOversizedJson> | undefined;
     const deps = await createStreamingFetch(({ url, res }) => {
       if (url.pathname.includes("/auth/")) {
-        streamState = writeOversizedJson(res, FEISHU_JSON_MAX_BYTES * 2);
+        streamState = writeOversizedJson(
+          res,
+          FEISHU_JSON_MAX_BYTES,
+          '{"code":0,"msg":"ok","tenant_access_token":"token","padding":"',
+        );
         return;
       }
       writeJson(res, { code: 0, msg: "ok", data: { card_id: "card_oversized_token" } });
     });
 
-    const session = new FeishuStreamingSession(
+    const session = createStreamingSession(
       {} as never,
       {
         appId: "app_oversized_token",
@@ -533,6 +466,7 @@ describe("FeishuStreamingSession", () => {
     await expect(session.start("chat_id", "open_id")).rejects.toThrow(
       /feishu\.streaming-card\.token: JSON response exceeds \d+ bytes/,
     );
+    await expect(streamState?.clientClosed).resolves.toBeUndefined();
     expect(streamState?.canceled()).toBe(true);
     expect(streamState?.bytesPulled()).toBeLessThan(FEISHU_JSON_MAX_BYTES * 2);
     console.log(
@@ -575,7 +509,7 @@ describe("FeishuStreamingSession", () => {
       lookupFn: hermeticPublicLookup,
     };
 
-    const session = new FeishuStreamingSession(
+    const session = createStreamingSession(
       {} as never,
       {
         appId: "app_stalled_token",
@@ -603,12 +537,7 @@ describe("FeishuStreamingSession", () => {
   });
 
   it("rejects oversized streaming card-create JSON before buffering the full body", async () => {
-    let streamState:
-      | {
-          bytesPulled: () => number;
-          canceled: () => boolean;
-        }
-      | undefined;
+    let streamState: ReturnType<typeof writeOversizedJson> | undefined;
     const deps = await createStreamingFetch(({ url, res }) => {
       if (url.pathname.includes("/auth/")) {
         writeJson(res, {
@@ -619,10 +548,14 @@ describe("FeishuStreamingSession", () => {
         });
         return;
       }
-      streamState = writeOversizedJson(res, FEISHU_JSON_MAX_BYTES * 2);
+      streamState = writeOversizedJson(
+        res,
+        FEISHU_JSON_MAX_BYTES,
+        '{"code":0,"msg":"ok","tenant_access_token":"token","padding":"',
+      );
     });
 
-    const session = new FeishuStreamingSession(
+    const session = createStreamingSession(
       {
         im: {
           message: {
@@ -641,6 +574,7 @@ describe("FeishuStreamingSession", () => {
     await expect(session.start("chat_id", "open_id")).rejects.toThrow(
       /feishu\.streaming-card\.create: JSON response exceeds \d+ bytes/,
     );
+    await expect(streamState?.clientClosed).resolves.toBeUndefined();
     expect(streamState?.canceled()).toBe(true);
     expect(streamState?.bytesPulled()).toBeLessThan(FEISHU_JSON_MAX_BYTES * 2);
     console.log(
@@ -673,6 +607,39 @@ describe("FeishuStreamingSession", () => {
       sequence: 2,
       uuid: "s_card_1_2",
     });
+  });
+
+  it("reopens a timed-out streaming window on the same card and retries the write", async () => {
+    const requests: string[] = [];
+    let streaming = false;
+    const deps = createMemoryFetch((url, body) => {
+      if (url.pathname.includes("/auth/")) {
+        return jsonResponse({ code: 0, tenant_access_token: "token", expire: 7200 });
+      }
+      const { sequence, settings, content } = JSON.parse(body);
+      const mode = settings && JSON.parse(settings).config.streaming_mode;
+      requests.push(`${sequence} ${settings ? `streaming_mode=${mode}` : content}`);
+      if (settings) {
+        streaming = mode;
+      } else if (!streaming) {
+        return jsonResponse({ code: 200_850, msg: "card streaming timeout" }, 400);
+      }
+      return jsonResponse({ code: 0, msg: "ok" });
+    });
+    const session = createActiveSession(deps, {
+      cardId: "card_window",
+      messageId: "om_window",
+      text: "part one",
+    });
+
+    await session.update("part one\npart two\n");
+
+    expect(requests).toEqual([
+      "2 part one\npart two\n",
+      "3 streaming_mode=false",
+      "4 streaming_mode=true",
+      "5 part one\npart two\n",
+    ]);
   });
 
   it("retries the same throttled snapshot after a CardKit body error", async () => {
@@ -808,7 +775,7 @@ describe("FeishuStreamingSession", () => {
       return jsonResponse({ code: 0, msg: "ok" });
     });
     const log = vi.fn();
-    const session = new FeishuStreamingSession(
+    const session = createStreamingSession(
       {} as never,
       { appId: "app_rejected_pending_reasoning_close", appSecret: "secret" },
       log,
@@ -1067,6 +1034,41 @@ describe("FeishuStreamingSession", () => {
     );
   });
 
+  it("reports the final text as not accepted when CardKit rejects the final update after a visible preview", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(4_600);
+    const updateBodies: string[] = [];
+    const replaceBodies: string[] = [];
+    // CardKit closes streaming mode ~10 minutes after it was enabled; every later
+    // content write is rejected while the earlier preview stays visible in the chat.
+    const deps = mockFetches(updateBodies, new Set<number>(), replaceBodies, new Map([[0, 500]]));
+    const log = vi.fn();
+
+    const session = createActiveSession(deps, {
+      cardId: "card_8",
+      messageId: "om_8",
+      text: "working",
+      lastUpdateTime: 3_000,
+      log,
+    });
+
+    await expect(session.closeWithResult("working\n\nfinal answer")).rejects.toMatchObject({
+      name: "FeishuStreamingFinalizationError",
+      result: {
+        visibleReplySent: true,
+        content: "working",
+        messageId: "om_8",
+        finalTextAccepted: false,
+      },
+    });
+
+    expect(updateBodies).toHaveLength(1);
+    expect(replaceBodies).toHaveLength(0);
+    expect(log).toHaveBeenCalledWith(
+      "Final update failed: Error: Update card content failed with HTTP 500",
+    );
+  });
+
   it("reports no visible content when final close update fails before any accepted text", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(4_800);
@@ -1104,7 +1106,7 @@ describe("FeishuStreamingSession", () => {
       expire: Number.MAX_SAFE_INTEGER,
     }));
 
-    await new FeishuStreamingSession(
+    await createStreamingSession(
       client,
       {
         appId: "app_unsafe_token_expiry",
@@ -1116,7 +1118,7 @@ describe("FeishuStreamingSession", () => {
     expect(authTokens).toEqual(["token-1"]);
 
     vi.setSystemTime(Date.now() + 7200 * 1000 - 60_000 + 1);
-    await new FeishuStreamingSession(
+    await createStreamingSession(
       client,
       {
         appId: "app_unsafe_token_expiry",
@@ -1137,7 +1139,7 @@ describe("FeishuStreamingSession", () => {
       tenant_access_token: token,
     }));
 
-    await new FeishuStreamingSession(
+    await createStreamingSession(
       client,
       {
         appId: "app_invalid_clock_token_expiry",
@@ -1149,7 +1151,7 @@ describe("FeishuStreamingSession", () => {
     expect(authTokens).toEqual(["token-1"]);
 
     dateNow.mockReturnValue(7200 * 1000 - 60_000 + 1);
-    await new FeishuStreamingSession(
+    await createStreamingSession(
       client,
       {
         appId: "app_invalid_clock_token_expiry",
@@ -1172,7 +1174,7 @@ describe("FeishuStreamingSession", () => {
       expire: 7200,
     }));
 
-    await new FeishuStreamingSession(
+    await createStreamingSession(
       client,
       {
         appId: "app_invalid_clock_cache_miss",
@@ -1184,7 +1186,7 @@ describe("FeishuStreamingSession", () => {
     expect(authTokens).toEqual(["token-1"]);
 
     dateNow.mockReturnValue(8_640_000_000_000_001);
-    await new FeishuStreamingSession(
+    await createStreamingSession(
       client,
       {
         appId: "app_invalid_clock_cache_miss",
@@ -1196,26 +1198,6 @@ describe("FeishuStreamingSession", () => {
 
     expect(authTokens).toEqual(["token-1", "token-2"]);
     dateNow.mockRestore();
-  });
-});
-
-describe("mergeStreamingText", () => {
-  it("keeps previous text when the next partial is empty or redundant", () => {
-    expect(mergeStreamingText("hello", "")).toBe("hello");
-    expect(mergeStreamingText("hello world", "hello")).toBe("hello world");
-  });
-
-  it("appends fragmented chunks without injecting newlines", () => {
-    expect(mergeStreamingText("hello wor", "ld")).toBe("hello world");
-    expect(mergeStreamingText("line1", "line2")).toBe("line1line2");
-  });
-
-  it("merges overlap between adjacent partial snapshots", () => {
-    expect(mergeStreamingText("好的，让我", "让我再读取一遍")).toBe("好的，让我再读取一遍");
-    expect(mergeStreamingText("revision_id: 552", "2，一点变化都没有")).toBe(
-      "revision_id: 552，一点变化都没有",
-    );
-    expect(mergeStreamingText("abc", "cabc")).toBe("cabc");
   });
 });
 /* oxlint-disable max-lines -- TODO: split this grandfathered oversized file. */

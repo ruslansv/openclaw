@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
+import { realpathSync } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -15,6 +16,7 @@ import {
   type ResolvePreferredOpenClawTmpDirOptions,
 } from "./tmp-openclaw-dir.js";
 import type {
+  UpdateDatabaseGenerationObservation,
   UpdateDatabaseGenerations,
   UpdateDatabaseWriteReceipt,
 } from "./update-database-generations.js";
@@ -26,6 +28,12 @@ import type {
   UpdateDoctorConfigChange,
   UpdateDoctorConfigWriteRefusal,
 } from "./update-doctor-config.js";
+import { UpdateDoctorLintFindingSchema } from "./update-doctor-lint-schema.js";
+import {
+  matchesUpdateDoctorGeneration,
+  runWithUpdateDoctorMigrationCapture,
+  type UpdateDoctorMigrationCapture,
+} from "./update-doctor-migration-attribution.js";
 import { normalizeUpdateFailureFacts, type UpdateFailureFact } from "./update-failure-facts.js";
 import { UpdateFailureFactSchema } from "./update-run-schema.js";
 
@@ -52,6 +60,9 @@ const configFileWriteSchema = z.object({
   inputHash: configHashSchema.optional(),
   hash: configHashSchema,
 });
+export const UpdateDoctorDeferredInspectionCheckIdsSchema = z
+  .array(UpdateDoctorLintFindingSchema.shape.checkId.max(256))
+  .max(128);
 const DoctorMaintenanceRefusalSchema = z.discriminatedUnion("kind", [
   z.object({
     kind: z.literal("deferred"),
@@ -80,6 +91,8 @@ const doctorResultEvidence = {
     .optional()
     .catch(undefined),
   warnings: z.array(z.string()).optional(),
+  deferredInspectionCheckIds:
+    UpdateDoctorDeferredInspectionCheckIdsSchema.optional().catch(undefined),
   maintenanceRefusal: DoctorMaintenanceRefusalSchema.optional(),
   // Invalid optional diagnostics cannot change the child's classified outcome.
   failureFacts: z.array(UpdateFailureFactSchema).catch([]).optional(),
@@ -144,17 +157,9 @@ export function collectUpdateDoctorFailureFacts(error: unknown): UpdateFailureFa
 
 /** Keep optional health diagnostics bounded across Doctor and its update parent. */
 export function normalizeUpdatePostInstallDoctorWarnings(warnings: readonly string[]): string[] {
-  const normalized: string[] = [];
-  for (const warning of warnings) {
-    const message = truncateUtf16Safe(warning.trim(), 500);
-    if (message) {
-      normalized.push(message);
-      if (normalized.length === 32) {
-        break;
-      }
-    }
-  }
-  return normalized;
+  return [
+    ...new Set(warnings.map((warning) => truncateUtf16Safe(warning.trim(), 500)).filter(Boolean)),
+  ].slice(0, 32);
 }
 
 export type DoctorConfigCapture = {
@@ -164,13 +169,17 @@ export type DoctorConfigCapture = {
   fileWrites?: Record<string, z.infer<typeof configFileWriteSchema>>;
   configChanges: UpdateDoctorConfigChange[];
   configWriteRefusal?: UpdateDoctorConfigWriteRefusal;
+  deferredInspectionCheckIds?: string[];
 };
 export type UpdateDoctorWriteAuthority = {
+  /** Parent Doctor phase deadline for nested managed-service inspection. */
+  serviceInspectionDeadlineAtMs?: number;
   inputHash: string;
   assertCurrent: () => void;
   commandAuthority?: import("./update-managed-command-custody.js").ManagedCommandProcessAuthority;
   postCoreSchemaRepair?: { runId: string; assertCurrent: () => void };
   databaseGenerations?: UpdateDatabaseGenerations;
+  databaseWriteCapture?: ReturnType<typeof createUpdateDoctorDatabaseWriteCapture>;
   originalRecoveryCapture?: {
     runId: string;
     installRoot: string;
@@ -192,18 +201,22 @@ export function createUpdateDoctorDatabaseWriteCapture(
   if (!input) {
     return undefined;
   }
-  let expectedGenerations: UpdateDatabaseGenerations | undefined = { ...input };
-  let fromGenerations: UpdateDatabaseGenerations | undefined;
+  let expectedGenerations: Record<string, UpdateDatabaseGenerationObservation> | undefined =
+    Object.fromEntries(
+      Object.entries(input).map(([pathname, generation]) => [pathname, { generation }]),
+    );
+  const fromGenerations = { ...input };
   let unchanged = true;
   let receipt: UpdateDatabaseWriteReceipt | undefined;
   const read = async () => {
     if (!expectedGenerations) {
       return undefined;
     }
-    let generations: UpdateDatabaseGenerations;
+    let observations: Record<string, UpdateDatabaseGenerationObservation>;
     try {
-      const { readUpdateDatabaseGenerationsIsolated } = await import("./update-candidate-state.js");
-      generations = await readUpdateDatabaseGenerationsIsolated(
+      const { readUpdateDatabaseGenerationObservationsIsolated } =
+        await import("./update-candidate-state.js");
+      observations = await readUpdateDatabaseGenerationObservationsIsolated(
         Object.keys(expectedGenerations),
         options,
       );
@@ -220,30 +233,84 @@ export function createUpdateDoctorDatabaseWriteCapture(
       return undefined;
     }
     options.assertCurrent?.();
-    return generations;
+    return observations;
+  };
+  const key = (pathname: string) => {
+    const canonical = realpathSync.native(pathname);
+    const keys = Object.keys(fromGenerations).filter((entry) => {
+      try {
+        return realpathSync.native(entry) === canonical;
+      } catch {
+        return false;
+      }
+    });
+    if (keys.length !== 1) {
+      throw new Error("Receipt source must match exactly one original capture key.");
+    }
+    return keys[0]!;
+  };
+  const authority: UpdateDoctorMigrationCapture = {
+    expected: (pathname) => expectedGenerations?.[key(pathname)],
+    assertCurrent() {
+      options.signal.throwIfAborted();
+      options.assertCurrent?.();
+    },
+    accept(pathname, before, after) {
+      authority.assertCurrent();
+      const originalKey = key(pathname);
+      if (
+        !unchanged ||
+        !expectedGenerations ||
+        expectedGenerations[originalKey]?.generation !== before
+      ) {
+        throw new Error("Receipt no longer matches the original Doctor capture.");
+      }
+      expectedGenerations[originalKey] = { generation: after };
+    },
+    refuse(message) {
+      unchanged = false;
+      options.warn(message);
+    },
+  };
+  const verify = (observations: Record<string, UpdateDatabaseGenerationObservation>) => {
+    if (!expectedGenerations || !unchanged) {
+      return;
+    }
+    for (const [pathname, expected] of Object.entries(expectedGenerations)) {
+      const observed = observations[pathname];
+      if (!observed || !matchesUpdateDoctorGeneration(expected, observed)) {
+        unchanged = false;
+        return;
+      }
+    }
+    // Bind only verified observations. This carries the known rebuilt form into
+    // subsequent admissions without changing the original rollback baseline.
+    expectedGenerations = observations;
   };
   return {
     get receipt() {
       return receipt;
     },
+    run<T>(operation: () => T): T {
+      return runWithUpdateDoctorMigrationCapture(authority, operation);
+    },
     async admit() {
       receipt = undefined;
-      const generations = await read();
-      if (generations && expectedGenerations) {
-        fromGenerations ??= generations;
+      const observations = await read();
+      if (observations) {
         // Earlier receipts or another process's writes must never become our baseline.
-        unchanged &&= Object.entries(expectedGenerations).every(
-          ([pathname, generation]) => generations[pathname] === generation,
-        );
+        verify(observations);
       }
+      // Drift prevents automatic restoration, not forward repair under maintenance custody.
     },
     async settle() {
-      const generations = await read();
-      if (generations && expectedGenerations) {
+      const observations = await read();
+      if (observations) {
         // Maintenance excludes Gateway writers, not independent SQLite writers.
         // Without transaction attribution, even Doctor-time changes are unknown.
-        unchanged &&= Object.entries(expectedGenerations).every(
-          ([pathname, generation]) => generations[pathname] === generation,
+        verify(observations);
+        const generations = Object.fromEntries(
+          Object.entries(observations).map(([pathname, { generation }]) => [pathname, generation]),
         );
         receipt = { unchanged, fromGenerations, generations };
       }
@@ -255,6 +322,19 @@ const doctorConfigWrites = new AsyncLocalStorage<{
   capture: DoctorConfigCapture;
   authority?: UpdateDoctorWriteAuthority;
 }>();
+
+/** Deferral requires an owned result channel, not just an inherited marker. */
+export function recordUpdateDoctorDeferredInspectionChecks(
+  checkIds: string[],
+): string[] | undefined {
+  const capture = doctorConfigWrites.getStore()?.capture;
+  if (!capture) {
+    return undefined;
+  }
+  return (capture.deferredInspectionCheckIds = UpdateDoctorDeferredInspectionCheckIdsSchema.parse([
+    ...new Set([...(capture.deferredInspectionCheckIds ?? []), ...checkIds]),
+  ]));
+}
 
 export function captureUpdateDoctorConfigWrites<T>(
   configPath: string,
@@ -399,7 +479,7 @@ export function recordUpdateDoctorConfigWriteRefusal(
 }
 
 export function createUpdatePostInstallDoctorResultPath(
-  options?: Pick<ResolvePreferredOpenClawTmpDirOptions, "tmpdir">,
+  options?: Pick<ResolvePreferredOpenClawTmpDirOptions, "tmpdir" | "stateDir">,
 ): string {
   return path.join(
     resolvePreferredOpenClawTmpDir(options),
@@ -409,7 +489,7 @@ export function createUpdatePostInstallDoctorResultPath(
 
 function resolveSafeUpdatePostInstallDoctorResultPath(
   resultPath: string,
-  options?: Pick<ResolvePreferredOpenClawTmpDirOptions, "tmpdir">,
+  options?: Pick<ResolvePreferredOpenClawTmpDirOptions, "tmpdir" | "stateDir">,
 ): string {
   const tempRoot = path.resolve(resolvePreferredOpenClawTmpDir(options));
   const resolvedPath = path.resolve(resultPath);
@@ -439,22 +519,27 @@ export async function writeUpdatePostInstallDoctorResult(params: {
   resultPath: string;
   result: UpdatePostInstallDoctorResult;
 }): Promise<void> {
+  const result = normalizeUpdatePostInstallDoctorResult(params.result);
+  if (params.resultPath === "-") {
+    // Native update owners consume the final classified result after the child settles.
+    const { defaultRuntime } = await import("../runtime.js");
+    defaultRuntime.writeStdout(
+      `${UPDATE_POST_INSTALL_DOCTOR_RESULT_PATH_ENV}=${JSON.stringify(result)}`,
+    );
+    return;
+  }
   const resultPath = resolveSafeUpdatePostInstallDoctorResultPath(params.resultPath);
   // Advisory details can contain config-derived IDs; pre-existing paths must fail closed.
-  await fs.writeFile(
-    resultPath,
-    `${JSON.stringify(normalizeUpdatePostInstallDoctorResult(params.result))}\n`,
-    {
-      encoding: "utf8",
-      mode: 0o600,
-      flag: "wx",
-    },
-  );
+  await fs.writeFile(resultPath, `${JSON.stringify(result)}\n`, {
+    encoding: "utf8",
+    mode: 0o600,
+    flag: "wx",
+  });
 }
 
 export async function consumeUpdatePostInstallDoctorResult(
   resultPath: string,
-  options?: Pick<ResolvePreferredOpenClawTmpDirOptions, "tmpdir">,
+  options?: Pick<ResolvePreferredOpenClawTmpDirOptions, "tmpdir" | "stateDir">,
 ): Promise<UpdatePostInstallDoctorResult | null> {
   let safeResultPath: string;
   try {

@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { useAutoCleanupTempDirTracker } from "../helpers/temp-dir.js";
+import { createIndependentPrFixtureEnv } from "./pr-wrapper.test-support.js";
 
 const tempDirs = useAutoCleanupTempDirTracker(afterEach);
 const mergeScript = join(process.cwd(), "scripts/pr-lib/merge.sh");
@@ -202,8 +203,8 @@ function prepareBody(scenario: BodyScenario, parentEnv: NodeJS.ProcessEnv = proc
   writeFileSync(
     join(root, "gh"),
     `#!/usr/bin/env node
-const fs = require("node:fs");
-const { execFileSync } = require("node:child_process");
+import fs from "node:fs";
+import { execFileSync } from "node:child_process";
 const args = process.argv.slice(2);
 if (args[0] !== "api" || args[1] !== "--hostname" || args[2] !== "fixture.github.invalid") {
   throw new Error("Expected the bound attribution repository host");
@@ -261,9 +262,7 @@ file=$(prepare_squash_merge_body 123 "$snapshot")
     cwd: sourceRepo,
     encoding: "utf8",
     env: {
-      ...parentEnv,
-      // This fixture sources candidate code, not the supervising wrapper snapshot.
-      OPENCLAW_PR_GITHUB_SNAPSHOT_ROOT: undefined,
+      ...createIndependentPrFixtureEnv(parentEnv),
       OPENCLAW_GH_BIN: join(root, "gh"),
       PATH: `${root}:${process.env.PATH}`,
       ...(scenario.configuredTrailer
@@ -334,12 +333,13 @@ file=$(prepare_squash_merge_body 123 "$snapshot")
 }
 
 describePosix("native squash attribution", () => {
-  it("composes the real body despite unrelated inherited snapshot and gh selectors", () => {
+  it("composes the real body despite unrelated inherited PR controls and gh selectors", () => {
     const result = prepareBody(
       { sourceMessages: ["Repair"] },
       {
         ...process.env,
         OPENCLAW_PR_GITHUB_SNAPSHOT_ROOT: tempDirs.make("unrelated-merge-snapshot-"),
+        OPENCLAW_PR_LOCK_NOTIFY_FD: "3",
         OPENCLAW_GH_BIN: join(tempDirs.make("unrelated-gh-selector-"), "must-not-run"),
       },
     );
@@ -347,6 +347,7 @@ describePosix("native squash attribution", () => {
     expect(result.mergeBody).toBe(
       "Server description\n\nCo-authored-by: Maintainer <maintainer@example.com>\n",
     );
+    expect(result.authorRequests).toHaveLength(1);
   });
 
   it.each([

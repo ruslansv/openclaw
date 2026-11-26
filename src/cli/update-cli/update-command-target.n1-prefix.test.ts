@@ -5,6 +5,9 @@ import {
   resolveBunRuntimeInfo,
   resolveNodeRuntimeInfo,
 } from "../../daemon/runtime-paths.js";
+import { pkgQueryResult } from "../../infra/update-freebsd-pkg-ownership.test-support.js";
+import { defaultRuntime } from "../../runtime.js";
+import { withMockedPlatform } from "../../test-utils/vitest-spies.js";
 import { preparePackageUpdateRuntime } from "./update-command-node-runtime.js";
 
 const state = vi.hoisted(() => ({
@@ -19,7 +22,9 @@ vi.mock("../../infra/update-global.js", async (original) => {
     createGlobalInstallEnv: async () => ({}),
   };
 });
-vi.mock("../../process/exec.js", () => ({
+vi.mock("../../process/exec.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../process/exec.js")>()),
+  runCommandBuffered: async () => pkgQueryResult(),
   runCommandWithTimeout: async (argv: string[]) => {
     state.calls.push(argv);
     if (argv.includes("--version")) {
@@ -56,8 +61,9 @@ vi.mock("../../infra/update-check.js", async (original) => ({
   ...(await original<typeof import("../../infra/update-check.js")>()),
   resolveNpmChannelTag: async () => ({ tag: "latest", version: "2027.1.0" }),
 }));
-vi.mock("../../infra/update-check-package-target.js", () => ({
-  fetchNpmPackageTargetStatus: async () => ({ version: "2027.1.0", nodeEngine: ">=26.1.0" }),
+vi.mock("../../infra/update-check-package-target.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../infra/update-check-package-target.js")>()),
+  fetchNpmPackageTargetStatus: async () => ({ version: "2027.1.0", nodeEngine: ">=26.12.1" }),
 }));
 vi.mock("../../../node-sqlite.mjs", async (original) => ({
   ...(await original<typeof import("../../../node-sqlite.mjs")>()),
@@ -123,13 +129,15 @@ async function resolve(servicePlan: {
     typeof resolveUpdateCommandTarget
   >[1];
   const executor = { enter: vi.fn(async () => ({ assertCurrent: vi.fn() })) };
-  const target = await resolveUpdateCommandTarget(
-    { json: true, dryRun: true },
-    recovery,
-    undefined,
-    prepared,
-    executor,
-    1000,
+  const target = await withMockedPlatform("linux", () =>
+    resolveUpdateCommandTarget(
+      { json: true, dryRun: true },
+      recovery,
+      undefined,
+      prepared,
+      executor,
+      1000,
+    ),
   );
   if (!target) {
     throw new Error("Expected an admitted update target");
@@ -139,6 +147,7 @@ async function resolve(servicePlan: {
 it.each(["writable rebind", "protected redirect", "unowned project"] as const)(
   "selects the package root for a %s",
   async (kind) => {
+    const warning = vi.spyOn(defaultRuntime, "error").mockImplementation(() => undefined);
     const selected = await resolve({
       rootRedirect: kind === "protected redirect" ? { root: rootA, previousRoot: rootB } : null,
       ...(kind === "writable rebind" ? { serviceRoot: rootA } : {}),
@@ -148,6 +157,9 @@ it.each(["writable rebind", "protected redirect", "unowned project"] as const)(
     );
     if (kind !== "protected redirect") {
       expect(state.calls.some((argv) => argv[1] === "root")).toBe(kind === "unowned project");
+    }
+    if (kind === "protected redirect") {
+      expect(warning).toHaveBeenCalledWith(expect.stringContaining("will remain unchanged"));
     }
     if (kind === "writable rebind") {
       expect(selected.packageInstallTarget?.directNodeModulesRoot).toBe(true);
@@ -165,7 +177,7 @@ it("rejects a Bun-driven split-root update when the recorded service Node cannot
   });
   vi.mocked(resolveNodeRuntimeInfo).mockResolvedValue({
     status: "supported",
-    version: "24.16.0",
+    version: "24.22.1",
     sqliteVersion: "3.51.3",
     nodeSharedSqlite: false,
     sqliteProbe: { available: true, version: "3.51.3", text: true, blob: true, json: true },
@@ -195,7 +207,7 @@ it("rejects a Bun-driven split-root update when the recorded service Node cannot
   expect(result).toMatchObject({
     ok: false,
     error: expect.stringContaining(
-      "requires Node >=26.1.0; selected runtime is Node 24.16.0 at /old/node",
+      "Required: openclaw@2027.1.0 Node >=26.12.1; detected: Node 24.22.1 at /old/node",
     ),
     failureFacts: [{ check: "node-runtime", code: "node-runtime-preflight" }],
   });
@@ -204,9 +216,9 @@ it("rejects a Bun-driven split-root update when the recorded service Node cannot
   ]);
 });
 it.each([
-  { node: "24.16.0", sqliteText: true, admitted: false },
-  { node: "26.1.0", sqliteText: false, admitted: false },
-  { node: "26.1.0", sqliteText: true, admitted: true },
+  { node: "24.22.1", sqliteText: true, admitted: false },
+  { node: "26.12.1", sqliteText: false, admitted: false },
+  { node: "26.12.1", sqliteText: true, admitted: true },
 ])(
   "checks updater Node $node (SQLite text=$sqliteText) before a Bun service-root update",
   async ({ node, sqliteText, admitted }) => {
@@ -251,7 +263,7 @@ it.each([
         : {
             ok: false,
             error: expect.stringContaining(
-              `requires Node >=26.1.0; selected runtime is Node ${node}`,
+              `Required: openclaw@2027.1.0 Node >=26.12.1; detected: Node ${node}`,
             ),
             failureFacts: [{ check: "node-runtime", code: "node-runtime-preflight" }],
           },

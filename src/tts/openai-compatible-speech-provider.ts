@@ -52,6 +52,7 @@ export type OpenAiCompatibleSpeechProviderOptions<
   defaultModel: string;
   defaultVoice: string;
   defaultBaseUrl: string;
+  defaultTimeoutMs?: number;
   envKey: string;
   responseFormats: readonly string[];
   defaultResponseFormat: string;
@@ -220,21 +221,12 @@ export function createOpenAiCompatibleSpeechProvider<
     );
   }
 
-  function resolveBaseUrl(params: {
-    cfg?: unknown;
-    providerConfig: OpenAiCompatibleSpeechProviderConfig<ExtraConfig>;
-  }): string {
-    return normalizeBaseUrl(
-      params.providerConfig.baseUrl ??
-        trimToUndefined(readModelProviderConfig(params.cfg, providerConfigKey)?.baseUrl),
-    );
-  }
-
   return {
     id: options.id,
     label: options.label,
     autoSelectOrder: options.autoSelectOrder,
     defaultModel: options.defaultModel,
+    defaultTimeoutMs: options.defaultTimeoutMs,
     models: [...options.models],
     voices: [...options.voices],
     resolveConfig: ({ rawConfig }) => normalizeConfig(rawConfig),
@@ -290,7 +282,9 @@ export function createOpenAiCompatibleSpeechProvider<
         throw new Error(options.missingApiKeyError ?? `${options.label} API key missing`);
       }
 
-      const baseUrl = resolveBaseUrl({ cfg: req.cfg, providerConfig: config });
+      const baseUrl = normalizeBaseUrl(
+        config.baseUrl ?? readModelProviderConfig(req.cfg, providerConfigKey)?.baseUrl,
+      );
       const responseFormat = config.responseFormat ?? options.defaultResponseFormat;
       const {
         assertOkOrThrowHttpError,

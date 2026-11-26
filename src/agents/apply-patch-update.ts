@@ -161,22 +161,24 @@ function buildChunkLines(params: {
     if (oldContext === undefined || oldContext >= pattern.length || newContext >= newSlice.length) {
       continue;
     }
-    lines.push(
-      ...buildChangedLines({
+    appendLines(
+      lines,
+      buildChangedLines({
         sourceLines: source.lines,
         startIndex: matchIndex + oldStart,
         oldCount: oldContext - oldStart,
         newLines: newSlice.slice(newStart, newContext),
         preferredEnding: source.preferredEnding,
       }),
-      source.lines[matchIndex + oldContext]!,
     );
+    lines.push(source.lines[matchIndex + oldContext]!);
     oldStart = oldContext + 1;
     newStart = newContext + 1;
   }
 
-  lines.push(
-    ...buildChangedLines({
+  appendLines(
+    lines,
+    buildChangedLines({
       sourceLines: source.lines,
       startIndex: matchIndex + oldStart,
       oldCount: pattern.length - oldStart,
@@ -185,6 +187,13 @@ function buildChunkLines(params: {
     }),
   );
   return lines;
+}
+
+// Spreading a large hunk into push() exceeds the engine's call argument limit.
+function appendLines(target: SourceLine[], items: SourceLine[]) {
+  for (const item of items) {
+    target.push(item);
+  }
 }
 
 function buildChangedLines(params: {
@@ -215,11 +224,11 @@ function buildChangedLines(params: {
 }
 
 function applyReplacements(lines: SourceLine[], replacements: Replacement[]): SourceLine[] {
-  const result = [...lines];
+  let result = lines;
   // Apply from the end of the file backward so earlier replacement indexes stay
-  // stable while later replacements mutate the array.
+  // stable while later replacements rebuild the array.
   for (const [startIndex, oldLen, newLines] of replacements.toReversed()) {
-    result.splice(startIndex, oldLen, ...newLines);
+    result = result.slice(0, startIndex).concat(newLines, result.slice(startIndex + oldLen));
   }
   return result;
 }
@@ -239,14 +248,10 @@ function parseSourceFile(contents: string): SourceFile {
 }
 
 function splitLineEnding(line: string): SourceLine {
-  if (line.endsWith("\r\n")) {
-    return { text: line.slice(0, -2), ending: "\r\n" };
-  }
-  if (line.endsWith("\r")) {
-    return { text: line.slice(0, -1), ending: "\r" };
-  }
-  if (line.endsWith("\n")) {
-    return { text: line.slice(0, -1), ending: "\n" };
+  for (const ending of ["\r\n", "\r", "\n"] as const) {
+    if (line.endsWith(ending)) {
+      return { text: line.slice(0, -ending.length), ending };
+    }
   }
   return { text: line, ending: "" };
 }

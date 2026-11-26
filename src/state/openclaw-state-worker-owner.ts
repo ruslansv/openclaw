@@ -1,5 +1,6 @@
-import { channel } from "node:diagnostics_channel";
 import { performance } from "node:perf_hooks";
+import { isDeepStrictEqual } from "node:util";
+import { racePromiseWithAbortSignal } from "../infra/abort-signal.js";
 import { resolveRuntimeProcessEntrypointUrl } from "../infra/runtime-process-url.js";
 import { captureRuntimeWorkerSource } from "../infra/runtime-worker-generation.js";
 import { SQLITE_IDLE_HANDLE_TTL_MS } from "../infra/sqlite-handle-lifecycle.js";
@@ -26,20 +27,21 @@ import {
   captureOpenClawStateDatabaseReadAdmission,
   openClawStateDatabaseCache,
   publishOpenClawStateDatabaseWorkerAdmission,
+  assertPublishedOpenClawStateDatabaseLifecycle,
   registerOpenClawStateDatabaseAsyncResource,
   registerOpenClawStateDatabaseLifecycleListener,
 } from "./openclaw-state-db-cache.js";
-import {
-  getExistingOpenClawStateSchemaPath,
-  isExistingOpenClawStateSchema,
-} from "./openclaw-state-db-schema-policy.js";
+import type { OpenClawDatabaseMaintenanceScope } from "./openclaw-state-maintenance-context.js";
 import type { OpenClawStateWorkerContext } from "./openclaw-state-worker-context.types.js";
 import type {
   OpenClawStateWorkerCleanupOperations,
   OpenClawStateWorkerOperationOptions as OperationOptions,
 } from "./openclaw-state-worker-contract.js";
+import { createStateWorkerMemoryPressureSubscription } from "./openclaw-state-worker-memory-pressure.js";
+import * as nativeLoss from "./openclaw-state-worker-native-loss.js";
 import {
   assertOpenClawStateWorkerActorPath,
+  assertOpenClawStateWorkerSchemaContext,
   captureOpenClawStateWorkerOpeningGuard,
   runWithCapturedWorkerContext,
 } from "./openclaw-state-worker-operation.js";
@@ -60,27 +62,14 @@ function createSharedStateWorkerOwner() {
   const activeEntries = new Set<Entry>();
   const retiring = new Map<Entry, { pending?: Promise<void>; actorSettlement?: Promise<void> }>();
   const retiringActors = new Map<object, ActorRetirement>();
-  const memoryPressure = channel("openclaw.memory.critical");
-  let pressureSubscribed = false;
-  const refreshPressureSubscription = () => {
-    const hasCustody =
-      stores.size > 0 || retiring.size > 0 || retiringActors.size > 0 || activeEntries.size > 0;
-    if (hasCustody === pressureSubscribed) {
-      return;
-    }
-    pressureSubscribed = hasCustody;
-    if (hasCustody) {
-      memoryPressure.subscribe(retireIdleWorkers);
-    } else {
-      memoryPressure.unsubscribe(retireIdleWorkers);
-    }
-  };
+  const refreshPressureSubscription = createStateWorkerMemoryPressureSubscription(
+    () => stores.size > 0 || retiring.size > 0 || retiringActors.size > 0 || activeEntries.size > 0,
+    retireIdleWorkers,
+  );
   const matches = (entry: Entry, identity?: DatabasePathIdentity) =>
     identity === undefined || entry.context.admission.identity.key === identity.key;
   const hasActiveActorOperations = (entry: Entry) =>
-    [...activeEntries].some((active) =>
-      entry.actor ? active.actor === entry.actor : active === entry,
-    );
+    [...activeEntries].some((peer) => (entry.actor ? peer.actor === entry.actor : peer === entry));
   const clearIdleRetirement = (entry: Entry) => {
     if (entry.idleTimer) {
       clearTimeout(entry.idleTimer);
@@ -147,14 +136,10 @@ function createSharedStateWorkerOwner() {
       return;
     }
     const store = entry.store;
-    const generation = entry.operationGeneration;
     const deadline = performance.now() + SQLITE_IDLE_HANDLE_TTL_MS;
     const arm = (delay: number, inspect: boolean) => {
       const isCurrentIdle = () =>
-        entry.idleTimer === timer &&
-        entry.operationGeneration === generation &&
-        entry.activeOperations === 0 &&
-        stores.has(entry);
+        entry.idleTimer === timer && entry.activeOperations === 0 && stores.has(entry);
       const settle = async () => {
         if (!isCurrentIdle()) {
           return;
@@ -226,21 +211,22 @@ function createSharedStateWorkerOwner() {
     }
     throw error;
   };
-  const retainOperation = (store: Store) => {
+  const retainOperation = (store: Store, onNativeLost?: () => void) => {
     const entry = [...stores].find((candidate) => candidate.store === store);
     if (!entry) {
       throw new Error("Shared-state worker operation lost its actor owner");
     }
     clearIdleRetirement(entry);
-    entry.operationGeneration += 1;
     entry.activeOperations += 1;
     activeEntries.add(entry);
+    const releaseNativeLost = nativeLoss.retainListener(entry, onNativeLost);
     let released = false;
     return () => {
       if (released) {
         return undefined;
       }
       released = true;
+      releaseNativeLost?.();
       entry.activeOperations -= 1;
       if (entry.activeOperations === 0) {
         activeEntries.delete(entry);
@@ -251,8 +237,7 @@ function createSharedStateWorkerOwner() {
         !isSqliteWorkerStoreAvailable(store) &&
         !hasActiveActorOperations(entry)
       ) {
-        // Co-users may await each other's callbacks across maintenance scopes.
-        // Only their final release can join actor-wide client closure.
+        // Cross-scope co-users may await callbacks; only final release joins actor closure.
         const pending = entry.actor
           ? retireActor(entry.actor, entry.context.admission.identity)
           : retire(entry);
@@ -307,8 +292,7 @@ function createSharedStateWorkerOwner() {
     };
     const pending = retireSqliteWorkerActor(actor).then(complete, (error: unknown) => {
       current.pending = undefined;
-      // Broker settlement has joined all client references and native cleanup.
-      // Keep its old operation failure from rejecting a completed custody join.
+      // Completed broker custody includes cleanup, even if its old operation failed.
       if (
         current.entries.size > 0 &&
         [...current.entries].every((entry) => entry.cleanup?.pending === false)
@@ -327,9 +311,7 @@ function createSharedStateWorkerOwner() {
     }
     await attempt.pending;
   };
-  const inspectInvalidEntry = (
-    entry: Entry,
-  ): { kind: "actor" | "client"; error: unknown } | undefined => {
+  const inspectInvalidEntry = (entry: Entry) => {
     const actor = entry.actor;
     let kind: "actor" | "client" = "actor";
     try {
@@ -407,11 +389,10 @@ function createSharedStateWorkerOwner() {
       throw new AggregateError(errors, "Failed to close shared-state SQLite workers");
     }
   }
-  registerOpenClawStateDatabaseAsyncResource({ close });
+  registerOpenClawStateDatabaseAsyncResource({ phase: "after-resources", close });
   registerOpenClawStateDatabaseLifecycleListener((event) => {
     if (event.kind !== "opened") {
-      // Synchronous error eviction cannot await, but actor retirement remains
-      // owned and every subsequent open or canonical drain joins it.
+      // Synchronous eviction cannot await; later opens and canonical drains join retirement.
       if (!event.identity) {
         return;
       }
@@ -446,6 +427,7 @@ function createSharedStateWorkerOwner() {
       context: SqliteWorkerStateContext,
       assertOwned: () => void,
       identity: DatabasePathIdentity,
+      maintenanceScope?: OpenClawDatabaseMaintenanceScope,
     ) {
       const expectedIdentity = { ...identity };
       assertOwned();
@@ -497,49 +479,60 @@ function createSharedStateWorkerOwner() {
         { ...captureRuntimeWorkerSource(moduleUrl), databasePath, existingOnly: true },
         context,
         assertCurrent,
+        {
+          cleanupAccess: maintenanceScope && {
+            assertDatabaseAccess: maintenanceScope.assertCleanupDatabaseAccess,
+          },
+        },
       );
     },
     async open(
       context: OpenClawStateWorkerContext,
-      options: Pick<OperationOptions, "existingOnly" | "assertCurrent" | "preparation"> = {},
+      options: Omit<OperationOptions, "createAdmission"> = {},
     ): Promise<Store | undefined> {
-      const { existingOnly = false, assertCurrent, preparation } = options;
-      const { admission } = context;
+      const { existingOnly = false, assertCurrent, preparation, signal } = options;
+      const { admission, gatewayServiceInstallation: installation } = context;
+      const wait = <T>(pending: Promise<T>) => racePromiseWithAbortSignal(pending, signal);
       const source = captureRuntimeWorkerSource(moduleUrl);
       const assertAdmission = () => {
+        signal?.throwIfAborted();
         admission.assertCurrent();
         assertCurrent?.();
       };
       assertAdmission();
-      isExistingOpenClawStateSchema(admission.databasePath);
-      if (getExistingOpenClawStateSchemaPath() !== context.existingSchemaPath) {
-        throw new Error("Shared-state worker schema context does not match its caller");
-      }
+      assertOpenClawStateWorkerSchemaContext(context);
       let entry: Entry | undefined;
+      let ownsOpening = false;
       for (;;) {
-        for (const candidate of new Set([...stores, ...retiring.keys()])) {
-          if (!matches(candidate, admission.identity)) {
+        for (const prior of new Set([...stores, ...retiring.keys()])) {
+          if (!matches(prior, admission.identity)) {
             continue;
           }
-          const retirement = retireInvalidEntry(candidate);
+          const retirement = retireInvalidEntry(prior);
           if (retirement) {
             if (retirement.pending) {
-              await retirement.pending;
+              await wait(retirement.pending);
             }
             return this.open(context, options);
           }
           if (
-            stores.has(candidate) &&
-            (candidate.context.existingSchemaPath !== context.existingSchemaPath ||
-              candidate.source.moduleUrl.href !== source.moduleUrl.href)
+            stores.has(prior) &&
+            (prior.context.existingSchemaPath !== context.existingSchemaPath ||
+              !isDeepStrictEqual(prior.context.gatewayServiceInstallation, installation) ||
+              prior.source.moduleUrl.href !== source.moduleUrl.href)
           ) {
-            await retire(candidate);
+            // A nested caller must not join closure of the actor retaining its outer operation.
+            if (hasActiveActorOperations(prior)) {
+              throw new Error("Worker policy changed during active use; close its leases first");
+            }
+            // Cleanup clients can retain this actor after its regular client closes.
+            await wait(prior.actor ? retireActor(prior.actor, admission.identity) : retire(prior));
             assertAdmission();
           }
         }
         for (const attempt of retiringActors.values()) {
           if (attempt.identity.key === admission.identity.key) {
-            await joinActorRetirement(attempt);
+            await wait(joinActorRetirement(attempt));
             assertAdmission();
           }
         }
@@ -563,7 +556,7 @@ function createSharedStateWorkerOwner() {
               );
             }
             try {
-              await attempt.pending;
+              await wait(attempt.pending);
             } catch (error) {
               if (retiring.get(retiringEntry) === attempt) {
                 throw error;
@@ -577,14 +570,20 @@ function createSharedStateWorkerOwner() {
           (candidate) =>
             matches(candidate, admission.identity) &&
             candidate.context.maintenanceScope === context.maintenanceScope &&
-            candidate.context.existingSchemaPath === context.existingSchemaPath,
+            candidate.context.existingSchemaPath === context.existingSchemaPath &&
+            isDeepStrictEqual(candidate.context.gatewayServiceInstallation, installation),
         );
-        if (!entry || entry.store || entry.openingAdmission.assertCurrent === assertCurrent) {
+        if (
+          !entry ||
+          entry.store ||
+          (entry.openingAdmission.assertCurrent === assertCurrent &&
+            entry.openingAdmission.signal === signal)
+        ) {
           break;
         }
         let rejected: { error: unknown } | undefined;
         try {
-          await entry.opening;
+          await wait(entry.opening);
         } catch (error) {
           rejected = { error };
         }
@@ -598,15 +597,16 @@ function createSharedStateWorkerOwner() {
         }
       }
       if (!entry) {
+        ownsOpening = true;
         assertAdmission();
-        // Retain the database generation separately from the caller's lexical
-        // schema scope, which may end while this actor remains reusable.
+        // The reusable generation outlives the caller's lexical schema scope.
         const databaseAdmission = captureOpenClawStateDatabaseReadAdmission(admission.databasePath);
         assertAdmission();
-        const openingGuard = captureOpenClawStateWorkerOpeningGuard(context, assertCurrent);
-        const open = async () => {
-          try {
-            return await openSharedStateSqliteWorkerStore<StoreOperations>(
+        const openingGuard = captureOpenClawStateWorkerOpeningGuard(context, assertCurrent, signal);
+        const nativeLostListeners = new Set<() => void>();
+        const open = () =>
+          openingGuard.run(() =>
+            openSharedStateSqliteWorkerStore<StoreOperations>(
               {
                 ...source,
                 databasePath: admission.databasePath,
@@ -617,25 +617,24 @@ function createSharedStateWorkerOwner() {
               {
                 maintenanceScope: context.maintenanceScope,
                 preparation,
+                signal,
                 retainCleanup: (cleanup) => {
                   admitted.cleanup = cleanup;
                 },
+                // Bind only the listener set so the broker does not retain the opening caller.
+                onNativeLost: nativeLoss.createNotifier(nativeLostListeners),
               },
-            );
-          } finally {
-            openingGuard.releaseContext();
-          }
-        };
+            ),
+          );
         const admitted: Entry = {
           source,
           context,
           databaseAdmission,
           openingAdmission: openingGuard.admission,
           existingOnly,
+          nativeLostListeners,
           activeOperations: 0,
-          operationGeneration: 0,
-          // Maintenance may already be draining an accepted callback; its native
-          // opening must retain that callback's live admission through settlement.
+          // Draining maintenance callbacks retain live admission through native open settlement.
           opening: context.maintenanceScope ? open() : runInDetachedAsyncContext(open),
         };
         entry = admitted;
@@ -662,7 +661,8 @@ function createSharedStateWorkerOwner() {
           refreshPressureSubscription();
         });
       }
-      const store = await entry.opening;
+      // Other callers may leave this wait; the opening owner still joins its native settlement.
+      const store = await (ownsOpening ? entry.opening : wait(entry.opening));
       try {
         admission.assertCurrent();
       } catch (error) {
@@ -683,11 +683,11 @@ function createSharedStateWorkerOwner() {
         actorRetirement.entries.add(entry);
         stores.delete(entry);
         refreshPressureSubscription();
-        await joinActorRetirement(actorRetirement);
+        await wait(joinActorRetirement(actorRetirement));
         return this.open(context, options);
       }
       if (!isSqliteWorkerStoreAvailable(store) && !hasActiveActorOperations(entry)) {
-        await (entry.actor ? retireActor(entry.actor, admission.identity) : retire(entry));
+        await wait(entry.actor ? retireActor(entry.actor, admission.identity) : retire(entry));
         return this.open(context, options);
       }
       try {
@@ -701,7 +701,7 @@ function createSharedStateWorkerOwner() {
       const retirement = retireInvalidEntry(entry);
       if (retirement) {
         if (retirement.pending) {
-          await retirement.pending;
+          await wait(retirement.pending);
         }
         return this.open(context, options);
       }
@@ -713,9 +713,10 @@ function createSharedStateWorkerOwner() {
 }
 
 export function getOpenClawStateWorkerOwner() {
+  // Only the creating cache generation may register this owner or drive its publications.
+  assertPublishedOpenClawStateDatabaseLifecycle();
   return resolveGlobalSingleton(
     Symbol.for("openclaw.sharedStateWorkerOwner"),
     createSharedStateWorkerOwner,
-    (sharedOwner) => sharedOwner.close(),
   );
 }

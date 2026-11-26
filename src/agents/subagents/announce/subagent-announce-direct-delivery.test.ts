@@ -1,4 +1,11 @@
 import { describe, expect, it, onTestFinished, vi } from "vitest";
+import { awaitGateBeforeSettlement } from "../../../../test/helpers/promise.js";
+import * as replyState from "../../../auto-reply/reply/reply-run-registry.state.js";
+import { createTestReplyOperation } from "../../../auto-reply/reply/reply-run-registry.test-helpers.js";
+import { createSessionWorkStartChangedError } from "../../../config/sessions/lifecycle.js";
+import type { RestartRecoveryTerminalDeliveryEvidenceResult } from "../../../config/sessions/restart-recovery-types.js";
+import { replaceSessionEntry } from "../../../config/sessions/session-accessor.js";
+import { memorySessionActorOwners } from "../../../config/sessions/session-actor-memory-owner.js";
 import * as sessionEntryWorker from "../../../config/sessions/session-entry-read-runtime.js";
 import type { SessionEntry } from "../../../config/sessions/types.js";
 import type { OpenClawConfig } from "../../../config/types.openclaw.js";
@@ -7,8 +14,10 @@ import type { dispatchGatewayMethodInProcess } from "../../../gateway/server-plu
 import { registerGatewayRecoveryRuntime } from "../../../gateway/server-recovery-runtime-context.js";
 import type { sendMessage } from "../../../infra/outbound/message.js";
 import { createDeferredCore } from "../../../shared/deferred.js";
+import { resolveIncognitoOpenClawAgentSqlitePath } from "../../../state/openclaw-agent-db.paths.js";
 import type { EmbeddedAgentQueueMessageOutcome } from "../../embedded-agent-runner/runs.js";
 import { deliverSubagentAnnouncement, testing } from "./subagent-announce-delivery.test-support.js";
+import { sendSubagentAnnounceDirectly } from "./subagent-announce-direct-delivery.js";
 
 const sentDeliveryStatus = { status: "sent", resultCount: 1 } as const;
 
@@ -40,7 +49,7 @@ describe("late exact requester recovery", () => {
       lifecycleRevision: "requester-revision",
       updatedAt: 1,
     };
-    const state = { entry: initialEntry, allowed: true };
+    const state = { entry: initialEntry, allowed: true, active: false };
     const storePath = "/synthetic/requester-recovery/sessions.json";
     const cfg: OpenClawConfig = { session: { store: storePath } };
     let executionStarted: (() => unknown) | undefined;
@@ -101,9 +110,12 @@ describe("late exact requester recovery", () => {
         canonicalKey: key,
         agentId: "main",
         storePath,
-        entry: initialEntry,
+        entry: state.entry,
       }),
-      getRequesterSessionActivity: () => ({ sessionId: initialEntry.sessionId, isActive: false }),
+      getRequesterSessionActivity: () => ({
+        sessionId: initialEntry.sessionId,
+        isActive: state.active,
+      }),
       dispatchGatewayMethodInProcess: dispatch,
       sendMessage: send,
       queueEmbeddedAgentMessageWithOutcome: steer,
@@ -147,6 +159,106 @@ describe("late exact requester recovery", () => {
     };
   }
 
+  it.each(["backend ready", "owner completed"] as const)(
+    "does not queue a child completion behind a preparing requester (%s)",
+    async (ending) => {
+      const fixture = setup();
+      fixture.params.sourceTool = "subagent_announce";
+      fixture.params.expectsCompletionMessage = true;
+      fixture.state.active = true;
+      const operation = createTestReplyOperation({
+        sessionKey,
+        sessionId: fixture.state.entry.sessionId,
+      });
+      const waiting = createDeferredCore();
+      const waitForBackend = replyState.waitForReplyOperationBackend;
+      const wait = vi
+        .spyOn(replyState, "waitForReplyOperationBackend")
+        .mockImplementation((...args) => {
+          waiting.resolve();
+          return waitForBackend(...args);
+        });
+      fixture.steer.mockImplementation((sessionId) =>
+        replyState.getAttachedBackend(operation)
+          ? { queued: true, sessionId, target: "embedded_run", gatewayHealth: "live" }
+          : {
+              queued: false,
+              sessionId,
+              reason: "transcript_commit_wait_unsupported",
+              gatewayHealth: "live",
+            },
+      );
+      fixture.dispatchDone.resolve({
+        status: "ok",
+        result: {
+          payloads: [{ text: "Child result delivered" }],
+          deliveryStatus: sentDeliveryStatus,
+        },
+      });
+      const delivery = sendSubagentAnnounceDirectly(fixture.params);
+      try {
+        await Promise.race([waiting.promise, delivery]);
+        expect(fixture.steer).not.toHaveBeenCalled();
+        expect(fixture.dispatch).not.toHaveBeenCalled();
+        if (ending === "backend ready") {
+          operation.attachBackend({ kind: "embedded", cancel: vi.fn() });
+          operation.setPhase("running");
+          await expect(delivery).resolves.toMatchObject({ delivered: true, path: "steered" });
+          expect(fixture.dispatch).not.toHaveBeenCalled();
+        } else {
+          fixture.state.active = false;
+          operation.complete();
+          await expect(delivery).resolves.toMatchObject({ delivered: true, path: "direct" });
+          expect(fixture.dispatch).toHaveBeenCalledOnce();
+        }
+      } finally {
+        operation.complete();
+        await Promise.allSettled([delivery]);
+        wait.mockRestore();
+      }
+    },
+  );
+
+  it.each(["subagent_settle", "subagent_announce"])(
+    "joins an interrupted %s continuation and consumes its final receipt without replay",
+    async (sourceTool) => {
+      const fixture = setup();
+      fixture.params.sourceTool = sourceTool;
+      fixture.params.expectsCompletionMessage = sourceTool === "subagent_announce";
+      fixture.state.entry = {
+        ...fixture.state.entry,
+        restartRecoveryDeliverySourceRunId: sourceRunId,
+        restartRecoveryDeliveryRunId: "recovery-successor",
+      };
+      fixture.dispatchDone.resolve({
+        status: "ok",
+        result: {
+          payloads: [{ text: "Unexpected duplicate" }],
+          deliveryStatus: sentDeliveryStatus,
+        },
+      });
+      await expect(fixture.startDelivery()).resolves.toMatchObject({
+        delivered: false,
+        reason: "requester_turn_pending",
+      });
+      expect(fixture.dispatch).not.toHaveBeenCalled();
+      fixture.state.active = true;
+      fixture.state.entry = {
+        ...fixture.state.entry,
+        ...finalReceipt,
+        restartRecoveryDeliveryRunId: undefined,
+        restartRecoveryDeliverySourceRunId: undefined,
+      };
+      await expect(deliverSubagentAnnouncement(fixture.params)).resolves.toMatchObject({
+        delivered: true,
+        requesterVisibleFinalDelivered: true,
+      });
+      expect(fixture.dispatch).not.toHaveBeenCalled();
+      expect(fixture.send).not.toHaveBeenCalled();
+      expect(fixture.steer).not.toHaveBeenCalled();
+    },
+  );
+
   it.each([
     "completed",
     "cancelled",
@@ -170,6 +282,7 @@ describe("late exact requester recovery", () => {
       throw new Error("unexpected recovery dispatch");
     };
     const unregister = registerGatewayRecoveryRuntime({
+      prepareRestartRecovery: unused,
       dispatchSessionMethod: unused,
       dispatchAgent: unused,
       waitForAgent: unused,
@@ -243,12 +356,20 @@ describe("late exact requester recovery", () => {
 
   it.each<{
     name: string;
+    sourceTool?: string;
     response?: unknown;
     error?: Error;
     patch: Partial<SessionEntry>;
     expected: { delivered: boolean; requesterVisibleFinalDelivered?: boolean; reason?: string };
     disposition?: string;
   }>([
+    {
+      name: "announcement completed while waiting for recovery",
+      sourceTool: "subagent_announce",
+      error: createSessionWorkStartChangedError(sessionKey),
+      patch: finalReceipt,
+      expected: { delivered: true, requesterVisibleFinalDelivered: true },
+    },
     ...[
       { name: "empty final", response: { status: "ok", result: { payloads: [] } } },
       { name: "accepted turn", response: { status: "accepted" } },
@@ -313,6 +434,10 @@ describe("late exact requester recovery", () => {
     ),
   ])("reconciles the exact late receipt for $name without replay", async (outcome) => {
     const fixture = setup();
+    if (outcome.sourceTool) {
+      fixture.params.sourceTool = outcome.sourceTool;
+      fixture.params.expectsCompletionMessage = true;
+    }
     const delivery = fixture.startDelivery();
     await fixture.dispatchEntered.promise;
     fixture.state.entry = { ...fixture.state.entry, ...outcome.patch };
@@ -372,7 +497,7 @@ describe("late exact requester recovery", () => {
     },
     {
       name: "permanent failure",
-      error: new Error("unsupported channel: fixture"),
+      error: Object.assign(new Error("unsupported channel: fixture"), { code: "UNSUPPORTED" }),
       delivered: false,
       disposition: "permanent_failure",
     },
@@ -392,6 +517,8 @@ describe("late exact requester recovery", () => {
     },
   ])("preserves the original $name", async (outcome) => {
     const fixture = setup();
+    const onDeliveryError = vi.fn();
+    fixture.params.onDeliveryError = onDeliveryError;
     const delivery = fixture.startDelivery();
     await fixture.dispatchEntered.promise;
     fixture.state.entry = { ...fixture.state.entry, ...finalReceipt };
@@ -404,35 +531,80 @@ describe("late exact requester recovery", () => {
     const result = await delivery;
     expect(result.delivered).toBe(outcome.delivered);
     expect(result.disposition).toBe(outcome.disposition);
+    if ("error" in outcome && outcome.error) {
+      expect(onDeliveryError).toHaveBeenCalledWith(outcome.error);
+      expect(result.error).toBe(outcome.error.message);
+    } else {
+      expect(onDeliveryError).not.toHaveBeenCalled();
+    }
     expect(fixture.read).not.toHaveBeenCalled();
     expect(fixture.dispatch).toHaveBeenCalledOnce();
     expect(fixture.send).not.toHaveBeenCalled();
   });
 
-  it.each(["private", "incognito", "ordinary announcement"] as const)(
-    "does not add recovery reads to %s delivery",
-    async (scope) => {
-      const fixture = setup();
-      if (scope === "private") {
-        fixture.params.completionTarget = "parent";
-        fixture.params.completionRequesterSessionId = "requester-session";
-        fixture.params.completionRequesterLifecycleRevision = "requester-revision";
-      } else if (scope === "incognito") {
-        fixture.params.requesterSessionKey = "agent:main:dashboard:incognito-recovery";
-        fixture.params.targetRequesterSessionKey = fixture.params.requesterSessionKey;
-      } else {
-        fixture.params.sourceTool = "subagent_announce";
-      }
-      const delivery = fixture.startDelivery();
-      await fixture.dispatchEntered.promise;
-      fixture.state.entry = { ...fixture.state.entry, ...finalReceipt };
-      fixture.dispatchDone.resolve({ status: "ok", result: { payloads: [] } });
-      await expect(delivery).resolves.toMatchObject({ delivered: false });
-      expect(fixture.read).not.toHaveBeenCalled();
-      expect(fixture.dispatch).toHaveBeenCalledOnce();
-      expect(fixture.send).not.toHaveBeenCalled();
+  it.each([
+    {
+      name: "visible",
+      evidence: { captured: true, payloads: [{ visible: true }] },
+      delivered: true,
     },
-  );
+    { name: "silent", evidence: { captured: true }, delivered: true },
+    { name: "failed", evidence: { captured: true, meta: { error: true } }, delivered: false },
+    { name: "aborted", evidence: { captured: true, meta: { aborted: true } }, delivered: false },
+    { name: "uncaptured", evidence: { payloads: [{ visible: true }] }, delivered: false },
+  ] satisfies Array<{
+    name: string;
+    evidence: RestartRecoveryTerminalDeliveryEvidenceResult;
+    delivered: boolean;
+  }>)("reconciles private $name recovery without replay", async ({ evidence, delivered }) => {
+    const fixture = setup();
+    Object.assign(fixture.params, {
+      sourceTool: "subagent_announce",
+      completionTarget: "parent",
+      completionRequesterSessionId: "requester-session",
+      completionRequesterLifecycleRevision: "requester-revision",
+    });
+    fixture.state.entry = {
+      ...fixture.state.entry,
+      restartRecoveryTerminalRunIds: [sourceRunId],
+      restartRecoveryTerminalDeliveryEvidence: [{ runId: sourceRunId, ...evidence }],
+    };
+    fixture.readDone.resolve();
+    await expect(fixture.startDelivery()).resolves.toMatchObject({
+      delivered,
+      ...(delivered ? { path: "direct" } : { disposition: "permanent_failure" }),
+    });
+    expect(fixture.dispatch).not.toHaveBeenCalled();
+    expect(fixture.send).not.toHaveBeenCalled();
+  });
+
+  it("does not add recovery reads to incognito delivery", async () => {
+    const fixture = setup();
+    {
+      fixture.params.requesterSessionKey = "agent:main:dashboard:incognito-recovery";
+      fixture.params.targetRequesterSessionKey = fixture.params.requesterSessionKey;
+      const storePath = resolveIncognitoOpenClawAgentSqlitePath({ agentId: "main" });
+      onTestFinished(() =>
+        memorySessionActorOwners.closeDatabase({ agentId: "main", path: storePath }),
+      );
+      await replaceSessionEntry(
+        { agentId: "main", sessionKey: fixture.params.requesterSessionKey, storePath },
+        { ...fixture.state.entry, incognito: true },
+      );
+    }
+    const delivery = fixture.startDelivery();
+    await awaitGateBeforeSettlement(
+      fixture.dispatchEntered.promise,
+      delivery,
+      "Announcement did not reach direct delivery",
+    );
+    fixture.state.entry = { ...fixture.state.entry, ...finalReceipt };
+    fixture.dispatchDone.resolve({ status: "ok", result: { payloads: [] } });
+    await expect(delivery).resolves.toMatchObject({ delivered: false });
+    expect(fixture.read).not.toHaveBeenCalled();
+    expect(fixture.dispatch).toHaveBeenCalledOnce();
+    expect(fixture.send).not.toHaveBeenCalled();
+  });
 
   it.each(["source retired", "cancelled", "read failed"] as const)(
     "does not accept late evidence when %s during its read",

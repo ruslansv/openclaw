@@ -30,21 +30,83 @@ describe("runMessageAction plugin dispatch", () => {
   });
   describe("alias-based plugin action dispatch", () => {
     useActionHubPluginFixture();
+    it("mirrors an inherited reply through its canonical root", async () => {
+      const sessionKey = "agent:main:forum:channel:123:thread:root-42";
+      vi.mocked(resolveOutboundSessionRoute).mockResolvedValueOnce({
+        sessionKey,
+        baseSessionKey: "base",
+        peer: { id: "123", kind: "channel" },
+        chatType: "channel",
+        from: "forum:123",
+        to: "forum:123",
+        threadId: "root-42",
+      });
+      setTestPlugin(
+        createGatewayActionPlugin({
+          pluginId: "forum",
+          label: "Forum",
+          blurb: "Thread routing test plugin.",
+          actions: ["send"],
+          gatewayActions: [],
+          messaging: { targetResolver: { looksLikeId: () => true } },
+          threading: {
+            resolveAutoThreadId: ({ replyToId }) => (replyToId ? undefined : "root-42"),
+            resolveReplyTransport: ({ threadId, replyToId, replyToIsExplicit }) => ({
+              replyToId: replyToIsExplicit || threadId == null ? replyToId : String(threadId),
+              threadId: threadId ?? null,
+            }),
+          },
+          handleAction: vi.fn(async () => jsonResult({ ok: true })),
+        }),
+        "forum",
+      );
+      mocks.executeSendAction.mockResolvedValueOnce({ handledBy: "core", payload: { ok: true } });
+
+      await runMessageAction({
+        cfg: createEnabledMessageActionConfig("forum"),
+        action: "send",
+        params: { channel: "forum", target: "forum:123", message: "Reply" },
+        agentId: "main",
+        toolContext: {
+          currentChannelId: "forum:123",
+          currentChannelProvider: "forum",
+          currentMessageId: "child-777",
+          currentThreadTs: "42",
+          replyToMode: "all",
+        },
+      });
+
+      expect(resolveOutboundSessionRoute).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ replyToId: "root-42", threadId: "root-42" }),
+      );
+      expect(mocks.executeSendAction).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          reply: { replyToId: "root-42", source: "implicit", mode: "all" },
+          threadId: "root-42",
+          ctx: expect.objectContaining({
+            params: expect.objectContaining({
+              replyTo: "root-42",
+              threadId: "root-42",
+              __sessionKey: sessionKey,
+              __agentId: "main",
+            }),
+            mirror: expect.objectContaining({ sessionKey }),
+          }),
+        }),
+      );
+    });
     it.each([
       {
         name: "suppressed",
         receipt: { status: "suppressed", reason: "cancelled_by_message_sending_hook" },
-        accepted: false,
       },
       {
         name: "failed with an attempt ID",
         receipt: { ok: false, error: "send failed", messageId: "attempt-id" },
-        accepted: false,
       },
       {
         name: "dry-run",
         receipt: { ok: true, dryRun: true, messageId: "dry-run-id" },
-        accepted: false,
       },
       {
         name: "explicit partial delivery",
@@ -54,14 +116,12 @@ describe("runMessageAction plugin dispatch", () => {
           sentBeforeError: true,
           messageId: "partial-receipt",
         },
-        accepted: true,
       },
       {
         name: "successful delivery",
         receipt: { ok: true, messageId: "sent-1" },
-        accepted: true,
       },
-    ])("handles Gateway-relayed $name receipts", async ({ receipt, accepted }) => {
+    ])("does not write local routes for Gateway-relayed $name receipts", async ({ receipt }) => {
       vi.mocked(resolveOutboundSessionRoute).mockResolvedValueOnce({
         sessionKey: "agent:main:gatewaychat:direct:user-123",
         baseSessionKey: "agent:main:gatewaychat:direct:user-123",
@@ -90,7 +150,7 @@ describe("runMessageAction plugin dispatch", () => {
         gateway: { clientName: "cli", mode: "cli" },
       });
       expect(result.payload).toEqual(receipt);
-      expect(ensureOutboundSessionEntry).toHaveBeenCalledTimes(accepted ? 1 : 0);
+      expect(ensureOutboundSessionEntry).not.toHaveBeenCalled();
     });
     it.each([{ name: "data URL", buffer: "data:application/octet-stream;base64,SGVsbG8=" }])(
       "preserves $name bytes and MIME for gateway-side materialization",
@@ -643,16 +703,13 @@ describe("runMessageAction plugin dispatch", () => {
         handledBy: "core",
         payload: { ok: true },
       });
-      mocks.prepareOutboundMirrorRoute.mockResolvedValueOnce({
-        resolvedThreadId: undefined,
-        outboundRoute: {
-          sessionKey: "agent:main:cardchat:channel:test-card",
-          baseSessionKey: "agent:main:cardchat:channel:test-card",
-          peer: { kind: "channel", id: "test-card" },
-          chatType: "channel",
-          from: "cardchat:channel:test-card",
-          to: "channel:test-card",
-        },
+      vi.mocked(resolveOutboundSessionRoute).mockResolvedValueOnce({
+        sessionKey: "agent:main:cardchat:channel:test-card",
+        baseSessionKey: "agent:main:cardchat:channel:test-card",
+        peer: { kind: "channel", id: "test-card" },
+        chatType: "channel",
+        from: "cardchat:channel:test-card",
+        to: "channel:test-card",
       });
       setTestPlugin(
         {

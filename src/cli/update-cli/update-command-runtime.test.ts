@@ -25,35 +25,37 @@ afterEach(() => {
 });
 
 describe("unsupported CLI Node update admission", () => {
-  it("admits a capability-passing Node build outside the release table", async () => {
-    vi.stubGlobal("process", {
-      ...process,
-      versions: { ...process.versions, bun: undefined, node: "24.15.0" },
-    });
-    await expect(updateCommand({ json: true })).rejects.toThrow("state admission reached");
-    expect(mocks.stateAdmission).toHaveBeenCalledOnce();
-    expect(mocks.runtime.writeJson).not.toHaveBeenCalled();
-  });
-
-  it("refuses a failed SQLite capability probe before stateful preparation", async () => {
-    vi.stubGlobal("process", {
-      ...process,
-      versions: { ...process.versions, bun: undefined, node: "26.0.0" },
-    });
-    const capabilities = await nodeSqlite.detectCurrentSqliteCapabilities();
-    vi.spyOn(nodeSqlite, "detectCurrentSqliteCapabilities").mockResolvedValue({
-      ...capabilities,
-      text: false,
-    });
-    await expect(updateCommand({ json: true })).rejects.toEqual(new ExitError(1));
-    expect(mocks.stateAdmission).not.toHaveBeenCalled();
-    expect(mocks.runtime.writeJson).toHaveBeenCalledWith(
-      expect.objectContaining({
-        status: "error",
-        mode: "unknown",
-        reason: "node-runtime-preflight",
-        error: expect.stringContaining("nvm install 26"),
-      }),
-    );
-  });
+  it.each([true, false])(
+    "refuses unsafe CLI admission before stateful preparation (SQLite=%s)",
+    async (lossless) => {
+      const node = lossless ? "24.15.0" : "26.0.0";
+      vi.stubGlobal("process", {
+        ...process,
+        versions: { ...process.versions, bun: undefined, node },
+      });
+      const capabilities = await nodeSqlite.detectCurrentSqliteCapabilities();
+      vi.spyOn(nodeSqlite, "detectCurrentSqliteCapabilities").mockResolvedValue({
+        ...capabilities,
+        text: lossless,
+      });
+      await expect(updateCommand({ json: true })).rejects.toEqual(new ExitError(1));
+      expect(mocks.stateAdmission).not.toHaveBeenCalled();
+      const refusal = mocks.runtime.writeJson.mock.calls[0]?.[0];
+      expect(refusal.error).toContain(`detected: Node ${node} at ${process.execPath}`);
+      expect(refusal.error).toContain("Failing check node-runtime");
+      expect(refusal.error).toContain("Update install root:");
+      expect(refusal.error).toContain("Update binary:");
+      expect(refusal.error).toContain(">=24.16.0 <25");
+      expect(refusal.error).toContain(">=26.1.0");
+      expect(refusal.error).toContain("Node 26 recommended");
+      expect(mocks.runtime.writeJson).toHaveBeenCalledWith(
+        expect.objectContaining({
+          status: "error",
+          mode: "unknown",
+          reason: "node-runtime-preflight",
+          error: expect.stringContaining("nvm install 26"),
+        }),
+      );
+    },
+  );
 });

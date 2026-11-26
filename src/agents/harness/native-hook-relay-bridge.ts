@@ -1,8 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { hasErrnoCode } from "../../infra/errno.js";
+import { readRequestBodyWithLimit } from "../../infra/http-body.js";
 import { createHttpRequestAbortSignal } from "../../infra/http-request-lifecycle.js";
 import { createSubsystemLogger } from "../../logging/subsystem.js";
+import { safeEqualSecret } from "../../security/secret-equal.js";
 import { createDeferredCore } from "../../shared/deferred.js";
 import { isPidDefinitelyDead } from "../../shared/pid-alive.js";
 import {
@@ -11,7 +13,6 @@ import {
 } from "./native-hook-relay-client.js";
 import { nativeHookRelayState } from "./native-hook-relay-state.js";
 import {
-  clearNativeHookRelayBridgeRecordsForTests,
   deleteNativeHookRelayBridgeRecordIfOwned,
   pruneNativeHookRelayBridgeRecords,
   readNativeHookRelayBridgeRecord as readNativeHookRelayBridgeRecordFromStore,
@@ -30,6 +31,7 @@ import {
   isJsonObject,
   normalizePositiveInteger,
   readNonEmptyString,
+  readOptionalNonEmptyString,
 } from "./native-hook-relay-utils.js";
 
 const MAX_NATIVE_HOOK_BRIDGE_BODY_BYTES = 5_000_000;
@@ -57,6 +59,7 @@ type NativeHookRelayBridgeRequestAuth = {
   registration: ActiveNativeHookRelayRegistration;
   bridge: NativeHookRelayBridgeRegistration;
   invokeRelay: InvokeNativeHookRelay;
+  remote?: boolean;
 };
 
 export function registerNativeHookRelayBridge(
@@ -155,8 +158,8 @@ function assertNativeHookRelayBridgeCurrent(
 }
 
 async function pruneNativeHookRelayBridges(stateDbPath: string): Promise<void> {
-  // Liveness checks stay outside the write transaction. The store rereads each
-  // authoritative row before deletion so renewal or replacement wins the race.
+  // Liveness checks stay outside the transaction; deletion checks the token
+  // owner and current expiry so renewal or replacement wins the race.
   try {
     const pruned = await pruneNativeHookRelayBridgeRecords({
       currentPid: process.pid,
@@ -276,43 +279,58 @@ export function unregisterNativeHookRelayBridge(
   return bridge.closing;
 }
 
-async function handleNativeHookRelayBridgeRequest(
+export async function handleNativeHookRelayBridgeRequest(
   req: IncomingMessage,
   res: ServerResponse,
   auth: NativeHookRelayBridgeRequestAuth,
 ): Promise<void> {
   const requestAbort = createHttpRequestAbortSignal(req, res);
+  const fail = (statusCode: number, error: string) =>
+    writeNativeHookRelayBridgeJson(res, statusCode, { ok: false, error });
   try {
-    if (req.method !== "POST" || req.url !== "/invoke") {
-      writeNativeHookRelayBridgeJson(res, 404, { ok: false, error: "not found" });
+    if (req.method !== "POST" || (!auth.remote && req.url !== "/invoke")) {
+      fail(404, "not found");
       return;
     }
-    if (req.headers.authorization !== `Bearer ${auth.token}`) {
-      writeNativeHookRelayBridgeJson(res, 403, { ok: false, error: "forbidden" });
+    if (!safeEqualSecret(req.headers.authorization, `Bearer ${auth.token}`)) {
+      fail(403, "forbidden");
       return;
     }
     if (!isCurrentNativeHookRelayBridgeRequest(auth)) {
-      writeNativeHookRelayBridgeJson(res, 410, {
-        ok: false,
-        error: NATIVE_HOOK_RELAY_BRIDGE_STALE_REGISTRATION_ERROR,
-      });
+      fail(410, NATIVE_HOOK_RELAY_BRIDGE_STALE_REGISTRATION_ERROR);
       return;
     }
-    const body = await readNativeHookRelayBridgeBody(req);
+    const body = auth.remote
+      ? await readRequestBodyWithLimit(req, {
+          maxBytes: MAX_NATIVE_HOOK_BRIDGE_BODY_BYTES,
+          timeoutMs: 5_000,
+        })
+      : await readNativeHookRelayBridgeBody(req);
     const payload = readNativeHookRelayBridgePayload(JSON.parse(body));
     if (payload.provider !== auth.provider || payload.relayId !== auth.relayId) {
-      writeNativeHookRelayBridgeJson(res, 403, {
-        ok: false,
-        error: "native hook relay bridge target mismatch",
-      });
+      fail(403, "native hook relay bridge target mismatch");
       return;
     }
-    if (!isCurrentNativeHookRelayBridgeRequest(auth)) {
-      writeNativeHookRelayBridgeJson(res, 410, {
-        ok: false,
-        error: NATIVE_HOOK_RELAY_BRIDGE_STALE_REGISTRATION_ERROR,
-      });
+    // Remote credentials never use the local canonical-fork generation grace.
+    if (
+      !isCurrentNativeHookRelayBridgeRequest(auth) ||
+      (auth.remote && payload.generation !== auth.registration.generation)
+    ) {
+      fail(410, NATIVE_HOOK_RELAY_BRIDGE_STALE_REGISTRATION_ERROR);
       return;
+    }
+    if (auth.remote && (payload.event === "pre_tool_use" || payload.event === "post_tool_use")) {
+      // Accept each remote Codex tool event once, before starting asynchronous policy work.
+      const toolUseId = isJsonObject(payload.rawPayload)
+        ? readOptionalNonEmptyString(payload.rawPayload.tool_use_id)
+        : undefined;
+      const accepted = (auth.bridge.remoteToolUses ??= new Set());
+      const key = `${payload.event}:${toolUseId}`;
+      if (!toolUseId || accepted.has(key)) {
+        fail(409, "Native hook callback missing a tool use ID or already received");
+        return;
+      }
+      accepted.add(key);
     }
     const result = await auth.invokeRelay(
       { ...payload, requireGeneration: true },
@@ -323,19 +341,35 @@ async function handleNativeHookRelayBridgeRequest(
     if (requestAbort.signal.aborted) {
       return;
     }
-    writeNativeHookRelayBridgeJson(
-      res,
+    fail(
       isNativeHookRelayBridgeStaleRegistrationError(error) ? 410 : 500,
-      { ok: false, error: error instanceof Error ? error.message : String(error) },
+      auth.remote
+        ? "Native hook callback failed"
+        : error instanceof Error
+          ? error.message
+          : String(error),
     );
   } finally {
     requestAbort.cleanup();
+    if (auth.remote) {
+      const fields = {
+        relayId: auth.relayId,
+        status: requestAbort.signal.aborted ? "aborted" : res.statusCode,
+      };
+      if (fields.status === 200) {
+        log.info("native hook remote callback", { consoleMessage: false, ...fields });
+      } else {
+        log.warn("native hook remote callback refused", fields);
+      }
+    }
   }
 }
 
 function isCurrentNativeHookRelayBridgeRequest(auth: NativeHookRelayBridgeRequestAuth): boolean {
   return (
-    relays.get(auth.relayId) === auth.registration && relayBridges.get(auth.relayId) === auth.bridge
+    relays.get(auth.relayId) === auth.registration &&
+    relayBridges.get(auth.relayId) === auth.bridge &&
+    !auth.bridge.closing
   );
 }
 
@@ -398,5 +432,4 @@ export async function clearNativeHookRelayBridgesForTests(): Promise<void> {
   while (pendingOperations.size > 0) {
     await Promise.allSettled(pendingOperations);
   }
-  await clearNativeHookRelayBridgeRecordsForTests();
 }

@@ -25,7 +25,6 @@ import {
   getSessionWorkspace,
   isCurrentSessionWorkspace,
   loadSessionWorkspace,
-  openSessionCheckoutSidebar,
   refreshSessionWorkspaceState,
   trackSessionCheckoutSidebar,
 } from "./chat-session-workspace-state.ts";
@@ -35,7 +34,7 @@ import type {
   SessionWorkspaceState,
 } from "./chat-session-workspace-types.ts";
 import type { SidebarContent } from "./chat-sidebar-content-types.ts";
-import { hasUniformLineEndings } from "./chat-sidebar-file-view.ts";
+import { hasUniformLineEndings } from "./chat-sidebar-file-view.tsx";
 
 registerFilePreviewEnglish();
 
@@ -45,14 +44,6 @@ export type {
   SessionWorkspaceHost,
   SessionWorkspaceProps,
 } from "./chat-session-workspace-types.ts";
-
-function languageForFile(name: string): string {
-  const extension = name.match(/\.([a-z0-9_-]+)$/i)?.[1]?.toLowerCase() ?? "";
-  if (extension === "yml") {
-    return "yaml";
-  }
-  return extension;
-}
 
 function formatMarkdownCodeSpan(value: string): string {
   // Markdown finds block boundaries before inline spans, so filenames must
@@ -102,6 +93,14 @@ function workspaceBrowserFilePath(root: string | undefined, filePath: string): s
   const base = root.replace(/[\\/]+$/, "");
   const relative = filePath.replace(/^[\\/]+/, "").replaceAll(/[\\/]/g, separator);
   return base ? `${base}${separator}${relative}` : `${separator}${relative}`;
+}
+
+function readWorkspaceFileText(file: SessionWorkspaceGetResult["file"] | undefined): string | null {
+  return file?.previewKind === "text" &&
+    file.contentEncoding === "utf8" &&
+    typeof file.content === "string"
+    ? file.content
+    : null;
 }
 
 async function loadArtifactSidebarContent(
@@ -199,6 +198,7 @@ function openFile(
         return null;
       }
       const name = file.name || pathDisplayName(path);
+      const filePath = file.workspacePath || file.path || path;
       if (file.previewKind === "image") {
         if (
           file.contentEncoding !== "base64" ||
@@ -213,7 +213,7 @@ function openFile(
           title: name,
           src: `data:${file.mimeType};base64,${file.content}`,
           mimeType: file.mimeType,
-          rawText: file.workspacePath || file.path || path,
+          rawText: filePath,
         };
       }
       if (file.previewKind === "unsupported") {
@@ -222,16 +222,13 @@ function openFile(
           fileLinkSessionKey: result.sessionKey,
         };
       }
-      if (
-        file.previewKind !== "text" ||
-        file.contentEncoding !== "utf8" ||
-        typeof file.content !== "string"
-      ) {
+      const text = readWorkspaceFileText(file);
+      if (text === null) {
         return null;
       }
       const canEdit =
         typeof file.hash === "string" &&
-        hasUniformLineEndings(file.content) &&
+        hasUniformLineEndings(text) &&
         isGatewayMethodAdvertised(state, "sessions.files.set") === true &&
         hasOperatorAdminAccess(state.hello?.auth ?? null);
       const edit = canEdit
@@ -246,6 +243,7 @@ function openFile(
                   {
                     agentId,
                     expectedHash,
+                    ...(result.source ? { expectedSource: result.source } : {}),
                   },
                 );
                 const hash = saved?.file.hash;
@@ -269,6 +267,14 @@ function openFile(
                   typeof error.details === "object"
                     ? (error.details as { type?: unknown })
                     : null;
+                if (
+                  details?.type === "session_file_source_changed" &&
+                  viewingSession &&
+                  isCurrentSessionWorkspace(state, workspace)
+                ) {
+                  // Reopened browser rows must use the current root, without replacing this draft.
+                  loadSessionWorkspace(state, workspace, true);
+                }
                 if (details?.type === "session_file_conflict") {
                   return {
                     ok: false as const,
@@ -286,6 +292,14 @@ function openFile(
               const latest = await state.sessions.getFile(result.sessionKey, requestPath, {
                 agentId,
               });
+              // A hash-conflict recovery still belongs to the file source that was opened.
+              if (
+                latest?.source?.workspaceId !== result.source?.workspaceId ||
+                latest?.source?.root !== result.source?.root ||
+                latest?.source?.fileRoot !== result.source?.fileRoot
+              ) {
+                return null;
+              }
               const latestFile = latest?.file;
               if (
                 !latestFile ||
@@ -304,22 +318,26 @@ function openFile(
             },
           }
         : undefined;
+      const extension = name.match(/\.([a-z0-9_-]+)$/i)?.[1]?.toLowerCase() ?? "";
       return {
         kind: "file",
-        path: file.workspacePath || file.path || path,
+        path: filePath,
         name,
-        content: file.content,
+        content: text,
         sessionFileSource: {
           sessionKey: result.sessionKey,
           agentId,
-          path: file.workspacePath || file.path || path,
+          path: filePath,
         },
         draftKey: [
           gatewayUrl,
           draftScope ?? "",
           result.sessionKey,
           result.root ?? "",
-          file.workspacePath || file.path || path,
+          filePath,
+          ...(result.source
+            ? [result.source.workspaceId, result.source.root ?? "", result.source.fileRoot ?? ""]
+            : []),
         ].join("\u0000"),
         draftContext: {
           sessionKey: result.sessionKey,
@@ -330,9 +348,9 @@ function openFile(
         },
         root: result.root ?? null,
         mimeType: file.mimeType,
-        language: languageForFile(name),
+        language: extension === "yml" ? "yaml" : extension,
         line: opts.line ?? null,
-        rawText: file.content,
+        rawText: text,
         ...(edit ? { edit } : {}),
       };
     },
@@ -498,7 +516,6 @@ export function createSessionWorkspaceProps(
       workspace.filter = filter;
       state.requestUpdate?.();
     },
-    onRefresh: () => loadSessionWorkspace(state, workspace, true),
     onBrowsePath: (path) => {
       clearWorkspaceTimer(workspace);
       workspace.browserPath = path;
@@ -524,7 +541,7 @@ export function createSessionWorkspaceProps(
       }, 160);
     },
     onOpenArtifact: (artifactId) => openArtifact(state, workspace, artifactId),
-    onOpenDiff: diffContent ? () => openSessionCheckoutSidebar(state, diffContent) : undefined,
+    onOpenDiff: diffContent ? () => state.handleOpenSidebar(diffContent) : undefined,
   };
 }
 
@@ -532,16 +549,14 @@ export function resolveSessionDiffSidebarContent(
   state: SessionWorkspaceHost,
 ): SidebarContent | null {
   const workspace = getSessionWorkspace(state);
-  const canOpenDiff =
-    isGatewayMethodAdvertised(state, "sessions.diff") === true && Boolean(state.client);
-  if (!canOpenDiff) {
+  const client = state.client;
+  if (isGatewayMethodAdvertised(state, "sessions.diff") !== true || !client) {
     return null;
   }
   if (workspace.diffContent) {
     return workspace.diffContent;
   }
   const sessionKey = state.sessionKey;
-  const client = state.client;
   const agentId = workspace.agentId;
   const canLoadFileText =
     isGatewayMethodAdvertised(state, "sessions.files.get") === true && Boolean(state.client);
@@ -549,32 +564,19 @@ export function resolveSessionDiffSidebarContent(
     kind: "session-diff",
     // Checkout retirement replaces this identity; ordinary refreshes retain it.
     owner: workspace,
-    load: async (scope) => {
-      if (!client) {
-        throw new Error(t("chat.sessionDiff.disconnected"));
-      }
-      return await client.request<SessionsDiffResult>("sessions.diff", {
+    load: async (scope) =>
+      await client.request<SessionsDiffResult>("sessions.diff", {
         sessionKey,
         ...(agentId ? { agentId } : {}),
         ...scope,
-      });
-    },
+      }),
     loadFileText: canLoadFileText
       ? async (path) => {
           try {
             const result = await state.sessions.getFile(sessionKey, path, {
               agentId,
             });
-            const file = result?.file;
-            if (
-              !file ||
-              file.previewKind !== "text" ||
-              file.contentEncoding !== "utf8" ||
-              typeof file.content !== "string"
-            ) {
-              return null;
-            }
-            return file.content;
+            return readWorkspaceFileText(result?.file);
           } catch {
             return null;
           }

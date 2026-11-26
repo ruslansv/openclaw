@@ -1,76 +1,52 @@
-import type { Message } from "grammy/types";
 import {
   isAbortRequestText,
   isBtwRequestText,
 } from "openclaw/plugin-sdk/command-primitives-runtime";
-import type {
-  DmPolicy,
-  OpenClawConfig,
-  TelegramGroupConfig,
-  TelegramTopicConfig,
-} from "openclaw/plugin-sdk/config-contracts";
-import type { ChannelReplayClaimHandle } from "openclaw/plugin-sdk/persistent-dedupe";
-import { withTelegramApiErrorLogging } from "./api-logging.js";
-import type { NormalizedAllowFrom } from "./bot-access.js";
+import type { DmPolicy } from "openclaw/plugin-sdk/config-contracts";
+import { formatByteSize } from "openclaw/plugin-sdk/number-runtime";
 import { buildTelegramInboundDebounceKey } from "./bot-handlers.debounce-key.js";
 import {
   createTelegramInboundBuffers,
   type TelegramDebounceEntry,
   type TelegramInboundMediaHydration,
 } from "./bot-handlers.inbound-buffer.js";
-import { createTelegramInboundMedia } from "./bot-handlers.inbound-media.js";
 import {
-  isDurablyRetryableInboundMediaError,
-  isMediaSizeLimitError,
-  TelegramBotApiFileTooLargeError,
-} from "./bot-handlers.media.js";
+  createTelegramInboundMedia,
+  type TelegramMediaGroupInput,
+} from "./bot-handlers.inbound-media.js";
+import { isMediaSizeLimitError, TelegramBotApiFileTooLargeError } from "./bot-handlers.media.js";
 import { promptContextBoundaryOptions } from "./bot-handlers.message-context.js";
-import type { TelegramMessagePipeline } from "./bot-handlers.message-pipeline.js";
+import type {
+  TelegramMediaRuntime,
+  TelegramMessagePipeline,
+} from "./bot-handlers.message-pipeline.js";
 import type {
   RegisterTelegramHandlerParams,
   TelegramInboundDisposition,
 } from "./bot-handlers.types.js";
 import type {
-  TelegramAmbientTranscriptWatermark,
   TelegramChannelIngressResolver,
   TelegramMediaRef,
 } from "./bot-message-context.types.js";
 import {
-  isTelegramSpooledReplayUpdate,
+  createTelegramSpooledReplayDeferredParticipant,
+  getTelegramSpooledReplayLifecycle,
   recordTelegramMessageProcessingResult,
 } from "./bot-processing-outcome.js";
 import { resolveMedia } from "./bot/delivery.resolve-media.js";
 import {
-  buildTelegramThreadParams,
   buildTelegramGroupPeerId,
   getTelegramTextParts,
-  type TelegramThreadSpec,
   resolveTelegramPrimaryMedia,
 } from "./bot/helpers.js";
-import type { TelegramContext } from "./bot/types.js";
 import { resolveTelegramCommandIngressAuthorization } from "./ingress.js";
 import { isTelegramControlLaneText } from "./sequential-key.js";
 
-type TelegramInboundMessage = {
-  authorizationCfg: OpenClawConfig;
-  ctx: TelegramContext;
-  msg: Message;
-  chatId: number;
-  isGroup: boolean;
-  threadSpec: TelegramThreadSpec;
+type TelegramInboundMessage = Omit<TelegramMediaGroupInput, "channelIngressResolvers"> & {
   dmPolicy: DmPolicy;
-  storeAllowFrom: string[];
-  senderId: string;
-  effectiveGroupAllow: NormalizedAllowFrom;
-  effectiveDmAllow: NormalizedAllowFrom;
   channelIngressResolver: TelegramChannelIngressResolver;
-  groupConfig?: TelegramGroupConfig;
-  topicConfig?: TelegramTopicConfig;
   sendOversizeWarning: boolean;
   oversizeLogMessage: string;
-  promptContextMinTimestampMs?: number;
-  promptContextAmbientWatermark?: TelegramAmbientTranscriptWatermark;
-  dispatchDedupeClaims: ChannelReplayClaimHandle[];
 };
 
 export function createTelegramInboundProcessing({
@@ -80,17 +56,17 @@ export function createTelegramInboundProcessing({
   params: RegisterTelegramHandlerParams;
   message: TelegramMessagePipeline;
 }) {
-  const { accountId, bot, runtime, mediaMaxBytes, logger } = handlerParams;
-  const {
-    resolveMediaRuntime,
-    recordMessageResolvedMedia,
-    releaseDispatchDedupeClaims,
-    createSpooledReplayParticipantForBufferedWork,
-  } = message;
+  const { accountId, mediaMaxBytes, logger } = handlerParams;
+  const { resolveMediaRuntime, recordMessageResolvedMedia, releaseDispatchDedupeClaims } = message;
   const { cancelPending, inboundDebouncer, resolveTelegramDebounceLane } =
     createTelegramInboundBuffers({ params: handlerParams, message });
 
-  const { handleMediaGroup, resolveUnaddressedGroupMediaDisposition } = createTelegramInboundMedia({
+  const {
+    handleMediaGroup,
+    pendingMediaGroups,
+    resolveUnaddressedGroupMediaDisposition,
+    sendMediaWarning,
+  } = createTelegramInboundMedia({
     params: handlerParams,
     message,
   });
@@ -98,26 +74,27 @@ export function createTelegramInboundProcessing({
     params: TelegramInboundMessage,
   ): Promise<TelegramInboundDisposition> => {
     const {
+      dmPolicy,
+      channelIngressResolver,
+      sendOversizeWarning,
+      oversizeLogMessage,
+      ...mediaInput
+    } = params;
+    const {
       authorizationCfg,
       ctx,
       msg,
       chatId,
       isGroup,
       threadSpec,
-      dmPolicy,
       storeAllowFrom,
       senderId,
       effectiveGroupAllow,
       effectiveDmAllow,
-      channelIngressResolver,
-      groupConfig,
-      topicConfig,
-      sendOversizeWarning,
-      oversizeLogMessage,
       promptContextMinTimestampMs,
       promptContextAmbientWatermark,
       dispatchDedupeClaims,
-    } = params;
+    } = mediaInput;
     const resolvedThreadId =
       threadSpec.scope === "forum" || threadSpec.scope === "direct-messages"
         ? threadSpec.id
@@ -155,51 +132,41 @@ export function createTelegramInboundProcessing({
 
     if (
       handleMediaGroup({
-        authorizationCfg,
-        ctx,
-        msg,
-        chatId,
-        isGroup,
-        threadSpec,
-        storeAllowFrom,
-        senderId,
-        effectiveGroupAllow,
-        effectiveDmAllow,
-        groupConfig,
-        topicConfig,
-        promptContextMinTimestampMs,
-        promptContextAmbientWatermark,
-        dispatchDedupeClaims,
+        ...mediaInput,
         channelIngressResolvers: [channelIngressResolver],
       })
     ) {
       return { kind: "buffered", buffer: "media-group" };
     }
 
-    const mediaDisposition = await resolveUnaddressedGroupMediaDisposition({
-      authorizationCfg,
-      ctx,
-      msg,
-      chatId,
-      isGroup,
-      threadSpec,
-      senderId,
-      effectiveGroupAllow,
-      effectiveDmAllow,
-      groupConfig,
-      topicConfig,
-    });
+    // Wait in the ordinary conversation lane, never the independent control lane.
+    // The album queue releases at adoption (or claim release), not reply completion.
+    const pendingAlbums = !bypassTextBuffer && pendingMediaGroups(mediaInput);
+    if (pendingAlbums) {
+      const lifecycle = getTelegramSpooledReplayLifecycle();
+      const intervalMs = lifecycle?.deferredHeartbeatIntervalMs;
+      const heartbeat =
+        intervalMs === undefined
+          ? undefined
+          : setInterval(() => lifecycle?.onDeferredHeartbeat?.(), intervalMs);
+      heartbeat?.unref();
+      try {
+        await pendingAlbums;
+      } finally {
+        clearInterval(heartbeat);
+      }
+    }
+
+    const mediaDisposition = await resolveUnaddressedGroupMediaDisposition(mediaInput);
     if (mediaDisposition === "skip") {
       releaseDispatchDedupeClaims(dispatchDedupeClaims);
       return { kind: "ignored" };
     }
 
     const nativeMedia = resolveTelegramPrimaryMedia(msg);
-    const replayingSpooledUpdate = isTelegramSpooledReplayUpdate(ctx.update);
     const hydrateMedia = async (
-      abortSignals: readonly AbortSignal[],
+      mediaRuntime: TelegramMediaRuntime,
     ): Promise<TelegramInboundMediaHydration> => {
-      const mediaRuntime = resolveMediaRuntime(...abortSignals);
       let media: Awaited<ReturnType<typeof resolveMedia>> = null;
       let unavailable: TelegramMediaRef["unavailable"];
       try {
@@ -220,53 +187,33 @@ export function createTelegramInboundProcessing({
           await recordMessageResolvedMedia({ msg, media, botUserId: ctx.me?.id });
         }
       } catch (mediaErr) {
-        const warningThreadParams = buildTelegramThreadParams(threadSpec);
-        if (mediaRuntime.abortSignal?.aborted && isDurablyRetryableInboundMediaError(mediaErr)) {
+        if (mediaRuntime.abortSignal?.aborted) {
           // Abort mid-media-resolution must stay retryable for live updates too;
           // a clean claim release would settle the update as handled and silently
           // drop the message during shutdown or deadline cancellation.
           return { kind: "retry", error: mediaErr };
         }
         if (isMediaSizeLimitError(mediaErr)) {
-          const limitMb =
+          const limitBytes =
             mediaErr instanceof TelegramBotApiFileTooLargeError
-              ? Math.min(mediaErr.limitMb, Math.round(mediaMaxBytes / (1024 * 1024)))
-              : Math.round(mediaMaxBytes / (1024 * 1024));
-          unavailable = { reason: "oversize", limitMb };
+              ? Math.min(mediaErr.limitMb * 1024 * 1024, mediaMaxBytes)
+              : mediaMaxBytes;
+          const limit = formatByteSize(limitBytes, {
+            style: "legacy-binary",
+            maxUnit: "mega",
+            separator: "",
+            fractionDigits: (value) => (Number.isInteger(value) ? 0 : 2),
+          });
+          unavailable = { reason: "oversize", limit };
           if (sendOversizeWarning && mediaDisposition !== "silent-ingest") {
-            await withTelegramApiErrorLogging({
-              operation: "sendMessage",
-              runtime,
-              fn: () =>
-                bot.api.sendMessage(chatId, `⚠️ File too large. Maximum size is ${limitMb}MB.`, {
-                  ...warningThreadParams,
-                  reply_parameters: {
-                    message_id: msg.message_id,
-                    allow_sending_without_reply: true,
-                  },
-                }),
-            }).catch(() => {});
+            await sendMediaWarning(mediaInput, `⚠️ File too large. Maximum size is ${limit}.`);
           }
           logger.warn({ chatId, error: String(mediaErr) }, oversizeLogMessage);
         } else {
           logger.warn({ chatId, error: String(mediaErr) }, "media fetch failed");
-          if (replayingSpooledUpdate && isDurablyRetryableInboundMediaError(mediaErr)) {
-            return { kind: "retry", error: mediaErr };
-          }
           unavailable = { reason: "download-failed" };
           if (mediaDisposition !== "silent-ingest") {
-            await withTelegramApiErrorLogging({
-              operation: "sendMessage",
-              runtime,
-              fn: () =>
-                bot.api.sendMessage(chatId, "⚠️ Failed to download media. Please try again.", {
-                  ...warningThreadParams,
-                  reply_parameters: {
-                    message_id: msg.message_id,
-                    allow_sending_without_reply: true,
-                  },
-                }),
-            }).catch(() => {});
+            await sendMediaWarning(mediaInput, "⚠️ Failed to download media. Please try again.");
           }
         }
       }
@@ -315,7 +262,7 @@ export function createTelegramInboundProcessing({
       // Downloading here would spend the forward quiet window and split the burst.
       debounceEntry.hydrateMedia = hydrateMedia;
     } else {
-      const hydration = await hydrateMedia([]);
+      const hydration = await hydrateMedia(resolveMediaRuntime());
       if (hydration.kind === "retry") {
         recordTelegramMessageProcessingResult({ kind: "failed-retryable", error: hydration.error });
         releaseDispatchDedupeClaims(dispatchDedupeClaims, hydration.error);
@@ -325,9 +272,10 @@ export function createTelegramInboundProcessing({
     }
     const shouldBufferDebounce = inboundDebouncer.shouldBuffer(debounceEntry);
     if (shouldBufferDebounce) {
-      debounceEntry.spooledReplayParticipant = createSpooledReplayParticipantForBufferedWork(
-        `inbound-debounce:${debounceEntry.debounceKey}`,
-      );
+      debounceEntry.spooledReplayParticipant =
+        createTelegramSpooledReplayDeferredParticipant(
+          `inbound-debounce:${debounceEntry.debounceKey}`,
+        ) ?? undefined;
     }
     await inboundDebouncer.enqueue(debounceEntry);
     return shouldBufferDebounce ? { kind: "buffered", buffer: "debounce" } : { kind: "processed" };

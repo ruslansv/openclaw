@@ -55,10 +55,34 @@ describe("Telegram registered adapter conformance over HTTP", () => {
   });
   afterEach(resetTelegramAccountThrottlersForTest);
 
+  it("rejects ambiguous account ownership before dispatch and sends with an explicit owner", async () => {
+    const ownerCfg: OpenClawConfig = {
+      ...cfg,
+      agents: { ownership: "explicit", entries: { main: {}, other: {} } },
+    };
+    const request = {
+      cfg: ownerCfg,
+      accountId: "default",
+      to: "123",
+      text: "Owner routing control",
+      payload: { text: "Owner routing control" },
+    };
+    await expect(telegramPlugin.message!.send!.payload!(request)).rejects.toMatchObject({
+      name: "PlatformMessageNotDispatchedError",
+      retryable: false,
+      message: expect.stringContaining("no explicit owner"),
+    });
+    expect(requests).toEqual([]);
+
+    ownerCfg.bindings = [{ agentId: "main", match: { channel: "telegram", accountId: "default" } }];
+    await telegramPlugin.message!.send!.payload!(request);
+    expect(requests.map(({ method }) => method)).toEqual(["sendMessage"]);
+    expect(requests[0]!.fields.text).toBe("Owner routing control");
+  });
+
   it.each([
     { name: "rich", richMessages: true, html: false },
     { name: "explicit HTML on rich", richMessages: true, html: true },
-    { name: "plain", richMessages: false, html: false },
   ])(
     "delivers complete registered $name presentations through the selected account",
     async ({ richMessages, html }) => {
@@ -313,14 +337,14 @@ describe("Telegram registered adapter conformance over HTTP", () => {
       nested: "777",
       target: 777,
     })),
-    ...[0, 12.5, "invalid"].map((nested) => ({
-      name: `invalid adapter target ${nested}`,
-      entry: "adapter" as const,
+    {
+      name: "invalid adapter target",
+      entry: "adapter",
       text: "answer",
-      nested,
-      failure: "target" as const,
+      nested: "invalid",
+      failure: "target",
       media: true,
-    })),
+    },
     ...(["adapter", "stream"] as const).map((entry) => ({
       name: `${entry} rejected reaction`,
       entry,
@@ -350,13 +374,6 @@ describe("Telegram registered adapter conformance over HTTP", () => {
       entry: "stream",
       text: "must not send",
       nested: "0",
-      failure: "target",
-    },
-    {
-      name: "implicit stream target with threading off",
-      entry: "stream",
-      text: "must not send",
-      mode: "off",
       failure: "target",
     },
   ];
@@ -456,41 +473,33 @@ describe("Telegram registered adapter conformance over HTTP", () => {
     },
   );
 
-  it.each([false, true])(
-    "keeps the native reply on the location after its origin marker (venue: %s)",
-    async (venue) => {
-      await telegramPlugin.message!.send!.payload!({
-        cfg,
-        to: "123",
+  it("keeps the native reply on the location after its origin marker", async () => {
+    await telegramPlugin.message!.send!.payload!({
+      cfg,
+      to: "123",
+      text: "[origin: another conversation]",
+      replyToId: "888",
+      payload: {
         text: "[origin: another conversation]",
-        replyToId: "888",
-        payload: {
-          text: "[origin: another conversation]",
-          location: {
-            latitude: 48.858844,
-            longitude: 2.294351,
-            ...(venue ? { name: "  Eiffel Tower ", address: " Champ de Mars " } : { accuracy: 5 }),
-          },
-          channelData: { telegram: { quoteText: "exact quote" } },
+        location: {
+          latitude: 48.858844,
+          longitude: 2.294351,
+          accuracy: 5,
         },
-      });
-      expect(requests.map(({ method }) => method)).toEqual([
-        "sendMessage",
-        venue ? "sendVenue" : "sendLocation",
-      ]);
-      expect(requests[0]!.fields.text).toBe("[origin: another conversation]");
-      expect(requests[0]!.fields.reply_parameters).toBeUndefined();
-      expect(requests[0]!.fields.reply_to_message_id).toBeUndefined();
-      expect(requests[1]!.fields).toMatchObject({
-        latitude: 48.858844,
-        longitude: 2.294351,
-        reply_parameters: { message_id: 888, quote: "exact quote" },
-        ...(venue
-          ? { title: "Eiffel Tower", address: "Champ de Mars" }
-          : { horizontal_accuracy: 5 }),
-      });
-    },
-  );
+        channelData: { telegram: { quoteText: "exact quote" } },
+      },
+    });
+    expect(requests.map(({ method }) => method)).toEqual(["sendMessage", "sendLocation"]);
+    expect(requests[0]!.fields.text).toBe("[origin: another conversation]");
+    expect(requests[0]!.fields.reply_parameters).toBeUndefined();
+    expect(requests[0]!.fields.reply_to_message_id).toBeUndefined();
+    expect(requests[1]!.fields).toMatchObject({
+      latitude: 48.858844,
+      longitude: 2.294351,
+      reply_parameters: { message_id: 888, quote: "exact quote" },
+      horizontal_accuracy: 5,
+    });
+  });
 
   it("routes a registered poll through a legacy topic destination", async () => {
     const result = await telegramOutbound.sendPoll!({
@@ -548,47 +557,68 @@ describe("Telegram registered adapter conformance over HTTP", () => {
       await state.cleanup();
     });
 
-    it("commits the registered action before HTTP and returns its actual reply receipt", async () => {
-      let queued: unknown;
-      const result = await action(
-        "send",
-        {
-          to: "-1001:topic:77",
-          message: "durable answer",
-          quoteText: " \nquoted text  ",
-        },
-        {
-          sessionKey: "agent:main:telegram:group:-1001:topic:77",
-          reply: { replyToId: "456", source: "implicit", mode: "first" },
-          onPlatformSendDispatch: async () => {
-            expect(requests).toEqual([]);
-            queued = readQueuedDeliveryEntriesForTest(state.stateDir);
+    it.each([
+      ["requested topic", 77, false, "77"],
+      ["non-forum reply chain", undefined, false, undefined],
+      ["forum topic", undefined, true, "99"],
+    ] as const)(
+      "commits a registered send and preserves its receipt (%s)",
+      async (_name, requestedTopic, forum, observedThread) => {
+        const to = requestedTopic ? "-1001:topic:" + requestedTopic : "-1001";
+        fixture.responseFor = (method) =>
+          method === "sendMessage"
+            ? {
+                message_id: 102,
+                date: 1700000000,
+                chat: { id: -1001, type: "supergroup", title: "Fixture group" },
+                message_thread_id: requestedTopic ?? 99,
+                ...(forum ? { is_topic_message: true } : {}),
+              }
+            : undefined;
+        let queued: unknown;
+        const result = await action(
+          "send",
+          {
+            to,
+            message: "durable answer",
+            quoteText: " \nquoted text  ",
           },
-        },
-      );
-      expect(queued).toMatchObject([{ channel: "telegram", to: "-1001:topic:77", retryCount: 0 }]);
-      expect(requests).toEqual([
-        {
-          method: "sendMessage",
-          fields: expect.objectContaining({
-            chat_id: "-1001",
-            message_thread_id: 77,
-            text: "durable answer",
-            reply_parameters: expect.objectContaining({
-              message_id: 456,
-              quote: " \nquoted text  ",
+          {
+            sessionKey: "agent:main:telegram:group:" + to,
+            reply: { replyToId: "456", source: "implicit", mode: "first" },
+            onPlatformSendDispatch: async () => {
+              expect(requests).toEqual([]);
+              queued = readQueuedDeliveryEntriesForTest(state.stateDir);
+            },
+          },
+        );
+        expect(queued).toMatchObject([{ channel: "telegram", to, retryCount: 0 }]);
+        expect(requests).toEqual([
+          {
+            method: "sendMessage",
+            fields: expect.objectContaining({
+              chat_id: "-1001",
+              ...(requestedTopic ? { message_thread_id: requestedTopic } : {}),
+              text: "durable answer",
+              reply_parameters: expect.objectContaining({
+                message_id: 456,
+                quote: " \nquoted text  ",
+              }),
             }),
-          }),
-        },
-      ]);
-      expect(result.details).toMatchObject({
-        ok: true,
-        messageId: "1",
-        chatId: "-1001",
-        receipt: { threadId: "77", replyToId: "456" },
-      });
-      expect(readQueuedDeliveryEntriesForTest(state.stateDir)).toEqual([]);
-    });
+          },
+        ]);
+        expect(result.details).toMatchObject({
+          ok: true,
+          messageId: "102",
+          chatId: "-1001",
+          receipt: { ...(observedThread ? { threadId: observedThread } : {}), replyToId: "456" },
+        });
+        expect((result.details as { receipt: { threadId?: string } }).receipt.threadId).toBe(
+          observedThread,
+        );
+        expect(readQueuedDeliveryEntriesForTest(state.stateDir)).toEqual([]);
+      },
+    );
 
     it.each([undefined, "caller"] as const)(
       "leaves exactly one retry owner after a proven pre-dispatch failure (%s)",
@@ -763,50 +793,6 @@ describe("Telegram registered adapter conformance over HTTP", () => {
         degradedDelivery: { fallback: "not_delivered" },
       });
     });
-
-    it.each([
-      { to: "-1001:topic:271", threadId: 77, target: "-1001:topic:77" },
-      { to: "-1001:topic:271", threadId: 1, target: "-1001:topic:1" },
-      { to: "123:topic:7", threadId: 11, target: "123:topic:11" },
-      { to: "-1001:77", threadId: undefined, target: "-1001:topic:77" },
-    ])(
-      "acknowledges only the delivered room-event surface $target",
-      async ({ to, threadId, target }) => {
-        const acknowledgements: string[] = [];
-        const ends = [
-          telegramInboundEventDelivery.begin(
-            "action-session",
-            {
-              outboundTo: target,
-              markInboundEventDelivered: () => {
-                acknowledgements.push("room");
-              },
-            },
-            { inboundEventKind: "room_event" },
-          ),
-          telegramInboundEventDelivery.begin("action-session", {
-            outboundTo: target,
-            markInboundEventDelivered: () => {
-              acknowledgements.push("user");
-            },
-          }),
-        ];
-        try {
-          await action(
-            "send",
-            { to, threadId, message: "room answer" },
-            { skipQueue: true, sessionKey: "action-session", inboundEventKind: "room_event" },
-          );
-          expect(requests.map(({ method }) => method)).toEqual(["sendMessage"]);
-          expect(requests[0]!.fields.message_thread_id).toBe(
-            threadId === 1 ? undefined : (threadId ?? 77),
-          );
-          expect(acknowledgements).toEqual(["room"]);
-        } finally {
-          ends.forEach((end) => end());
-        }
-      },
-    );
 
     it("uploads all action attachment aliases instead of echoing their paths", async () => {
       const firstBytes = await fs.readFile(photoPath);

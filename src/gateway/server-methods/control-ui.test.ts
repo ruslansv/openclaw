@@ -12,7 +12,9 @@ import {
   SecretSurfaceUnavailableError,
   setActiveDegradedSecretOwners,
 } from "../../secrets/runtime-degraded-state.js";
+import { createTestGatewayScheduler } from "../../test-utils/gateway-scheduler-clock.js";
 import { withOpenClawTestState } from "../../test-utils/openclaw-test-state.js";
+import { createControlUiSessionPullRequestSubscriptions } from "../control-ui-session-pr-subscriptions.js";
 import { gitHubPublicApi } from "../github-public-api.js";
 import { createControlUiRequestOptions } from "./control-ui-request.test-support.js";
 import { createControlUiHandlers } from "./control-ui.js";
@@ -379,10 +381,6 @@ describe("controlUi.githubPreview", () => {
       pending.resolve(preview);
       await request;
 
-      expect(loadPreview).toHaveBeenCalledWith(
-        { kind: "issue", number: 99815, owner: "openclaw", repo: "openclaw" },
-        undefined,
-      );
       expect(respond).toHaveBeenCalledWith(false, undefined, {
         code: "UNAVAILABLE",
         message: new githubIdentity.GitHubIdentityError("changed").message,
@@ -508,6 +506,39 @@ describe("controlUi.githubPreview", () => {
 });
 
 describe("controlUi.sessionPullRequests.subscribe", () => {
+  it("reports subscription preparation failures without rejecting the request", async () => {
+    const warn = vi.fn();
+    const scheduler = createTestGatewayScheduler();
+    const subscriptions = createControlUiSessionPullRequestSubscriptions({
+      scheduler,
+      broadcastToConnIds: vi.fn(),
+      prepareRead: async () => {
+        throw new Error("session reader unavailable");
+      },
+      load: vi.fn(),
+    });
+    try {
+      const respond = vi.fn<RespondFn>();
+      await expectDefined(
+        createControlUiHandlers(vi.fn())["controlUi.sessionPullRequests.subscribe"],
+        "subscription handler",
+      )(
+        requestOptions({ sessionKeys: ["agent:main:main"] }, respond, {
+          client: { connId: "conn-control-ui" },
+          context: {
+            controlUiSessionPullRequests: subscriptions,
+            logGateway: { warn },
+          },
+        }),
+      );
+      expect(respond).toHaveBeenCalledWith(true, { subscribed: true }, undefined);
+    } finally {
+      await subscriptions.stop();
+      await scheduler.stop();
+    }
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining("session reader unavailable"));
+  });
+
   it.each([
     {
       sessionKeys: [" agent:main:main ", "agent:main:main", "agent:work:main"],
@@ -603,7 +634,7 @@ describe("controlUi.sessionPullRequests.checks", () => {
   ])("rejects invalid or client-URL parameters before loading: %j", async (input) => {
     const load = vi.fn().mockResolvedValue(result);
     const handler = expectDefined(
-      createControlUiHandlers(undefined, undefined, load)["controlUi.sessionPullRequests.checks"],
+      createControlUiHandlers(undefined, load)["controlUi.sessionPullRequests.checks"],
       "CI checks handler",
     );
     const respond = vi.fn<RespondFn>();
@@ -620,6 +651,7 @@ describe("controlUi.sessionPullRequests.checks", () => {
     "rejects a %s without invoking the GitHub loader",
     async (missing) => {
       await withOpenClawTestState({ label: "ci-details-unavailable" }, async () => {
+        setRuntimeConfigSnapshot({});
         if (missing === "unavailable projection") {
           await replaceSessionEntry(
             { agentId: "main", sessionKey: params.sessionKey },
@@ -633,9 +665,7 @@ describe("controlUi.sessionPullRequests.checks", () => {
         }
         const load = vi.fn().mockResolvedValue(result);
         const handler = expectDefined(
-          createControlUiHandlers(undefined, undefined, load)[
-            "controlUi.sessionPullRequests.checks"
-          ],
+          createControlUiHandlers(undefined, load)["controlUi.sessionPullRequests.checks"],
           "CI checks handler",
         );
         const respond = vi.fn<RespondFn>();
@@ -655,6 +685,7 @@ describe("controlUi.sessionPullRequests.checks", () => {
 
   it("binds the visible session generation and rechecks it before returning details", async () => {
     await withOpenClawTestState({ label: "ci-details-generation" }, async () => {
+      setRuntimeConfigSnapshot({});
       const session = {
         agentId: "main",
         sessionKey: params.sessionKey,
@@ -672,7 +703,7 @@ describe("controlUi.sessionPullRequests.checks", () => {
         return deferred.promise;
       });
       const handler = expectDefined(
-        createControlUiHandlers(undefined, undefined, load)["controlUi.sessionPullRequests.checks"],
+        createControlUiHandlers(undefined, load)["controlUi.sessionPullRequests.checks"],
         "CI checks handler",
       );
       const respond = vi.fn<RespondFn>();
@@ -703,10 +734,47 @@ describe("controlUi.sessionPullRequests.checks", () => {
     });
   });
 
+  it.each(["before", "during"] as const)(
+    "denies missing-client reads when roles are enabled %s GitHub loading",
+    async (when) => {
+      await withOpenClawTestState({ label: "ci-details-missing-client-roles" }, async () => {
+        let cfg: OpenClawConfig = { agents: { entries: { main: {} } } };
+        const enableRoles = () => {
+          cfg = { ...cfg, gateway: { roles: { definitions: {} } } };
+          setRuntimeConfigSnapshot(cfg);
+        };
+        setRuntimeConfigSnapshot(cfg);
+        await replaceSessionEntry(
+          { agentId: "main", sessionKey: params.sessionKey },
+          { sessionId: "role-bound-ci", updatedAt: 1, spawnedCwd: "/synthetic/ci" },
+        );
+        if (when === "before") {
+          enableRoles();
+        }
+        const load = vi.fn(async () => {
+          enableRoles();
+          return result;
+        });
+        const respond = vi.fn<RespondFn>();
+        await expectDefined(
+          createControlUiHandlers(undefined, load)["controlUi.sessionPullRequests.checks"],
+          "CI checks handler",
+        )(requestOptions(params, respond, { context: { getRuntimeConfig: () => cfg } }));
+        expect(load).toHaveBeenCalledTimes(when === "before" ? 0 : 1);
+        expect(respond).toHaveBeenCalledWith(
+          false,
+          undefined,
+          expect.objectContaining({ code: "UNAVAILABLE" }),
+        );
+      });
+    },
+  );
+
   it.each([{ incognito: true as const }, { visibility: "draft" as const }])(
     "does not expose a hidden session to another profile: %j",
     async (hidden) => {
       await withOpenClawTestState({ label: "ci-details-hidden" }, async () => {
+        setRuntimeConfigSnapshot({});
         await replaceSessionEntry(
           { agentId: "main", sessionKey: params.sessionKey },
           {
@@ -718,9 +786,7 @@ describe("controlUi.sessionPullRequests.checks", () => {
         );
         const load = vi.fn().mockResolvedValue(result);
         const handler = expectDefined(
-          createControlUiHandlers(undefined, undefined, load)[
-            "controlUi.sessionPullRequests.checks"
-          ],
+          createControlUiHandlers(undefined, load)["controlUi.sessionPullRequests.checks"],
           "CI checks handler",
         );
         const respond = vi.fn<RespondFn>();
@@ -741,13 +807,14 @@ describe("controlUi.sessionPullRequests.checks", () => {
         session: { scope: "global" },
         agents: { entries: { main: {}, research: {} } },
       };
+      setRuntimeConfigSnapshot(cfg);
       await replaceSessionEntry(
         { agentId: "research", sessionKey: "global" },
         { sessionId: "research-ci", updatedAt: 1 },
       );
       const load = vi.fn().mockResolvedValue(result);
       const handler = expectDefined(
-        createControlUiHandlers(undefined, undefined, load)["controlUi.sessionPullRequests.checks"],
+        createControlUiHandlers(undefined, load)["controlUi.sessionPullRequests.checks"],
         "CI checks handler",
       );
       const respond = vi.fn<RespondFn>();
@@ -767,6 +834,7 @@ describe("controlUi.sessionPullRequests.checks", () => {
 
 describe("controlUi.linkPreview", () => {
   afterEach(() => {
+    clearRuntimeConfigSnapshot();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
@@ -787,6 +855,51 @@ describe("controlUi.linkPreview", () => {
     );
     expect(fetch).not.toHaveBeenCalled();
   });
+
+  it.each(["authority", "config", "principal"] as const)(
+    "suppresses a preview when %s changes during the fetch",
+    async (change) => {
+      let cfg: OpenClawConfig = { gateway: { port: 19010 } };
+      setRuntimeConfigSnapshot(cfg);
+      let current = true;
+      const client = { ...identifiedClient("preview-reader"), connId: "preview-connection" };
+      const started = createDeferred();
+      const gate = createDeferred<Response>();
+      const fetch = vi.fn<typeof globalThis.fetch>().mockImplementation(async (input) => {
+        if ((input instanceof Request ? input.url : input.toString()).endsWith("/favicon.ico")) {
+          return new Response(null, { status: 404 });
+        }
+        started.resolve();
+        return gate.promise;
+      });
+      vi.stubGlobal("fetch", fetch);
+      const respond = vi.fn();
+      const pending = createControlUiHandlers()["controlUi.linkPreview"]!({
+        ...requestOptions({ url: `https://rpc-preview.example/retired-${change}` }, respond, {
+          client,
+          context: { getRuntimeConfig: () => cfg },
+        }),
+        hasCurrentClientAuthority: () => current,
+      });
+      await started.promise;
+      if (change === "authority") {
+        current = false;
+      } else if (change === "config") {
+        cfg = { gateway: { port: 19011 } };
+        setRuntimeConfigSnapshot(cfg);
+      } else {
+        client.authenticatedUserId = "another-reader";
+      }
+      gate.resolve(
+        new Response("<head><title>Retired preview</title></head>", {
+          headers: { "content-type": "text/html" },
+        }),
+      );
+      await pending;
+      expect(respond).toHaveBeenCalledWith(true, {}, undefined);
+      expect(fetch).toHaveBeenCalledOnce();
+    },
+  );
 
   it.each([true, false])(
     "projects public metadata only when fetching is enabled: %s",

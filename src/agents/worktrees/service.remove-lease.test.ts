@@ -3,11 +3,15 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { closeOpenClawStateDatabaseForTest } from "../../state/openclaw-state-db.js";
-import { getRegistryWorktree } from "./registry.js";
-import { acquireWorktreeRunLease, hasLiveWorktreeRunLease } from "./run-lease.js";
-import { testing as runLeaseTesting } from "./run-lease.test-support.js";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  resetConfigRuntimeState,
+  setRuntimeConfigSnapshot,
+} from "../../config/runtime-snapshot.js";
+import { closeStateDatabaseForTest } from "../../test-utils/database-cleanup.js";
+import { getRegistryWorktree } from "./registry.test-support.js";
+import { acquireWorktreeRunLease } from "./run-lease.js";
+import { hasLiveWorktreeRunLease, testing as runLeaseTesting } from "./run-lease.test-support.js";
 import { classifyWorktreeRemovalError, IDLE_GC_MS, ManagedWorktreeService } from "./service.js";
 import { useManagedWorktreeTestRepository } from "./service.test-support.js";
 
@@ -31,13 +35,15 @@ describe("ManagedWorktreeService removal against a live run lease", () => {
     root = await fs.mkdtemp(path.join(tempRoot, "openclaw-remove-lease-"));
     repo = await initializeRepository(root);
     env = { ...process.env, OPENCLAW_STATE_DIR: path.join(root, "openclaw-state") };
+    setRuntimeConfigSnapshot({}, {});
     now = 1_700_000_000_000;
     service = new ManagedWorktreeService({ env, now: () => now });
   });
 
   afterEach(async () => {
+    resetConfigRuntimeState();
     runLeaseTesting.resetForTest();
-    closeOpenClawStateDatabaseForTest();
+    await closeStateDatabaseForTest();
     await fs.rm(root, { recursive: true, force: true });
   });
 
@@ -141,14 +147,19 @@ describe("ManagedWorktreeService removal against a live run lease", () => {
   it("skips idle garbage collection for a worktree with a live run lease", async () => {
     const created = await createSessionWorktree();
     now += IDLE_GC_MS + 1;
-    const lease = await acquireWorktreeRunLease(created.id, { env });
-
-    const skipped = await service.gc();
-    expect(skipped.removed).toEqual([]);
-    expect(getRegistryWorktree(env, created.id)?.removedAt).toBeUndefined();
-
-    await lease.release();
-    const collected = await service.gc();
-    expect(collected.removed).toContain(created.id);
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+    try {
+      const lease = await acquireWorktreeRunLease(created.id, { env });
+      expect((await service.gc()).removed).toEqual([]);
+      expect(getRegistryWorktree(env, created.id)?.removedAt).toBeUndefined();
+      now += 10 * 60_000;
+      await lease.release();
+      expect(getRegistryWorktree(env, created.id)?.lastActiveAt).toBe(now);
+      expect((await service.gc()).removed).not.toContain(created.id);
+      now += IDLE_GC_MS + 1;
+      expect((await service.gc()).removed).toContain(created.id);
+    } finally {
+      clock.mockRestore();
+    }
   });
 });

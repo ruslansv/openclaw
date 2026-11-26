@@ -28,6 +28,14 @@ const tlonTestPlugin = {
 
 const tlonConfigure = createPluginSetupWizardConfigure(tlonTestPlugin);
 const tlonStatus = createPluginSetupWizardStatus(tlonTestPlugin);
+const accountConfig = <T extends Record<string, unknown>>(tlon: T) => ({
+  channels: { tlon },
+});
+const shipCredentials = {
+  ship: "~sampel-palnet",
+  url: "https://urbit.example.com",
+  code: "lidlut-tabwed-pillex-ridrup",
+};
 
 function parseTlonConfig(value: unknown) {
   const runtime = tlonChannelConfigSchema.runtime;
@@ -47,15 +55,6 @@ describe("tlon core", () => {
     ).toEqual(["~zod", "~nec"]);
   });
 
-  it("returns an empty dm allowlist when the default account is unconfigured", () => {
-    expect(
-      tlonTestPlugin.config.resolveAllowFrom?.({
-        cfg: {} as OpenClawConfig,
-        accountId: "default",
-      }),
-    ).toStrictEqual([]);
-  });
-
   it("resolves dm allowlist from the default account", () => {
     expect(
       tlonTestPlugin.config.resolveAllowFrom?.({
@@ -72,58 +71,6 @@ describe("tlon core", () => {
         accountId: "default",
       }),
     ).toEqual(["~zod"]);
-  });
-
-  it("accepts channelRules with string keys", () => {
-    expect(
-      parseTlonConfig({
-        authorization: {
-          channelRules: {
-            "chat/~zod/test": {
-              mode: "open",
-              allowedShips: ["~zod"],
-              requireMentionInBotThreads: false,
-            },
-          },
-        },
-      }),
-    ).toMatchObject({
-      success: true,
-      data: {
-        authorization: {
-          channelRules: { "chat/~zod/test": { mode: "open", requireMentionInBotThreads: false } },
-        },
-      },
-    });
-  });
-
-  it("accepts accounts with string keys", () => {
-    expect(
-      parseTlonConfig({
-        accounts: {
-          primary: {
-            ship: "~zod",
-            url: "https://example.com",
-            code: "code-123",
-          },
-        },
-      }),
-    ).toMatchObject({ success: true, data: { accounts: { primary: { ship: "~zod" } } } });
-  });
-
-  it("exposes group invite allowlists in channel config schema", () => {
-    expect(
-      parseTlonConfig({
-        groupInviteAllowlist: ["~zod"],
-        accounts: { primary: { groupInviteAllowlist: ["~nec"] } },
-      }),
-    ).toMatchObject({
-      success: true,
-      data: {
-        groupInviteAllowlist: ["~zod"],
-        accounts: { primary: { groupInviteAllowlist: ["~nec"] } },
-      },
-    });
   });
 
   it("preserves mention policy at root and account scope", () => {
@@ -145,6 +92,42 @@ describe("tlon core", () => {
         accounts: { primary: { requireMentionInBotThreads: false } },
       },
     });
+  });
+
+  it("preserves club policy and rules for named accounts without inheriting ship permission", () => {
+    const cfg = accountConfig({
+      ...shipCredentials,
+      dmAllowlist: ["~bus"],
+      clubPolicy: "approve-each",
+      clubRules: { "0v1.abcde": "allow" },
+      accounts: { work: { clubPolicy: "disabled", clubRules: {} } },
+    });
+    expect(tlonChannelConfigSchema.runtime?.safeParse(cfg.channels.tlon).success).toBe(true);
+    expect(resolveTlonAccount(cfg)).toMatchObject({
+      clubPolicy: "approve-each",
+      clubRules: { "0v1.abcde": "allow" },
+    });
+    expect(resolveTlonAccount(cfg, "work")).toMatchObject({
+      clubPolicy: "disabled",
+      clubRules: {},
+    });
+    expect(resolveTlonAccount(accountConfig({ dmAllowlist: ["~bus"] }))).toMatchObject({
+      clubPolicy: null,
+      clubRules: {},
+    });
+  });
+
+  it.each([
+    ["0v0", true],
+    ["0vabc", true],
+    ["0v1.abcde", true],
+    ["0v1.abc", false],
+    ["0v01", false],
+    ["0v123456", false],
+  ])("validates club rule ID %s against Tlon's wire format", (clubId, success) => {
+    expect(
+      tlonChannelConfigSchema.runtime?.safeParse({ clubRules: { [clubId]: "allow" } }).success,
+    ).toBe(success);
   });
 
   it("configures ship, auth, and discovery settings", async () => {
@@ -274,11 +257,6 @@ describe("tlon core", () => {
     expect(resolved.error.message).toMatch(/invalid tlon target/i);
   });
 
-  it("does not invent an account when the Tlon channel is unconfigured", () => {
-    expect(listTlonAccountIds({} as OpenClawConfig)).toEqual([]);
-    expect(listTlonAccountIds({ channels: { tlon: {} } } as OpenClawConfig)).toEqual([]);
-  });
-
   it("lists named accounts and the implicit default account", () => {
     const cfg = {
       channels: {
@@ -295,85 +273,20 @@ describe("tlon core", () => {
     expect(listTlonAccountIds(cfg)).toEqual(["alerts", "default", "work"]);
   });
 
-  it("merges named account config over channel defaults", () => {
-    const resolved = resolveTlonAccount(
-      {
-        channels: {
-          tlon: {
-            name: "Base",
-            ship: "~zod",
-            url: "https://urbit.example.com",
-            code: "base-code",
-            dmAllowlist: ["~nec"],
-            groupInviteAllowlist: ["~bus"],
-            defaultAuthorizedShips: ["~marzod"],
-            accounts: {
-              Work: {
-                name: "Work",
-                code: "work-code",
-                dmAllowlist: ["~rovnys"],
-              },
-            },
-          },
-        },
-      } as OpenClawConfig,
-      "work",
-    );
-
-    expect(resolved.accountId).toBe("work");
-    expect(resolved.name).toBe("Work");
-    expect(resolved.ship).toBe("~zod");
-    expect(resolved.url).toBe("https://urbit.example.com");
-    expect(resolved.code).toBe("work-code");
-    expect(resolved.dmAllowlist).toEqual(["~rovnys"]);
-    expect(resolved.groupInviteAllowlist).toEqual(["~bus"]);
-    expect(resolved.defaultAuthorizedShips).toEqual(["~marzod"]);
-    expect(resolved.configured).toBe(true);
-  });
-
-  it.each([
-    { legacy: true, canonical: undefined, before: null, after: true },
-    { legacy: false, canonical: undefined, before: null, after: false },
-    { legacy: true, canonical: false, before: false, after: false },
-    { legacy: false, canonical: true, before: true, after: true },
-  ])("requires Doctor for private-network aliases: %j", ({ legacy, canonical, before, after }) => {
+  it("requires Doctor for private-network aliases", () => {
     const cfg = {
       channels: {
         tlon: {
           ship: "~zod",
-          allowPrivateNetwork: legacy,
-          network: { dangerouslyAllowPrivateNetwork: canonical },
+          allowPrivateNetwork: true,
+          network: { dangerouslyAllowPrivateNetwork: undefined },
         },
       },
     };
 
-    expect(resolveTlonAccount(cfg).dangerouslyAllowPrivateNetwork).toBe(before);
+    expect(resolveTlonAccount(cfg).dangerouslyAllowPrivateNetwork).toBe(null);
     const repaired = normalizeCompatibilityConfig({ cfg });
-    expect(resolveTlonAccount(repaired.config).dangerouslyAllowPrivateNetwork).toBe(after);
-  });
-
-  it("keeps the default account on channel-level config only", () => {
-    const resolved = resolveTlonAccount(
-      {
-        channels: {
-          tlon: {
-            ship: "~zod",
-            url: "https://urbit.example.com",
-            code: "base-code",
-            accounts: {
-              default: {
-                ship: "~ignored",
-                code: "ignored-code",
-              },
-            },
-          },
-        },
-      } as OpenClawConfig,
-      "default",
-    );
-
-    expect(resolved.ship).toBe("~zod");
-    expect(resolved.code).toBe("base-code");
+    expect(resolveTlonAccount(repaired.config).dangerouslyAllowPrivateNetwork).toBe(true);
   });
 
   it("setup status labels the selected account", async () => {

@@ -24,6 +24,8 @@ import { buildSystemdUnit } from "./systemd-unit.js";
 const dirs = useAutoCleanupTempDirTracker(afterEach);
 afterEach(() => vi.restoreAllMocks());
 beforeEach(() => {
+  // The updater has stopped the task before giving these tests definition custody.
+  native.taskState = 3;
   native.command.mockReset();
   native.task.mockReset();
   native.transport.mockReset().mockResolvedValue(undefined);
@@ -46,12 +48,14 @@ async function fixture(
   ancillary = false,
   originalDefinition?: Buffer,
   originalMode = 0o600,
+  exportTask: (xml: string) => string = (xml) => xml,
 ) {
   const root = await fs.realpath(dirs.make("service-definition-backup-"));
   const env: GatewayServiceEnv = {
     HOME: root,
     USERPROFILE: root,
     OPENCLAW_STATE_DIR: path.join(root, "state"),
+    ...(platform === "win32" ? { OPENCLAW_GATEWAY_PORT: "18789" } : {}),
     OPENCLAW_SYSTEMD_UNIT: "openclaw-owned",
     OPENCLAW_LAUNCHD_LABEL: "ai.openclaw.receipt-fixture",
     USERNAME: "operator",
@@ -121,10 +125,14 @@ async function fixture(
   const originalTask = task;
   native.task.mockImplementation(async (args: string[]) => {
     if (args[0] === "/Query") {
-      return { code: 0, stderr: "", stdout: args.includes("/XML") ? task : "" };
+      return { code: 0, stderr: "", stdout: args.includes("/XML") ? exportTask(task) : "" };
     }
     if (args[0] === "/Create") {
       task = (await fs.readFile(args[args.indexOf("/XML") + 1]!)).subarray(2).toString("utf16le");
+    } else if (args[0] === "/Run") {
+      native.taskState = 4;
+    } else if (args[0] === "/End") {
+      native.taskState = 3;
     }
     return { code: 0, stderr: "", stdout: "" };
   });

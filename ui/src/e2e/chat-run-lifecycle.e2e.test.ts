@@ -3,8 +3,8 @@ import { writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { Page } from "playwright";
 import { afterEach, expect, it } from "vitest";
-import type { ApplicationContext } from "../app/context.ts";
 import { prepareChatHistoryFixture } from "../test-helpers/chat-activity-fixtures.ts";
+import { evaluateControlUiContext } from "../test-helpers/control-ui-e2e-context.ts";
 import { takeControlUiViewportScreenshot } from "../test-helpers/control-ui-e2e-screenshot.ts";
 import { controlUiSessionUrl, installMockGateway } from "../test-helpers/control-ui-e2e.ts";
 import { openMockAbortableRun } from "./chat-run-lifecycle.test-support.ts";
@@ -132,6 +132,8 @@ suite.define(() => {
     await currentPage.clock.setFixedTime(firstStartedAt + 994_000);
     const reply = {
       role: "assistant",
+      provider: "openai",
+      model: "gpt-4.1",
       content: "Success after the earlier failure.",
       // Creation precedes the long final request; lifecycle owns completion.
       timestamp: firstStartedAt + 983_000,
@@ -170,17 +172,15 @@ suite.define(() => {
       .getByText(reply.content, { exact: true });
     await replyBody.waitFor();
     const operationLabel = currentPage.locator(".chat-work-group .chat-activity-group__label");
-    const refreshedSession = await currentPage.evaluate(async (key) => {
-      const app = document.querySelector<
-        HTMLElement & { runtime?: { context?: ApplicationContext } }
-      >("openclaw-app");
-      const sessions = app?.runtime?.context?.sessions;
-      if (!sessions) {
-        throw new Error("Session capability is missing");
-      }
-      await sessions.refresh({ agentId: "main", force: true });
-      return sessions.state.result?.sessions.find((row) => row.key === key);
-    }, sessionKey);
+    const refreshedSession = await evaluateControlUiContext(
+      currentPage,
+      async (application, key) => {
+        const sessions = application.sessions;
+        await sessions.refresh({ agentId: "main", force: true });
+        return sessions.state.result?.sessions.find((row) => row.key === key);
+      },
+      sessionKey,
+    );
     expect(refreshedSession).toMatchObject({ lastRunId: runId, runtimeMs: 13_000 });
     await operationLabel.waitFor();
     await expect.poll(() => operationLabel.textContent()).toBe("Worked for 13 seconds");
@@ -292,7 +292,7 @@ suite.define(() => {
       ],
       inFlightRun: {
         runId: "run-reconnected",
-        text: "Saved opening. Still working after reconnect.",
+        text: "Still working after reconnect.",
       },
       sessionInfo: {
         activeRunIds: ["run-reconnected"],
@@ -338,14 +338,7 @@ suite.define(() => {
 
     await gateway.setOnline(false);
     await expect
-      .poll(() =>
-        currentPage.evaluate(() => {
-          const app = document.querySelector("openclaw-app") as HTMLElement & {
-            runtime?: { context: { gateway: { snapshot: { phase: string } } } };
-          };
-          return app.runtime?.context.gateway.snapshot.phase;
-        }),
-      )
+      .poll(() => currentPage.evaluate(() => window.openclawControlUi?.snapshot().gatewayPhase))
       .toBe("reconnecting");
     await stop.waitFor({ state: "visible" });
     expect(await stop.isEnabled()).toBe(true);
@@ -541,6 +534,10 @@ suite.define(() => {
     await captureMockStopProof(currentPage, "stopped-live");
     await interrupted.waitFor({ state: "visible" });
     expect(await interrupted.count()).toBe(1);
+    expect(await currentPage.getByLabel("Run status: Interrupted").count()).toBe(0);
+    expect(await currentPage.locator(".agent-chat__run-status-announcement").textContent()).toBe(
+      "Interrupted",
+    );
   });
 
   it("retains stale Stop after a mock-Gateway history error and recovers on the next Stop", async () => {
@@ -672,14 +669,8 @@ suite.define(() => {
       });
       await gateway.waitForRequest("chat.history", { after: historyCount });
       // A newer sidebar read may publish while Stop's history is still pending.
-      await currentPage.evaluate(async () => {
-        const app = document.querySelector<
-          HTMLElement & { runtime?: { context: ApplicationContext } }
-        >("openclaw-app");
-        if (!app?.runtime?.context) {
-          throw new Error("Control UI context is unavailable");
-        }
-        await app.runtime.context.sessions.refreshList({ force: true });
+      await evaluateControlUiContext(currentPage, async (application) => {
+        await application.sessions.refreshList({ force: true });
       });
       await gateway.resolveDeferred("chat.history");
       await currentPage
@@ -767,7 +758,7 @@ suite.define(() => {
       const runId = params.idempotencyKey as string;
 
       await currentPage.getByRole("button", { name: "Stop generating" }).waitFor();
-      const mainSession = currentPage.locator(".nav-item--home");
+      const mainSession = currentPage.locator(".sidebar-footer-bar__home");
       // Home mirrors session rows: active-run state rings the leading glyph.
       const mainSessionRunIndicator = mainSession
         .locator(".session-glyph")
@@ -814,7 +805,9 @@ suite.define(() => {
           });
           await currentPage.getByRole("alert").filter({ hasText: diagnostic }).waitFor();
           await mainSession.locator('[data-session-attention="error"]').waitFor();
-          expect(await mainSession.getAttribute("aria-label")).toContain(diagnostic);
+          expect(
+            await mainSession.locator("[data-session-attention=error]").getAttribute("aria-label"),
+          ).toContain(diagnostic);
           expect(await currentPage.getByRole("button", { name: "Stop generating" }).count()).toBe(
             0,
           );
@@ -967,7 +960,7 @@ suite.define(() => {
     const runId = params.idempotencyKey as string;
 
     await currentPage.getByRole("button", { name: "Stop generating" }).waitFor();
-    const mainSession = currentPage.locator(".nav-item--home");
+    const mainSession = currentPage.locator(".sidebar-footer-bar__home");
     // Home mirrors session rows: active-run state rings the leading glyph.
     const mainSessionRunIndicator = mainSession
       .locator(".session-glyph")

@@ -4,7 +4,7 @@ import { deferSqlitePostCommitPublication } from "../infra/sqlite-post-commit.js
 import { findStartupMaintenanceRequiredError } from "../infra/startup-maintenance-required.js";
 import { resolveGlobalSet } from "../shared/global-singleton.js";
 import {
-  isArtifactPreservingStateRead,
+  executeExistingOpenClawStateRead,
   withExistingOpenClawStateDatabaseReadOnly,
 } from "../state/openclaw-state-db-readonly.js";
 import { runOpenClawStateWriteTransaction } from "../state/openclaw-state-db.js";
@@ -20,6 +20,7 @@ import type {
   ConfigHealthEntryChanges,
   ConfigHealthState,
   ConfigHealthSnapshot,
+  ConfigHealthUpdateResult,
 } from "./io.health-state.types.js";
 import { setBoundedConfigIoWarningEntry } from "./io.state.js";
 
@@ -176,11 +177,14 @@ type ConfigHealthStateStore = Disposable & {
   isCurrent(): boolean;
   captureContinuation(): ConfigHealthStateStore;
   read(): Promise<ConfigHealthSnapshot | null>;
-  update(changes: ConfigHealthEntryChanges, previous: ConfigHealthSnapshot): Promise<void>;
+  update(
+    changes: ConfigHealthEntryChanges,
+    previous: ConfigHealthSnapshot,
+  ): Promise<ConfigHealthUpdateResult>;
   updateAfterFileCommit(
     changes: ConfigHealthEntryChanges,
     previous: ConfigHealthSnapshot,
-  ): Promise<void>;
+  ): Promise<ConfigHealthUpdateResult>;
 };
 
 /** Bind one asynchronous observation/recovery to its original shared-state owner. */
@@ -255,18 +259,22 @@ export function captureConfigHealthStateStore(
         observations.delete(observation);
       },
       async read(): Promise<ConfigHealthSnapshot | null> {
-        const artifactPreserving = isArtifactPreservingStateRead();
         const guard = createOperationGuard();
         try {
           if ("error" in captured) {
             throw captured.error;
           }
-          const snapshot = (await runOpenClawStateWorkerOperation(
-            captured.context,
-            (scope) => scope.execute({ type: "config.health.read", input: { artifactPreserving } }),
-            { existingOnly: true, assertCurrent: guard.assertCurrent },
-          )) ?? { state: {}, basis: {} };
-          return isCurrent() ? snapshot : null;
+          guard.assertCurrent();
+          const reply = await executeExistingOpenClawStateRead(
+            { path: databasePath, env: captured.context.environment },
+            { type: "config.health.read", input: undefined },
+            { context: captured.context },
+          );
+          guard.assertCurrent();
+          if (reply && (!reply.ok || reply.type !== "config.health.read")) {
+            throw new Error("Unexpected config health read reply");
+          }
+          return reply?.snapshot ?? { state: {}, basis: {} };
         } catch (error) {
           guard.rethrowIfInvalid(error);
           if (error === supersededObservation) {
@@ -279,12 +287,12 @@ export function captureConfigHealthStateStore(
       async update(
         changes: ConfigHealthEntryChanges,
         previous: ConfigHealthSnapshot,
-      ): Promise<void> {
+      ): Promise<ConfigHealthUpdateResult> {
         const guard = createOperationGuard();
         try {
           const patch = prepareConfigHealthPatch(changes);
           if (Object.keys(patch).length === 0) {
-            return;
+            return { status: "applied" };
           }
           if ("error" in captured) {
             throw captured.error;
@@ -301,23 +309,27 @@ export function captureConfigHealthStateStore(
               }),
             { assertCurrent: guard.assertCurrent },
           );
-          if (applied && observations.has(observation)) {
+          if (applied) {
             loggedHealthWriteFailures.delete(databasePath);
+            return { status: "applied" };
           }
+          return { status: expected === undefined ? "unavailable" : "conflict" };
         } catch (error) {
           guard.rethrowIfInvalid(error);
           if (error === supersededObservation) {
-            return;
+            return { status: "conflict" };
           }
           handleHealthWriteFailure(deps, databasePath, error);
+          return { status: "unavailable" };
         }
       },
-      async updateAfterFileCommit(changes, previous): Promise<void> {
+      async updateAfterFileCommit(changes, previous): Promise<ConfigHealthUpdateResult> {
         try {
-          await store.update(changes, previous);
+          return await store.update(changes, previous);
         } catch (error) {
           // Ownership and maintenance refusals still propagate after the file commits.
           handleHealthWriteFailure(deps, databasePath, error);
+          return { status: "unavailable" };
         }
       },
     };

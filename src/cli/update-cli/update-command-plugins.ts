@@ -1,3 +1,6 @@
+import fs from "node:fs/promises";
+import { isDeepStrictEqual } from "node:util";
+import { isRecord } from "@openclaw/normalization-core/record-coerce";
 import { uniqueStrings } from "@openclaw/normalization-core/string-normalization";
 import { stripAnsi } from "../../../packages/terminal-core/src/ansi.js";
 import { theme } from "../../../packages/terminal-core/src/theme.js";
@@ -5,23 +8,34 @@ import {
   prepareDoctorConfigReferenceSource,
   restoreDoctorConfigEnvRefs,
 } from "../../commands/doctor/shared/config-flow-steps.js";
-import { VERSION_BOUND_RUNTIME_PLUGIN_IDS } from "../../commands/doctor/shared/configured-runtime-plugin-installs.js";
 import { assertInstalledPluginIdRecoveryCurrent } from "../../commands/doctor/shared/installed-plugin-id-recovery.js";
 import { runPostCorePluginConvergence } from "../../commands/doctor/shared/post-core-plugin-convergence.js";
 import { resolvePostCoreConvergenceEnv } from "../../commands/doctor/shared/update-phase.js";
-import { readConfigFileSnapshot } from "../../config/config.js";
+import {
+  getConfigValueAtPath,
+  setConfigValueAtPath,
+  unsetConfigValueAtPath,
+} from "../../config/config-paths.js";
+import { NixModeConfigMutationError } from "../../config/config-write-guard.js";
+import { readConfigFileSnapshot, transformConfigFileWithRetry } from "../../config/config.js";
 import {
   getDeferredPluginMigrationConfigFacts,
   setDeferredPluginMigrationConfigFacts,
 } from "../../config/deferred-plugin-migration-config.js";
+import { collectChangedConfigPaths } from "../../config/include-write-boundary.js";
 import type { ConfigWriteOptions } from "../../config/io.js";
+import { ConfigMutationConflictError } from "../../config/mutation-conflict.js";
+import { resolveIsNixMode } from "../../config/paths.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
 import type { PluginInstallRecord } from "../../config/types.plugins.js";
 import { comparePackageUpdateVersions } from "../../infra/package-update-utils.js";
 import { resolveRegistryUpdateChannel, type UpdateChannel } from "../../infra/update-channels.js";
 import { getLogger } from "../../logging/logger.js";
 import type { PluginCapabilityConsentHandler } from "../../plugins/capability-consent.js";
-import { commitPluginInstallRecordsWithConfig } from "../../plugins/install-record-commit.js";
+import {
+  commitPluginInstallRecordsOnly,
+  commitPluginInstallRecordsWithConfig,
+} from "../../plugins/install-record-commit.js";
 import { resolvePluginInstallOwnerMigrations } from "../../plugins/install-transaction.js";
 import {
   loadInstalledPluginIndexInstallRecords,
@@ -30,6 +44,7 @@ import {
 } from "../../plugins/installed-plugin-index-records.js";
 import { listPersistedBundledPluginLocationBridges } from "../../plugins/location-bridges.js";
 import { isTrustedOfficialPluginInstallRecord } from "../../plugins/official-external-install-records.js";
+import { VERSION_BOUND_RUNTIME_PLUGIN_IDS } from "../../plugins/official-runtime-plugins.js";
 import type { MissingPluginInstallPayload } from "../../plugins/payload-verification.js";
 import {
   withPluginLifecycleLease,
@@ -41,11 +56,7 @@ import {
   resolveExactNpmSpecVersion,
   resolveNpmSpecPackageName,
 } from "../../plugins/update-source.js";
-import {
-  isClawHubTrustSkippedOutcome,
-  type PluginUpdateIntegrityDriftParams,
-  type PluginUpdateOutcome,
-} from "../../plugins/update.js";
+import { isClawHubTrustSkippedOutcome, type PluginUpdateOutcome } from "../../plugins/update.js";
 import { defaultRuntime, type RuntimeEnv } from "../../runtime.js";
 import { formatCliCommand } from "../command-format.js";
 import { resolvePluginCapabilityConsentCliOptions } from "../plugin-capability-consent.js";
@@ -63,13 +74,11 @@ import {
 export type { PostCorePluginUpdateResult } from "./update-command-plugins-internals.js";
 
 function formatMissingPluginPayloadReason(entry: MissingPluginInstallPayload): string {
-  if (entry.reason === "missing-install-path") {
-    return "installPath is missing";
-  }
-  if (entry.reason === "missing-package-json") {
-    return `package.json is missing under ${entry.installPath}`;
-  }
-  return `package directory is missing: ${entry.installPath}`;
+  return entry.reason === "missing-install-path"
+    ? "installPath is missing"
+    : entry.reason === "missing-package-json"
+      ? `package.json is missing under ${entry.installPath}`
+      : `package directory is missing: ${entry.installPath}`;
 }
 
 function isDisabledAfterFailureOutcome(outcome: PluginUpdateOutcome): boolean {
@@ -85,6 +94,7 @@ export async function updatePluginsAfterCoreUpdate(params: {
   assertCurrent?: () => void;
   channel: UpdateChannel;
   configSnapshot: Awaited<ReturnType<typeof readConfigFileSnapshot>>;
+  configBaseline?: OpenClawConfig;
   configWriteOptions: ConfigWriteOptions;
   configChanged?: boolean;
   restoredAuthoredChannels?: unknown;
@@ -126,6 +136,21 @@ async function updatePluginsAfterCoreUpdateWithLease(
   lease: PluginLifecycleLeaseContext,
 ): Promise<ProducedPluginUpdateResult> {
   params.assertCurrent?.();
+  const configPath = params.configSnapshot.path;
+  const readConfigLink = async () => {
+    if (!params.configSnapshot.exists || !(await fs.lstat(configPath)).isSymbolicLink()) {
+      return undefined;
+    }
+    return await fs.readlink(configPath);
+  };
+  const configLink = await readConfigLink();
+  const assertConfigTarget = async () => {
+    if ((await readConfigLink()) !== configLink) {
+      throw new ConfigMutationConflictError("config target changed since last load", {
+        retryable: false,
+      });
+    }
+  };
   const runtime = params.runtime ?? defaultRuntime;
   const referenceSource = prepareDoctorConfigReferenceSource(params.configSnapshot);
   const clawHubTrustNotices = new Set<string>();
@@ -181,8 +206,12 @@ async function updatePluginsAfterCoreUpdateWithLease(
   });
   const integrityDrifts: PostCorePluginUpdateResult["integrityDrifts"] = [];
   const pluginUpdateOutcomes: PluginUpdateOutcome[] = [];
-  const collectPluginOutcome = (outcome: PluginUpdateOutcome) => {
-    if (outcome.status === "skipped" && outcome.code === "plugin-operator-managed") {
+  const collectPluginOutcome = (
+    outcome: PluginUpdateOutcome,
+    phase: "cohort" | "convergence" = "cohort",
+  ) => {
+    const fromCohort = phase === "cohort";
+    if (fromCohort && outcome.status === "skipped" && outcome.code === "plugin-operator-managed") {
       warnings.push({
         pluginId: outcome.pluginId,
         source: outcome.rootDir,
@@ -191,21 +220,25 @@ async function updatePluginsAfterCoreUpdateWithLease(
         guidance: outcome.guidance,
       });
     }
+    pluginUpdateOutcomes.push(outcome);
     if (outcome.status !== "error" && !isActionableSkippedPostUpdateOutcome(outcome)) {
-      pluginUpdateOutcomes.push(outcome);
       return;
     }
     const includeWarningInReason =
-      params.json || !outcome.warning || !loggedPluginWarnings.has(stripAnsi(outcome.warning));
+      fromCohort &&
+      (params.json || !outcome.warning || !loggedPluginWarnings.has(stripAnsi(outcome.warning)));
     const warning = createPluginUpdateWarning({
-      ...(outcome.pluginId && outcome.pluginId !== "unknown" ? { pluginId: outcome.pluginId } : {}),
+      ...(!fromCohort || (outcome.pluginId && outcome.pluginId !== "unknown")
+        ? { pluginId: outcome.pluginId }
+        : {}),
       reason:
         outcome.warning && includeWarningInReason
           ? `${outcome.warning}\n${outcome.message}`
           : outcome.message,
     });
-    pluginUpdateOutcomes.push(outcome);
-    warnings.push(warning);
+    if (fromCohort || !warnings.some((entry) => entry.pluginId === warning.pluginId)) {
+      warnings.push(warning);
+    }
   };
   const collectMissingPayloadOutcome = (entry: MissingPluginInstallPayload) => {
     const warning = createPluginUpdateWarning({
@@ -219,19 +252,6 @@ async function updatePluginsAfterCoreUpdateWithLease(
       status: "error",
       message: warning.message,
     });
-  };
-
-  const onPluginIntegrityDrift = async (drift: PluginUpdateIntegrityDriftParams) => {
-    integrityDrifts.push({
-      pluginId: drift.pluginId,
-      spec: drift.spec,
-      expectedIntegrity: drift.expectedIntegrity,
-      actualIntegrity: drift.actualIntegrity,
-      ...(drift.resolvedSpec ? { resolvedSpec: drift.resolvedSpec } : {}),
-      ...(drift.resolvedVersion ? { resolvedVersion: drift.resolvedVersion } : {}),
-      action: "aborted",
-    });
-    return false;
   };
 
   const externalizedBundledPluginBridges = await listPersistedBundledPluginLocationBridges({
@@ -249,7 +269,18 @@ async function updatePluginsAfterCoreUpdateWithLease(
     externalizedBundledPluginBridges,
     beforePersistentEffect: params.assertCurrent,
     logger: pluginLogger,
-    onIntegrityDrift: onPluginIntegrityDrift,
+    onIntegrityDrift: async (drift) => {
+      integrityDrifts.push({
+        pluginId: drift.pluginId,
+        spec: drift.spec,
+        expectedIntegrity: drift.expectedIntegrity,
+        actualIntegrity: drift.actualIntegrity,
+        ...(drift.resolvedSpec ? { resolvedSpec: drift.resolvedSpec } : {}),
+        ...(drift.resolvedVersion ? { resolvedVersion: drift.resolvedVersion } : {}),
+        action: "aborted",
+      });
+      return false;
+    },
     ...capabilityConsent,
   });
   params.assertCurrent?.();
@@ -279,10 +310,10 @@ async function updatePluginsAfterCoreUpdateWithLease(
   // sync/npm records so repair cannot overwrite them with an older disk snapshot.
   const convergenceBaselineRecords = pluginConfig.plugins?.installs ?? {};
   // Keep the observed records stable if convergence replaces them.
-  const probedNpmRecords = new Map(
+  const probedRecords = new Map(
     cohort.updateOutcomes.map(({ pluginId }) => {
       const record = convergenceBaselineRecords[pluginId];
-      return [pluginId, record?.source === "npm" ? { ...record } : undefined];
+      return [pluginId, record ? { ...record } : undefined];
     }),
   );
   const convergenceEnv = resolvePostCoreConvergenceEnv(process.env, coreVersion ?? undefined);
@@ -339,29 +370,22 @@ async function updatePluginsAfterCoreUpdateWithLease(
   ];
   warnings.push(...convergenceWarnings, ...(convergence.notices ?? []));
   for (const outcome of convergenceOutcomes) {
-    pluginUpdateOutcomes.push(outcome);
-    if (outcome.status === "error" || isActionableSkippedPostUpdateOutcome(outcome)) {
-      const warning = createPluginUpdateWarning({
-        pluginId: outcome.pluginId,
-        reason: outcome.message,
-      });
-      if (!warnings.some((entry) => entry.pluginId === warning.pluginId)) {
-        warnings.push(warning);
-      }
-    }
+    collectPluginOutcome(outcome, "convergence");
   }
+
   // Repair already persisted this authoritative map; the commit below must not
   // restore the pre-convergence records and discard successful repairs.
   pluginConfig = withPluginInstallRecords(convergence.config, convergence.installRecords);
   // Report retention only while the probed install survives convergence.
   for (const outcome of cohort.updateOutcomes) {
     const record = convergence.installRecords[outcome.pluginId];
-    const probed = probedNpmRecords.get(outcome.pluginId);
+    const probed = probedRecords.get(outcome.pluginId);
     if (
       outcome.status !== "unchanged" ||
       !outcome.currentVersion ||
-      record?.source !== "npm" ||
-      record.spec !== probed?.spec
+      !record ||
+      record.source !== probed?.source ||
+      record.spec !== probed.spec
     ) {
       continue;
     }
@@ -371,7 +395,8 @@ async function updatePluginsAfterCoreUpdateWithLease(
         ? record.installPath !== probed?.installPath ||
           record.version !== probed?.version ||
           record.resolvedVersion !== probed?.resolvedVersion
-        : !outcome.nextVersion ||
+        : record.source !== "npm" ||
+          !outcome.nextVersion ||
           comparePackageUpdateVersions(outcome.nextVersion, outcome.currentVersion) <= 0 ||
           (record.resolvedVersion ?? record.version) !== outcome.currentVersion ||
           resolveExactNpmSpecVersion(record.spec) !== outcome.currentVersion ||
@@ -398,9 +423,7 @@ async function updatePluginsAfterCoreUpdateWithLease(
       getLogger().warn(message);
     }
   }
-  if (convergence.changes.length > 0 || convergence.configChanges.length > 0) {
-    pluginsChanged = true;
-  }
+  pluginsChanged ||= convergence.changes.length > 0 || convergence.configChanges.length > 0;
 
   if (pluginsChanged) {
     const nextInstallRecords = pluginConfig.plugins?.installs ?? {};
@@ -445,38 +468,150 @@ async function updatePluginsAfterCoreUpdateWithLease(
       guardedWriteOptions.assertCurrent?.();
       lease.assertOwned();
     };
+    const assertRecoveryCurrent = () =>
+      assertInstalledPluginIdRecoveryCurrent(
+        params.configSnapshot.sourceConfig,
+        installedPluginIdRecovery,
+        convergenceEnv,
+      );
     assertCurrent();
-    await assertInstalledPluginIdRecoveryCurrent(
-      params.configSnapshot.sourceConfig,
-      installedPluginIdRecovery,
-      convergenceEnv,
+    await assertRecoveryCurrent();
+    assertCurrent();
+    // Package work can outlive its planning snapshot. Refresh provenance under the
+    // config lock and retry only publication, never package installs or migrations.
+    const mutationWriteOptions = { ...guardedWriteOptions };
+    delete mutationWriteOptions.envSnapshotForRestore;
+    delete mutationWriteOptions.includeFileHashesForWrite;
+    delete mutationWriteOptions.includeFileTargetsForWrite;
+    delete mutationWriteOptions.baseSnapshot;
+    delete mutationWriteOptions.basePluginMetadataSnapshot;
+    const baselineSource = withoutPluginInstallRecords(
+      params.configBaseline ?? params.configSnapshot.sourceConfig,
     );
-    assertCurrent();
-    await commitPluginInstallRecordsWithConfig({
-      beforePersistentEffect: assertCurrent,
-      previousInstallRecords: pluginInstallRecords,
-      nextInstallRecords,
-      nextConfig,
-      baseHash: params.configSnapshot.hash,
-      writeOptions: {
-        ...guardedWriteOptions,
-        observe: false,
-        assertCurrent,
-        beforeCommit: async () => {
-          assertCurrent();
-          await params.configWriteOptions.beforeCommit?.();
-          assertCurrent();
-          await assertInstalledPluginIdRecoveryCurrent(
-            params.configSnapshot.sourceConfig,
-            installedPluginIdRecovery,
-            convergenceEnv,
-          );
-          assertCurrent();
+    const baselineReferences = prepareDoctorConfigReferenceSource(params.configSnapshot);
+    const baseline = baselineReferences
+      ? restoreDoctorConfigEnvRefs(baselineSource, baselineReferences)
+      : baselineSource;
+    const changedPaths = collectChangedConfigPaths(baseline, nextConfig).paths;
+    const beforeCommit = async () => {
+      assertCurrent();
+      await params.configWriteOptions.beforeCommit?.();
+      assertCurrent();
+      await assertRecoveryCurrent();
+      await assertConfigTarget();
+      assertCurrent();
+    };
+    if (changedPaths.length === 0) {
+      await beforeCommit();
+      const readCurrentConfig = async () => {
+        const snapshot = await readConfigFileSnapshot({
+          observe: false,
+          deferredPluginMigrations: params.configWriteOptions.deferredPluginMigrations,
+        });
+        await assertConfigTarget();
+        guardedWriteOptions.assertConfigPathForWrite?.();
+        assertCurrent();
+        // Nix owns package updates as well as the config file.
+        if (resolveIsNixMode()) {
+          throw new NixModeConfigMutationError({ configPath });
+        }
+        if (!snapshot.valid || snapshot.path !== configPath) {
+          throw new ConfigMutationConflictError("config changed during plugin publication", {
+            retryable: false,
+          });
+        }
+        return snapshot;
+      };
+      const planned = await readCurrentConfig();
+      const verifyConfigFresh = async () => {
+        if ((await readCurrentConfig()).hash !== planned.hash) {
+          throw new ConfigMutationConflictError("config changed during plugin publication", {
+            retryable: false,
+          });
+        }
+      };
+      await commitPluginInstallRecordsOnly({
+        previousInstallRecords: pluginInstallRecords,
+        nextInstallRecords,
+        nextConfig: withoutPluginInstallRecords(planned.sourceConfig),
+        beforePersistentEffect: verifyConfigFresh,
+        verifyConfigFresh,
+        assertConfigPathForWrite: guardedWriteOptions.assertConfigPathForWrite,
+      });
+    } else {
+      await assertConfigTarget();
+      if (configLink !== undefined) {
+        throw new ConfigMutationConflictError(
+          "provisioned config is a symlink; update it at its source",
+          { retryable: false },
+        );
+      }
+      await transformConfigFileWithRetry({
+        writeOptions: {
+          ...mutationWriteOptions,
+          observe: false,
+          assertCurrent,
+          beforeCommit,
+          inputBase: "source",
+          skipPluginValidation: true,
         },
-        inputBase: "source",
-        skipPluginValidation: true,
-      },
-    });
+        transform: (current, { snapshot }) => {
+          const currentReferences = prepareDoctorConfigReferenceSource(snapshot);
+          const currentConfig = currentReferences
+            ? restoreDoctorConfigEnvRefs(current, currentReferences)
+            : current;
+          const candidate = structuredClone(currentConfig);
+          for (const path of changedPaths) {
+            const changedPath = [...path];
+            const before = getConfigValueAtPath(baseline, changedPath);
+            const after = getConfigValueAtPath(nextConfig, changedPath);
+            const value = getConfigValueAtPath(currentConfig, changedPath);
+            const parentChanged = changedPath.slice(0, -1).some((_, index) => {
+              const parent = changedPath.slice(0, index + 1);
+              return (
+                isRecord(getConfigValueAtPath(baseline, parent)) &&
+                !isRecord(getConfigValueAtPath(currentConfig, parent))
+              );
+            });
+            if (
+              !isDeepStrictEqual(value, after) &&
+              (parentChanged || !isDeepStrictEqual(value, before))
+            ) {
+              throw new ConfigMutationConflictError(
+                "Plugin finalization conflicts with changed config field " + changedPath.join("."),
+                { retryable: false },
+              );
+            }
+            if (after === undefined) {
+              unsetConfigValueAtPath(candidate, [...changedPath]);
+            } else {
+              setConfigValueAtPath(candidate, changedPath, structuredClone(after));
+            }
+          }
+          setDeferredPluginMigrationConfigFacts(
+            candidate,
+            getDeferredPluginMigrationConfigFacts(nextConfig),
+          );
+          return { nextConfig: candidate };
+        },
+        commit: async ({ nextConfig: candidate, baseHash, writeOptions }) => {
+          const { configWrite } = await commitPluginInstallRecordsWithConfig({
+            beforePersistentEffect: assertCurrent,
+            previousInstallRecords: pluginInstallRecords,
+            nextInstallRecords,
+            nextConfig: candidate,
+            baseHash,
+            writeOptions,
+          });
+          return {
+            config: configWrite.nextConfig,
+            persistedHash: configWrite.persistedHash,
+            persistedSourceConfig: configWrite.persistedSourceConfig,
+            afterWrite: configWrite.afterWrite,
+          };
+        },
+      });
+    }
     if (!params.json) {
       for (const change of convergence.configChanges) {
         runtime.log(theme.muted(change));
@@ -554,12 +689,8 @@ async function updatePluginsAfterCoreUpdateWithLease(
     return result;
   }
 
-  const summarizeList = (list: string[]) => {
-    if (list.length <= 6) {
-      return list.join(", ");
-    }
-    return `${list.slice(0, 6).join(", ")} +${list.length - 6} more`;
-  };
+  const summarizeList = (list: string[]) =>
+    list.length <= 6 ? list.join(", ") : `${list.slice(0, 6).join(", ")} +${list.length - 6} more`;
 
   for (const [label, plugins] of [
     ["Switched to bundled plugins", cohort.sync.summary.switchedToBundled],
@@ -588,6 +719,11 @@ async function updatePluginsAfterCoreUpdateWithLease(
       parts.push(`${skipped} skipped`);
     }
     runtime.log(theme.muted(`Plugin updates: ${parts.join(", ")}.`));
+  }
+  for (const outcome of finalPluginOutcomes) {
+    if (outcome.status === "skipped") {
+      runtime.log(theme.muted(`${outcome.pluginId}: ${outcome.message}`));
+    }
   }
 
   for (const message of uniqueStrings(

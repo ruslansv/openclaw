@@ -1,4 +1,3 @@
-// ClawRouter provider catalog maps credential-scoped routes to OpenClaw transports.
 import type { ProviderRuntimeModel } from "openclaw/plugin-sdk/plugin-entry";
 import {
   getCachedLiveProviderModelRows,
@@ -19,7 +18,9 @@ import {
 const CLAWROUTER_DEFAULT_BASE_URL = "https://clawrouter.openclaw.ai";
 
 const PROVIDER_ID = "clawrouter";
-const CATALOG_CACHE_TTL_MS = 60_000;
+// Inventory changes infrequently; inference still enforces current grants and budgets.
+// Explicit catalog refresh bypasses this response cache at the acquisition owner.
+const CATALOG_CACHE_TTL_MS = 60 * 60_000;
 const ROUTE_METADATA_KEY = "clawrouterRoute";
 const DEFAULT_CONTEXT_WINDOW = 200_000;
 const DEFAULT_MAX_TOKENS = 32_768;
@@ -287,6 +288,12 @@ function buildRoutedModel(
     upstreamModel = model.upstream;
   }
 
+  // Older router catalogs omit modalities and sampling metadata. Match only
+  // the two known OpenAI identities, not unknown siblings.
+  const gpt62 =
+    provider.id === "openai" &&
+    api === "openai-responses" &&
+    (model.id === "openai/gpt-6.2-astra" || model.id === "openai/gpt-6.2-sol");
   const providerPrefix = `${provider.id}/`;
   const modelLabel = model.id.startsWith(providerPrefix)
     ? model.id.slice(providerPrefix.length)
@@ -298,17 +305,28 @@ function buildRoutedModel(
     api,
     baseUrl,
     reasoning:
-      model.supportedReasoningEfforts !== undefined || inferReasoning(provider.id, model.id),
+      gpt62 ||
+      model.supportedReasoningEfforts !== undefined ||
+      inferReasoning(provider.id, model.id),
     ...(model.supportedReasoningEfforts
       ? {
           thinkingLevelMap: buildThinkingLevelMap(model.supportedReasoningEfforts),
+        }
+      : {}),
+    ...(model.supportedReasoningEfforts || gpt62
+      ? {
           compat: {
-            supportsReasoningEffort: true,
-            supportedReasoningEfforts: model.supportedReasoningEfforts,
+            ...(model.supportedReasoningEfforts
+              ? {
+                  supportsReasoningEffort: true,
+                  supportedReasoningEfforts: model.supportedReasoningEfforts,
+                }
+              : {}),
+            ...(gpt62 ? { supportsTemperature: false } : {}),
           },
         }
       : {}),
-    input: inferInput(provider.id, model.id),
+    input: gpt62 ? ["text", "image"] : inferInput(provider.id, model.id),
     cost: modelCost(model.pricing),
     contextWindow: model.pricing?.maxInputTokens ?? DEFAULT_CONTEXT_WINDOW,
     maxTokens: model.pricing?.defaultMaxOutputTokens ?? DEFAULT_MAX_TOKENS,
@@ -354,7 +372,6 @@ export async function buildClawRouterProviderConfig(params: {
     fetchGuard: params.fetchGuard,
     readRows: readCatalogRows,
     ttlMs: CATALOG_CACHE_TTL_MS,
-    shouldCacheRows: (providers) => providers.length > 0,
     auditContext: "clawrouter-model-discovery",
   });
   const providers = rows

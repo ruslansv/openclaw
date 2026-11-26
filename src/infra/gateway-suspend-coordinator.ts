@@ -15,6 +15,7 @@ import {
   tryBeginGatewaySuspendAdmission,
 } from "../process/gateway-work-admission.js";
 import { resolveGlobalSingleton } from "../shared/global-singleton.js";
+import { sleep } from "../utils/sleep.js";
 import {
   createGatewayActiveWorkSnapshot,
   type GatewayActiveWorkInspectors,
@@ -22,7 +23,10 @@ import {
 } from "./gateway-active-work.js";
 
 const GATEWAY_SUSPEND_TTL_MS = 2 * 60_000;
-const GATEWAY_SUSPEND_RETRY_AFTER_MS = 20_000;
+const GATEWAY_SUSPEND_HANDOFF_ATTEMPT_MS = 25_000;
+const GATEWAY_SUSPEND_HANDOFF_POLL_MS = 250;
+const GATEWAY_SUSPEND_BUSY_RETRY_AFTER_MS = 20_000;
+const GATEWAY_SUSPEND_DRAIN_POLL_MS = 5_000;
 const GATEWAY_SCHEDULER_RECOVERY_RETRY_MS = 1_000;
 
 type GatewaySuspendTerminalPolicy = NonNullable<GatewaySuspendPrepareParams["terminalPolicy"]>;
@@ -272,7 +276,7 @@ function heldPrepareResult(
   };
   return snapshot.idle
     ? { status: "ready", ...result }
-    : { status: "draining", ...result, retryAfterMs: GATEWAY_SUSPEND_RETRY_AFTER_MS };
+    : { status: "draining", ...result, retryAfterMs: GATEWAY_SUSPEND_DRAIN_POLL_MS };
 }
 
 /** Acquire an idle lease, or optionally preserve existing work behind a drain fence. */
@@ -345,7 +349,7 @@ export function prepareGatewaySuspend(params: {
     return {
       status: "busy",
       reason: "gateway-draining",
-      retryAfterMs: GATEWAY_SUSPEND_RETRY_AFTER_MS,
+      retryAfterMs: GATEWAY_SUSPEND_BUSY_RETRY_AFTER_MS,
       activeCount: snapshot.counts.totalActive,
       blockers: snapshot.blockers,
       writeCustody: snapshot.writeCustody,
@@ -381,7 +385,7 @@ export function prepareGatewaySuspend(params: {
       return {
         status: "busy",
         reason: "active-work",
-        retryAfterMs: GATEWAY_SUSPEND_RETRY_AFTER_MS,
+        retryAfterMs: GATEWAY_SUSPEND_BUSY_RETRY_AFTER_MS,
         activeCount: snapshot.counts.totalActive,
         blockers: snapshot.blockers,
         writeCustody: snapshot.writeCustody,
@@ -423,22 +427,83 @@ export function prepareGatewaySuspend(params: {
   }
 }
 
-function handoffRefusal(held: HeldGatewaySuspension, owner: GatewaySuspendHandoffOwner) {
+type HandoffRefusal = {
+  message: string;
+  details?: {
+    terminalPersistence: { count: number; oldestAgeMs: number | null; runIds: string[] };
+  };
+};
+
+/** One RPC may observe late final writes; renewal never extends this attempt. */
+export async function requestGatewaySuspendHandoff(
+  params: Parameters<typeof armGatewaySuspendHandoff>[0] & {
+    assertCurrent: () => void;
+    signal?: AbortSignal;
+  },
+): Promise<ReturnType<typeof armGatewaySuspendHandoff>> {
+  params.assertCurrent();
+  const initial = armGatewaySuspendHandoff(params);
+  if (initial.ok || !initial.error.details?.terminalPersistence) {
+    return initial;
+  }
+  const held = COORDINATOR_STATE.current;
+  if (held?.kind !== "held" || !held.drain) {
+    return initial;
+  }
+  const attemptDeadline = performance.now() + GATEWAY_SUSPEND_HANDOFF_ATTEMPT_MS;
+  while (
+    COORDINATOR_STATE.current === held &&
+    held.suspensionId === params.suspensionId &&
+    params.owner.isCurrent() &&
+    (!held.handoff || held.handoff === params.owner)
+  ) {
+    const remainingMs = Math.min(
+      attemptDeadline - performance.now(),
+      held.deadlineAtMs - performance.now(),
+      held.expiresAtMs - held.nowMs(),
+    );
+    if (remainingMs <= 0 || (held.inspect?.getTerminalPersistence?.() ?? 0) <= 0) {
+      break;
+    }
+    await sleep(Math.min(GATEWAY_SUSPEND_HANDOFF_POLL_MS, remainingMs), params.signal);
+    // The original request, host and exact lease must still own the next inspection.
+    params.assertCurrent();
+  }
+  params.assertCurrent();
+  if (COORDINATOR_STATE.current !== held || held.suspensionId !== params.suspensionId) {
+    return resultError({ message: "gateway suspension or host iteration changed" });
+  }
+  return armGatewaySuspendHandoff(params);
+}
+
+function handoffRefusal(
+  held: HeldGatewaySuspension,
+  owner: GatewaySuspendHandoffOwner,
+): HandoffRefusal | undefined {
   if (
     COORDINATOR_STATE.current !== held ||
     held.nowMs() >= held.expiresAtMs ||
     performance.now() >= held.deadlineAtMs ||
     !owner.isCurrent()
   ) {
-    return "gateway suspension or host iteration changed";
+    return { message: "gateway suspension or host iteration changed" };
   }
   // READY retains this server-owned inspector too: final-chat writes can arrive
   // after preparation and must never be replaced by the process-only inventory.
   if (!held.inspect?.getTerminalPersistence) {
-    return "gateway terminal persistence inspection is unavailable";
+    return { message: "gateway terminal persistence inspection is unavailable" };
   }
-  if (held.inspect.getTerminalPersistence() > 0) {
-    return "gateway terminal persistence is still pending";
+  const count = held.inspect.getTerminalPersistence();
+  if (count > 0) {
+    const terminalPersistence = {
+      count,
+      ...(held.inspect.getTerminalPersistenceDiagnostics?.() ?? { oldestAgeMs: null, runIds: [] }),
+    };
+    return {
+      message:
+        "gateway terminal persistence is still pending: " + JSON.stringify(terminalPersistence),
+      details: { terminalPersistence },
+    };
   }
   return undefined;
 }
@@ -448,7 +513,7 @@ export function armGatewaySuspendHandoff(params: {
   suspensionId: string;
   owner: GatewaySuspendHandoffOwner;
   commit?: true;
-}): Result<GatewaySuspendHandoffResult, string> {
+}): Result<GatewaySuspendHandoffResult, HandoffRefusal> {
   const committed = params.commit ? getRestartingSuspension() : undefined;
   if (
     committed?.suspensionId === params.suspensionId &&
@@ -462,24 +527,24 @@ export function armGatewaySuspendHandoff(params: {
   }
   const held = COORDINATOR_STATE.current;
   if (held?.kind !== "held" || held.suspensionId !== params.suspensionId) {
-    return resultError("gateway suspension id does not match");
+    return resultError({ message: "gateway suspension id does not match" });
+  }
+  if (held.handoff && held.handoff !== params.owner) {
+    return resultError({ message: "gateway suspension already belongs to another host iteration" });
   }
   const refusal = handoffRefusal(held, params.owner);
   if (refusal) {
     return resultError(refusal);
   }
-  if (held.handoff && held.handoff !== params.owner) {
-    return resultError("gateway suspension already belongs to another host iteration");
-  }
   if (params.commit) {
     if (!params.owner.commitStop) {
-      return resultError("gateway host does not support committed suspension stop");
+      return resultError({ message: "gateway host does not support committed suspension stop" });
     }
     const snapshot = createGatewayActiveWorkSnapshot(held.inspect, {
       ignoreTerminalSessions: held.terminalPolicy === "terminate",
     });
     if (snapshot.writeCustody.some(({ count }) => count > 0)) {
-      return resultError("gateway write custody is still pending");
+      return resultError({ message: "gateway write custody is still pending" });
     }
     const changed = handoffRefusal(held, params.owner);
     if (changed) {
@@ -491,7 +556,7 @@ export function armGatewaySuspendHandoff(params: {
     } catch {
       // The callback may already have committed shutdown. Never reopen admission
       // or turn an unknown stop outcome into permission to replay native effects.
-      return resultError("gateway suspension stop commitment outcome is uncertain");
+      return resultError({ message: "gateway suspension stop commitment outcome is uncertain" });
     }
     const signal = getGatewayRestartDrainSignal();
     if (
@@ -500,7 +565,7 @@ export function armGatewaySuspendHandoff(params: {
       held.shutdown?.signal !== signal ||
       !isGatewayRestartDraining()
     ) {
-      return resultError("gateway suspension stop commitment outcome is uncertain");
+      return resultError({ message: "gateway suspension stop commitment outcome is uncertain" });
     }
     held.committedStopOwner = params.owner;
     return ok({
@@ -523,7 +588,7 @@ export function consumeGatewaySuspendHandoff(
   }
   held.handoff = undefined;
   const refusal = handoffRefusal(held, owner);
-  return refusal ? resultError(refusal) : ok(true);
+  return refusal ? resultError(refusal.message) : ok(true);
 }
 
 export function disarmGatewaySuspendHandoff(owner: GatewaySuspendHandoffOwner): void {
@@ -562,26 +627,7 @@ export function getGatewaySuspendStatus(
   includeLifecycle = false,
 ): GatewaySuspendStatusResult {
   const retired = getRestartingSuspension();
-  if (retired) {
-    if (retired.suspensionId !== suspensionId) {
-      return { status: "conflict", expiresAtMs: retired.expiresAtMs };
-    }
-    // Committed shutdown outlives the reversible lease. Only observation remains;
-    // never run expiry recovery or commit its invalidated admission here.
-    const snapshot = createGatewayActiveWorkSnapshot(retired.inspect, {
-      ignoreTerminalSessions: retired.terminalPolicy === "terminate",
-    });
-    return {
-      status: "draining",
-      ...(includeLifecycle ? { ownerId: retired.requestId, phase: retired.shutdown!.phase } : {}),
-      expiresAtMs: retired.expiresAtMs,
-      activeCount: snapshot.counts.totalActive,
-      blockers: snapshot.blockers,
-      writeCustody: snapshot.writeCustody,
-      retryAfterMs: GATEWAY_SUSPEND_RETRY_AFTER_MS,
-    };
-  }
-  const held = currentSuspension();
+  const held = retired ?? currentSuspension();
   if (held?.kind === "recovering") {
     return schedulerRecoveryResult();
   }
@@ -591,19 +637,30 @@ export function getGatewaySuspendStatus(
   if (held.suspensionId !== suspensionId) {
     return { status: "conflict", expiresAtMs: held.expiresAtMs };
   }
-  const snapshot = refreshHeldSuspension(held);
+  // Committed shutdown outlives the reversible lease. Only observation remains;
+  // never run expiry recovery or commit its invalidated admission here.
+  const snapshot = retired
+    ? createGatewayActiveWorkSnapshot(held.inspect, {
+        ignoreTerminalSessions: held.terminalPolicy === "terminate",
+      })
+    : refreshHeldSuspension(held);
   if (!snapshot) {
     return getGatewaySuspendStatus(suspensionId, includeLifecycle);
   }
-  if (!snapshot.idle) {
+  if (retired || !snapshot.idle) {
     return {
       status: "draining",
-      ...(includeLifecycle ? { ownerId: held.requestId, phase: "draining" as const } : {}),
+      ...(includeLifecycle
+        ? {
+            ownerId: held.requestId,
+            phase: retired ? retired.shutdown!.phase : ("draining" as const),
+          }
+        : {}),
       expiresAtMs: held.expiresAtMs,
       activeCount: snapshot.counts.totalActive,
       blockers: snapshot.blockers,
       writeCustody: snapshot.writeCustody,
-      retryAfterMs: GATEWAY_SUSPEND_RETRY_AFTER_MS,
+      retryAfterMs: GATEWAY_SUSPEND_DRAIN_POLL_MS,
     };
   }
   return {
@@ -623,24 +680,10 @@ export function resumeGatewaySuspend(suspensionId: string): GatewaySuspendResume
     };
   }
   const held = currentSuspension();
-  if (held?.kind === "recovering") {
-    return {
-      ok: false,
-      reason: "scheduler-resume-failed",
-      retryAfterMs: GATEWAY_SCHEDULER_RECOVERY_RETRY_MS,
-    };
-  }
-  if (!held) {
-    return {
-      ok: true,
-      status: "running",
-      resumed: false,
-    };
-  }
-  if (held.suspensionId !== suspensionId) {
+  if (held?.kind === "held" && held.suspensionId !== suspensionId) {
     return { ok: false, reason: "suspension-mismatch" };
   }
-  if (!resumeAndReopen(held)) {
+  if (held?.kind === "recovering" || (held && !resumeAndReopen(held))) {
     return {
       ok: false,
       reason: "scheduler-resume-failed",
@@ -650,7 +693,7 @@ export function resumeGatewaySuspend(suspensionId: string): GatewaySuspendResume
   return {
     ok: true,
     status: "running",
-    resumed: true,
+    resumed: held !== null,
   };
 }
 

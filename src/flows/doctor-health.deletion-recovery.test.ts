@@ -7,7 +7,6 @@ import type { OpenClawConfig } from "../config/types.openclaw.js";
 import { openNodeSqliteDatabase } from "../infra/node-sqlite.js";
 import { createLegacyDatabaseFixture } from "../infra/state-migrations.media-persistence.test-support.js";
 import { readAgentDeletionRecoveryHolds } from "../state/agent-deletion-journal-recovery.kernel.js";
-import { beginAgentDeletionJournal } from "../state/agent-deletion-journal.js";
 import { closeOpenClawAgentDatabasesAsync } from "../state/openclaw-agent-db-lifecycle.js";
 import { unregisterOpenClawAgentDatabase } from "../state/openclaw-agent-db-registry.js";
 import { openOpenClawAgentDatabase } from "../state/openclaw-agent-db.js";
@@ -17,6 +16,7 @@ import {
   openOpenClawStateDatabase,
   runOpenClawStateWriteTransaction,
 } from "../state/openclaw-state-db.js";
+import { beginAgentDeletionJournal } from "../test-utils/agent-deletion-journal.js";
 import { withOpenClawTestState } from "../test-utils/openclaw-test-state.js";
 import { runDoctorHealthFlow } from "./doctor-health.js";
 
@@ -39,6 +39,12 @@ it("refreshes supplied missing-history discovery after maintenance admits a newe
       schemaVersion: 19,
       path: path.join(lateDir, "openclaw-agent.sqlite"),
     });
+    // Missing producer identity requires explicit recovery, rather than automatic restoration.
+    // Keep this discovery-refresh fixture on the held-store path it is proving.
+    for (const pathname of [mainPath, latePath]) {
+      using database = openNodeSqliteDatabase(pathname);
+      database.exec("DELETE FROM schema_meta WHERE meta_key = 'primary'");
+    }
     unregisterOpenClawAgentDatabase({ agentId: "late", path: latePath, env: state.env });
     runOpenClawStateWriteTransaction(
       (database) => database.db.exec("DROP TABLE agent_deletion_journal"),

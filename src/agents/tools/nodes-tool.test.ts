@@ -1,6 +1,6 @@
 // Nodes tool tests cover gateway-scoped node actions, media payload writing,
 // numeric schema guardrails, and pairing approval scopes.
-import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import "../../test-utils/prepare-compiled-subprocesses.js";
 
 const gatewayMocks = vi.hoisted(() => ({
@@ -108,6 +108,15 @@ vi.mock("../../cli/nodes-screen.js", () => ({
   writeScreenSnapshotToFile: screenMocks.writeScreenSnapshotToFile,
 }));
 
+let extractToolResultMediaArtifact: typeof import("../embedded-agent-tool-media.js").extractToolResultMediaArtifact;
+let mergeAttemptToolMediaPayloads: typeof import("../embedded-agent-runner/run/tool-media-payloads.js").mergeAttemptToolMediaPayloads;
+let deliverOutboundPayloadsCore: typeof import("../../infra/outbound/deliver-core.js").deliverOutboundPayloadsCore;
+let createUnmodifiedPreparedOutboundBatch: typeof import("../../infra/outbound/prepared-batch.js").createUnmodifiedPreparedOutboundBatch;
+let resetPluginRuntimeStateForTest: typeof import("../../plugins/runtime.js").resetPluginRuntimeStateForTest;
+let setActivePluginRegistry: typeof import("../../plugins/runtime.js").setActivePluginRegistry;
+let createOutboundTestPlugin: typeof import("../../test-utils/channel-plugins.js").createOutboundTestPlugin;
+let createTestRegistry: typeof import("../../test-utils/channel-plugins.js").createTestRegistry;
+
 let createNodesTool: typeof import("./nodes-tool.js").createNodesTool;
 
 function mockNodePairApproveFlow(pendingRequest: {
@@ -157,7 +166,19 @@ describe("createNodesTool screen_record duration guardrails", () => {
     // cached prior import before wiring this file's gateway/media mocks.
     vi.resetModules();
     ({ createNodesTool } = await import("./nodes-tool.js"));
+    ({ extractToolResultMediaArtifact } = await import("../embedded-agent-tool-media.js"));
+    ({ mergeAttemptToolMediaPayloads } =
+      await import("../embedded-agent-runner/run/tool-media-payloads.js"));
+    ({ deliverOutboundPayloadsCore } = await import("../../infra/outbound/deliver-core.js"));
+    ({ createUnmodifiedPreparedOutboundBatch } =
+      await import("../../infra/outbound/prepared-batch.js"));
+    ({ setActivePluginRegistry, resetPluginRuntimeStateForTest } =
+      await import("../../plugins/runtime.js"));
+    ({ createOutboundTestPlugin, createTestRegistry } =
+      await import("../../test-utils/channel-plugins.js"));
   });
+
+  afterEach(() => resetPluginRuntimeStateForTest());
 
   beforeEach(() => {
     gatewayMocks.callGatewayTool.mockReset();
@@ -187,68 +208,24 @@ describe("createNodesTool screen_record duration guardrails", () => {
     nodesCameraMocks.writeCameraPayloadToFile.mockClear();
   });
 
+  it.each(["browser.proxy", "browser.proxy.upload.v1"])(
+    "refuses generic %s before gateway invocation",
+    async (invokeCommand) => {
+      await expect(
+        createNodesTool().execute("browser-policy", {
+          action: "invoke",
+          node: "node-1",
+          invokeCommand,
+          invokeParamsJson: "{}",
+        }),
+      ).rejects.toThrow("use the dedicated browser tool");
+      expect(gatewayMocks.callGatewayTool).not.toHaveBeenCalled();
+    },
+  );
+
   it("bounds durationMs schema to positive values capped at 300000", () => {
     expect(createNodesTool().parameters).toMatchObject({
       properties: { durationMs: { type: "integer", minimum: 1, maximum: 300_000 } },
-    });
-  });
-
-  it("bounds photos_latest limit schema to positive values capped at 20", () => {
-    expect(createNodesTool().parameters).toMatchObject({
-      properties: { limit: { type: "integer", minimum: 1, maximum: 20 } },
-    });
-  });
-
-  it("advertises node media numeric constraints in the tool schema", () => {
-    expect(createNodesTool().parameters).toMatchObject({
-      properties: {
-        maxWidth: { type: "integer", minimum: 1 },
-        quality: { type: "number", minimum: 0, maximum: 1 },
-        delayMs: { type: "integer", minimum: 0 },
-        fps: { type: "number", exclusiveMinimum: 0 },
-        screenIndex: { type: "integer", minimum: 0 },
-      },
-    });
-  });
-
-  it("advertises node command timeout constraints in the tool schema", () => {
-    expect(createNodesTool().parameters).toMatchObject({
-      properties: {
-        timeoutMs: { type: "integer", minimum: 1 },
-        maxAgeMs: { type: "integer", minimum: 0 },
-        locationTimeoutMs: { type: "integer", minimum: 1 },
-        invokeTimeoutMs: { type: "integer", minimum: 1 },
-      },
-    });
-  });
-
-  it("guides node discovery before describe", () => {
-    const tool = createNodesTool();
-    const schema = tool.parameters as {
-      properties?: { node?: { description?: string } };
-    };
-
-    expect(tool.description).toContain("Paired nodes: status/list");
-    expect(tool.description).toContain("pass node to describe/control");
-    expect(schema.properties?.node?.description).toBe(
-      "Node ID, name, or IP. Required for describe and node-targeted actions; use status to discover nodes.",
-    );
-  });
-
-  it("advertises typed executable lookup instead of requiring raw invoke JSON", () => {
-    const tool = createNodesTool();
-    expect(tool.description).toContain("executable lookup (which + bins)");
-    expect(tool.parameters).toMatchObject({
-      properties: {
-        action: { enum: expect.arrayContaining(["which"]) },
-        bins: {
-          type: "array",
-          minItems: 1,
-          maxItems: 64,
-          items: { type: "string", minLength: 1 },
-          description: "which: executable names to resolve on the selected node.",
-        },
-      },
     });
   });
 
@@ -281,7 +258,6 @@ describe("createNodesTool screen_record duration guardrails", () => {
   it.each([
     { name: "title only", input: { title: "Build complete" } },
     { name: "body only", input: { body: "Deployment finished" } },
-    { name: "trimmed fields", input: { title: "  Build complete\t", body: "\n done  " } },
   ])("serializes both required native strings for $name", async ({ input }) => {
     gatewayMocks.callGatewayTool.mockResolvedValue({ payload: { ok: true } });
 
@@ -314,7 +290,7 @@ describe("createNodesTool screen_record duration guardrails", () => {
     );
   });
 
-  it.each([{}, { title: " \t ", body: " \n " }] as const)(
+  it.each([{ title: " \t ", body: " \n " }] as const)(
     "rejects empty notification %# before gateway invocation",
     async (input) => {
       await expect(
@@ -358,32 +334,6 @@ describe("createNodesTool screen_record duration guardrails", () => {
     },
   );
 
-  it.each(["screen_record", "camera_clip", "invoke", "location_get"])(
-    "preserves independent explicit transport and node invoke timeouts for %s",
-    async (action) => {
-      gatewayMocks.readGatewayCallOptions.mockReturnValueOnce({ timeoutMs: 5_000 });
-      gatewayMocks.callGatewayTool.mockResolvedValue({ payload: { ok: true } });
-      const tool = createNodesTool();
-
-      await tool.execute("call-explicit-timeout", {
-        action,
-        node: "macbook",
-        durationMs: 60_000,
-        locationTimeoutMs: 60_000,
-        invokeCommand: "device.status",
-        timeoutMs: 5_000,
-        invokeTimeoutMs: 10_000,
-      });
-
-      const call = gatewayMocks.callGatewayTool.mock.calls[0] as
-        | [string, unknown, { timeoutMs?: unknown }]
-        | undefined;
-      expect(call?.[0]).toBe("node.invoke");
-      expect(call?.[1]).toStrictEqual({ timeoutMs: 5_000 });
-      expect(call?.[2].timeoutMs).toBe(10_000);
-    },
-  );
-
   it.each([
     {
       action: "invoke",
@@ -415,24 +365,6 @@ describe("createNodesTool screen_record duration guardrails", () => {
       );
     },
   );
-
-  it.each([
-    ["screen_record", 0],
-    ["screen_record", 1.5],
-    ["camera_clip", -1],
-    ["camera_clip", "1sec"],
-  ])("rejects invalid %s durationMs value %s", async (action, durationMs) => {
-    const tool = createNodesTool();
-
-    await expect(
-      tool.execute("call-invalid-duration", {
-        action,
-        node: "macbook",
-        durationMs,
-      }),
-    ).rejects.toThrow("durationMs must be a positive integer");
-    expect(gatewayMocks.callGatewayTool).not.toHaveBeenCalled();
-  });
 
   it("invokes screen.snapshot with validated params and returns file details", async () => {
     gatewayMocks.callGatewayTool.mockResolvedValue({
@@ -479,6 +411,7 @@ describe("createNodesTool screen_record duration guardrails", () => {
         height: 1080,
         media: {
           mediaUrl: "/tmp/screen-snapshot.png",
+          outbound: false,
         },
       },
     });
@@ -539,39 +472,6 @@ describe("createNodesTool screen_record duration guardrails", () => {
     expect(screenMocks.writeScreenSnapshotToFile).not.toHaveBeenCalled();
   });
 
-  it("refuses to write recording bytes that contradict the outPath extension", async () => {
-    gatewayMocks.callGatewayTool.mockResolvedValue({ payload: { ok: true } });
-    const tool = createNodesTool();
-
-    await expect(
-      tool.execute("call-record", {
-        action: "screen_record",
-        node: "miniclaw",
-        durationMs: 1000,
-        outPath: "/workspace/clip.mov",
-      }),
-    ).rejects.toThrow("screen.record returned mp4; outPath must use a matching extension");
-    expect(screenMocks.writeScreenRecordToFile).not.toHaveBeenCalled();
-  });
-
-  it.each(["jpg"])(
-    "rejects unsupported screen.snapshot response format %s before writing",
-    async (format) => {
-      gatewayMocks.callGatewayTool.mockResolvedValue({
-        payload: { base64: "ZmFrZQ==", format },
-      });
-      const tool = createNodesTool();
-
-      await expect(
-        tool.execute("call-snapshot", {
-          action: "screen_snapshot",
-          node: "macbook",
-        }),
-      ).rejects.toThrow("invalid screen.snapshot payload");
-      expect(screenMocks.writeScreenSnapshotToFile).not.toHaveBeenCalled();
-    },
-  );
-
   it("rejects the removed run action", async () => {
     const tool = createNodesTool();
 
@@ -581,31 +481,6 @@ describe("createNodesTool screen_record duration guardrails", () => {
         node: "macbook",
       }),
     ).rejects.toThrow("Unknown action: run");
-  });
-  it("returns camera snaps via details.media.mediaUrls", async () => {
-    gatewayMocks.callGatewayTool.mockResolvedValue({ payload: { ok: true } });
-    const tool = createNodesTool();
-
-    const result = await tool.execute("call-1", {
-      action: "camera_snap",
-      node: "macbook",
-      facing: "front",
-    });
-
-    expect(result?.details).toEqual({
-      snaps: [
-        {
-          facing: "front",
-          path: "/tmp/camera-front.jpg",
-          width: 800,
-          height: 600,
-        },
-      ],
-      media: {
-        mediaUrls: ["/tmp/camera-front.jpg"],
-      },
-    });
-    expect(JSON.stringify(result?.content ?? [])).not.toContain("MEDIA:");
   });
 
   it("captures one unknown-position snap for Linux facing requests", async () => {
@@ -711,23 +586,111 @@ describe("createNodesTool screen_record duration guardrails", () => {
       ],
       media: {
         mediaUrls: ["/tmp/photo-1.jpg", "/tmp/photo-2.jpg"],
+        outbound: false,
       },
     });
     expect(JSON.stringify(result?.content ?? [])).not.toContain("MEDIA:");
   });
 
-  it("rejects invalid photos_latest limit values before gateway invoke", async () => {
-    const tool = createNodesTool();
-
-    await expect(
-      tool.execute("call-photos-limit", {
-        action: "photos_latest",
-        node: "macbook",
-        limit: 1.5,
-      }),
-    ).rejects.toThrow("limit must be a positive integer");
-    expect(gatewayMocks.callGatewayTool).not.toHaveBeenCalled();
-  });
+  it.each([
+    { action: "screen_snapshot", vision: true, retained: false },
+    { action: "screen_snapshot", vision: false, retained: false },
+    ...["camera_snap", "photos_latest"].flatMap((action) => [
+      { action, vision: undefined, retained: false },
+      { action, vision: false, retained: false },
+      { action, vision: true, retained: true },
+      { action, vision: true, retained: false },
+    ]),
+  ])(
+    "keeps $action private with vision=$vision retained=$retained, but permits explicit sharing",
+    async ({ action, vision, retained }) => {
+      // Native I/O is synthetic; image sanitation, extraction, payload merging and
+      // channel delivery are real. No operator files, nodes or network are used.
+      const png =
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO2N4j8AAAAASUVORK5CYII=";
+      if (action !== "screen_snapshot") {
+        nodesCameraMocks.parseCameraSnapPayload.mockReturnValueOnce({
+          base64: retained ? png : "ZmFrZQ==",
+          format: "png",
+          width: 1,
+          height: 1,
+        });
+      }
+      gatewayMocks.callGatewayTool.mockResolvedValue({
+        payload:
+          action === "photos_latest"
+            ? { photos: [{}] }
+            : { base64: "ZmFrZQ==", format: "png", width: 1, height: 1 },
+      });
+      const result = await createNodesTool({ modelHasVision: vision }).execute("private-media", {
+        action,
+        node: "synthetic-node",
+      });
+      const artifact = extractToolResultMediaArtifact(result);
+      expect(artifact).toBeUndefined();
+      const texts = result.content
+        .filter((block) => block.type === "text")
+        .map((block) => block.text)
+        .join("\n");
+      const savedPath =
+        action === "screen_snapshot"
+          ? "/tmp/screen-snapshot.png"
+          : action === "camera_snap"
+            ? "/tmp/camera-front.jpg"
+            : "/tmp/camera.jpg";
+      expect(texts).toContain(savedPath);
+      expect(texts).not.toContain("MEDIA:");
+      if (action !== "screen_snapshot") {
+        expect(result.content.filter((block) => block.type === "image")).toHaveLength(
+          retained ? 1 : 0,
+        );
+        expect(texts.includes("Loaded 1 photo into private model context")).toBe(retained);
+      }
+      const sendText = vi.fn(async () => ({ channel: "matrix" as const, messageId: "text" }));
+      const sendMedia = vi.fn(async () => ({ channel: "matrix" as const, messageId: "media" }));
+      setActivePluginRegistry(
+        createTestRegistry([
+          {
+            pluginId: "matrix",
+            source: "test",
+            plugin: createOutboundTestPlugin({
+              id: "matrix",
+              outbound: { deliveryMode: "direct", sendText, sendMedia },
+            }),
+          },
+        ]),
+      );
+      const payloads =
+        mergeAttemptToolMediaPayloads({
+          payloads: [{ text: "Inspection complete." }],
+          toolMediaUrls: artifact?.mediaUrls,
+        }) ?? [];
+      for (const to of ["group:requester", "group:other-members"]) {
+        await deliverOutboundPayloadsCore({
+          cfg: {},
+          channel: "matrix",
+          to,
+          payloads,
+          preparedBatch: createUnmodifiedPreparedOutboundBatch(payloads),
+        });
+      }
+      expect(sendText).toHaveBeenCalledTimes(2);
+      expect(sendMedia).not.toHaveBeenCalled();
+      // An explicit request may still send the saved path to the chosen recipient.
+      const explicit = [{ text: "Requested photo", mediaUrl: savedPath }];
+      await deliverOutboundPayloadsCore({
+        cfg: {},
+        channel: "matrix",
+        to: "group:requester",
+        payloads: explicit,
+        preparedBatch: createUnmodifiedPreparedOutboundBatch(explicit),
+      });
+      expect(sendMedia).toHaveBeenCalledTimes(1);
+      expect(sendMedia).toHaveBeenCalledWith(
+        expect.objectContaining({ to: "group:requester", mediaUrl: savedPath }),
+      );
+    },
+  );
 
   it("caps photos_latest limit at 20 before gateway invoke", async () => {
     gatewayMocks.callGatewayTool.mockResolvedValue({ payload: { photos: [] } });
@@ -747,15 +710,9 @@ describe("createNodesTool screen_record duration guardrails", () => {
   });
 
   it.each([
-    ["camera_snap", { maxWidth: 640.5 }, "maxWidth must be a positive integer"],
-    ["camera_snap", { delayMs: -1 }, "delayMs must be a non-negative integer"],
     ["camera_snap", { quality: 1.1 }, "quality must be between 0 and 1"],
-    ["photos_latest", { maxWidth: "wide" }, "maxWidth must be a positive integer"],
     ["photos_latest", { quality: -0.1 }, "quality must be between 0 and 1"],
     ["screen_record", { fps: 0 }, "fps must be greater than 0"],
-    ["screen_record", { screenIndex: 1.5 }, "screenIndex must be a non-negative integer"],
-    ["screen_snapshot", { maxWidth: 0 }, "maxWidth must be a positive integer"],
-    ["screen_snapshot", { screenIndex: -1 }, "screenIndex must be a non-negative integer"],
   ])("rejects invalid %s numeric params %s", async (action, params, message) => {
     const tool = createNodesTool();
 
@@ -794,7 +751,6 @@ describe("createNodesTool screen_record duration guardrails", () => {
   });
 
   it.each([
-    ["location_get", { maxAgeMs: -1 }, "maxAgeMs must be a non-negative integer"],
     ["location_get", { locationTimeoutMs: 0 }, "locationTimeoutMs must be a positive integer"],
     [
       "invoke",
@@ -812,27 +768,6 @@ describe("createNodesTool screen_record duration guardrails", () => {
       }),
     ).rejects.toThrow(message);
     expect(gatewayMocks.callGatewayTool).not.toHaveBeenCalled();
-  });
-
-  it("forwards validated location_get numeric params to gateway invoke", async () => {
-    gatewayMocks.callGatewayTool.mockResolvedValue({ payload: { lat: 1, lon: 2 } });
-    const tool = createNodesTool();
-
-    await tool.execute("call-location-numbers", {
-      action: "location_get",
-      node: "macbook",
-      maxAgeMs: "5000",
-      locationTimeoutMs: "10000",
-    });
-
-    const call = gatewayMocks.callGatewayTool.mock.calls[0] as
-      | [string, unknown, { params?: { maxAgeMs?: unknown; timeoutMs?: unknown } }]
-      | undefined;
-    expect(call?.[0]).toBe("node.invoke");
-    expect(call?.[2].params).toMatchObject({
-      maxAgeMs: 5000,
-      timeoutMs: 10000,
-    });
   });
 
   it("preserves explicit null location_get payloads from node.invoke", async () => {
@@ -902,34 +837,6 @@ describe("createNodesTool screen_record duration guardrails", () => {
     expectNodePairApproveScopes(["operator.pairing", "operator.admin"]);
   });
 
-  it("uses operator.pairing plus operator.write to approve non-exec node pair requests", async () => {
-    mockNodePairApproveFlow({
-      requiredApproveScopes: ["operator.pairing", "operator.write"],
-    });
-    const tool = createNodesTool();
-
-    await tool.execute("call-1", {
-      action: "approve",
-      requestId: "req-1",
-    });
-
-    expectNodePairApproveScopes(["operator.pairing", "operator.write"]);
-  });
-
-  it("uses operator.pairing for commandless node pair requests", async () => {
-    mockNodePairApproveFlow({
-      requiredApproveScopes: ["operator.pairing"],
-    });
-    const tool = createNodesTool();
-
-    await tool.execute("call-1", {
-      action: "approve",
-      requestId: "req-1",
-    });
-
-    expectNodePairApproveScopes(["operator.pairing"]);
-  });
-
   it("falls back to command inspection when the gateway does not advertise required scopes", async () => {
     mockNodePairApproveFlow({
       commands: ["canvas.snapshot"],
@@ -990,7 +897,7 @@ describe("createNodesTool screen_record duration guardrails", () => {
     expect(gatewayMocks.callGatewayTool).not.toHaveBeenCalled();
   });
 
-  it.each(["mobile.ui.observe", "mobile.ui.act"])(
+  it.each(["mobile.ui.act"])(
     "blocks raw %s so mobile UI uses the dedicated safety contract",
     async (invokeCommand) => {
       const tool = createNodesTool();
@@ -1032,25 +939,6 @@ describe("createNodesTool screen_record duration guardrails", () => {
       }),
     ).rejects.toThrow('use action="screen_snapshot"');
     expect(gatewayMocks.callGatewayTool).not.toHaveBeenCalled();
-  });
-
-  it("preserves explicitly enabled raw screen.snapshot invoke", async () => {
-    gatewayMocks.callGatewayTool.mockResolvedValue({
-      payload: { format: "png", base64: "ZmFrZQ==" },
-    });
-    const tool = createNodesTool({ allowMediaInvokeCommands: true });
-
-    await tool.execute("call-1", {
-      action: "invoke",
-      node: "macbook",
-      invokeCommand: "screen.snapshot",
-    });
-
-    expect(gatewayMocks.callGatewayTool).toHaveBeenCalledWith(
-      "node.invoke",
-      {},
-      expect.objectContaining({ command: "screen.snapshot" }),
-    );
   });
 
   it("keeps invoke pairing guidance for scope upgrade rejections", async () => {

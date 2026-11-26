@@ -13,7 +13,6 @@ import {
   buildSlashCommandsFromEntries,
   replaceSlashCommands,
 } from "../../lib/chat/commands.ts";
-import { extractText } from "../../lib/chat/message-extract.ts";
 import * as outboxPayloadStore from "../../lib/chat/outbox-payload-store.runtime.ts";
 import { captureChatOutboxAdmission } from "../../lib/chat/outbox-store.ts";
 import {
@@ -22,6 +21,7 @@ import {
   sessionsResult as sessionListFixture,
 } from "../../lib/sessions/session-capability.test-support.ts";
 import { resolveUiConversationIdentity } from "../../lib/sessions/session-key.ts";
+import "../../lib/toast-host.ts";
 import { createResolvedModelPatch } from "../../test-helpers/chat-model.ts";
 import { createTestGatewayClient as clientWithRequest } from "../../test-helpers/gateway-client.ts";
 import { gatewayHelloForMethods } from "../../test-helpers/gateway-methods.ts";
@@ -44,19 +44,19 @@ import type { ChatHistoryResult } from "./chat-history-snapshot.ts";
 import { getChatHistoryLoadState } from "./chat-history-state.ts";
 import { loadChatHistory } from "./chat-history.ts";
 import {
+  expectRpc,
   findRequestPayload,
   makeChatHost,
   makeRequestMock,
   requestCalls,
   requireRecord,
 } from "./chat-host.test-support.ts";
+import { admitQueuedMessageForSession } from "./chat-outbox-admission.test-support.ts";
 import { chatOutboxOwner } from "./chat-outbox-owner.ts";
 import { admitHostQueueItems, idleChatHistory, row } from "./chat-outbox-recovery.test-support.ts";
-import { createTestChatPane } from "./chat-pane.test-support.ts";
 import { getChatPendingInputs } from "./chat-pending-inputs.ts";
 import { markQueuedChatSendsWaitingForReconnect } from "./chat-queue-reconnect.ts";
 import {
-  admitQueuedMessageForSession,
   keepVolatileQueuedMessage,
   readChatQueueForScope,
   removeQueuedMessage,
@@ -72,7 +72,7 @@ import type { ChatHost } from "./chat-send-contract.ts";
 import { handleSendChat } from "./chat-send-submit.ts";
 import * as chatSendSupport from "./chat-send-support.ts";
 import { recordChatSendServerTiming } from "./chat-send-timing.ts";
-import { switchChatFastMode, switchChatThinkingLevel } from "./chat-session.ts";
+import { switchChatSetting } from "./chat-session.ts";
 import { getPendingChatPickerPatch, patchChatSessionSettings } from "./chat-settings-patches.ts";
 import { handlePageGatewayEvent } from "./chat-state-events.ts";
 import type { ChatPageHost } from "./chat-state-host.ts";
@@ -84,9 +84,9 @@ import {
 import { selectedChatSessionRow } from "./chat-state-route.ts";
 import {
   listStoredChatOutboxes,
-  loadChatComposerSnapshot,
+  loadChatComposerState,
   storedChatOutboxScopeKey,
-  updateStoredChatComposerQueueItem,
+  updateStoredChatComposerQueueItems,
 } from "./composer-persistence.ts";
 import { getChatSessionProjection, publishChatSessionProjection } from "./history-merge.ts";
 import { handleChatInputHistoryKey } from "./input-history.ts";
@@ -109,6 +109,8 @@ import { handleAgentEvent } from "./tool-stream.ts";
 
 type ExecuteSlashCommand = typeof executeSlashCommand;
 type TestChatHost = ReturnType<typeof makeChatHost>;
+
+const historyBudget = { limit: 80, maxBytes: 256 * 1024, toolResultMaxChars: 2_000 };
 
 function asChatPageHost(host: TestChatHost): ChatPageHost {
   return host as ChatPageHost;
@@ -320,12 +322,11 @@ describe("refreshChat", () => {
     startup.resolve({ messages: [message] });
     await expect(refresh).resolves.toBeUndefined();
     const joined = refreshChatMetadata(asChatPageHost(host), { automatic: true });
+    const scope = { agentId: "main", sessionKey: host.sessionKey };
+    const metadataParams = { agentId: scope.agentId, includeModels: false };
 
     expect(host.chatMessages).toEqual([message]);
-    expect(host.request).toHaveBeenCalledWith("chat.metadata", {
-      agentId: "main",
-      sessionKey: host.sessionKey,
-    });
+    expect(host.request).toHaveBeenCalledWith("chat.metadata", metadataParams);
     expect(asChatPageHost(host).chatModelsLoading).toBe(true);
 
     const model = {
@@ -336,12 +337,9 @@ describe("refreshChat", () => {
     };
     metadata.resolve({ commands: [] });
     await waitForFast(() =>
-      expect(
-        peekChatMetadata(expectDefined(host.client, "chat client"), {
-          agentId: "main",
-          sessionKey: host.sessionKey,
-        }),
-      ).toEqual({ commands: [] }),
+      expect(peekChatMetadata(expectDefined(host.client, "chat client"), scope)).toEqual({
+        commands: [],
+      }),
     );
     expect(asChatPageHost(host).chatModelsLoading).toBe(true);
     expect(host.chatModelCatalog).toEqual([]);
@@ -350,7 +348,6 @@ describe("refreshChat", () => {
       expect(host.chatModelCatalog).toEqual([model]);
       expect(asChatPageHost(host).chatModelsLoading).toBe(false);
     });
-    metadata.resolve({ commands: [] });
     await Promise.all([reobserved, joined]);
     expect(requestCalls(host.request, "chat.metadata")).toHaveLength(1);
     expect(requestCalls(host.request, "models.list")).toHaveLength(1);
@@ -454,83 +451,6 @@ describe("refreshChat", () => {
       hasActiveRun: false,
       status: "done",
       updatedAt: 10,
-    });
-  });
-
-  it("keeps a newer canonical offline runner row over coalesced stale startup hydration", async () => {
-    const key = "agent:main:device-session";
-    const deviceRow = (status: "available" | "offline") =>
-      deviceSessionRow(key, status, {
-        sessionId: "device-session-incarnation",
-      });
-    const staleAvailable = deviceRow("available");
-    const startup = createDeferred<unknown>();
-    const initialSessions = createSessionsResult([staleAvailable]);
-    const request = makeRequestMock({
-      "chat.startup": () => startup.promise,
-      "sessions.list": createSessionsResult([deviceRow("offline")]),
-    });
-    const client = clientWithRequest(request);
-    const sessions = createTestSessionCapability(createGatewayHarness(client).gateway);
-    sessions.reconcile(staleAvailable, initialSessions.defaults);
-    const first = createTestChatPane({ client, sessions });
-    const second = createTestChatPane({ client, sessions });
-    const firstPane = first.state;
-    const secondPane = second.state;
-    const pending: Promise<unknown>[] = [];
-    const releases = [first, second].map(({ pane, state }) => {
-      state.sessionKey = key;
-      state.hello = gatewayHelloForMethods(["chat.startup"], []);
-      pane.presented = false;
-      pane.applySessionsState(sessions.state);
-      return sessions.subscribe(pane.applySessionsState.bind(pane));
-    });
-    onTestFinished(async () => {
-      releases.forEach((release) => release());
-      sessions.dispose();
-      startup.resolve({ messages: [] });
-      await Promise.allSettled(pending);
-    });
-    const options = {
-      awaitHistory: true,
-      deferBranches: true,
-      scheduleScroll: false,
-      startup: true,
-    } as const;
-    const firstRefresh = refreshPageChat(firstPane, options);
-    pending.push(firstRefresh);
-    await vi.waitFor(() => expect(requestCalls(request, "chat.startup")).toHaveLength(1));
-    await firstPane.sessions.refresh({ force: true });
-    expect(firstPane.sessions.canonicalListRevision).toBe(1);
-    expect(firstPane.sessions.state.result?.sessions[0]?.placement).toMatchObject({
-      runner: { kind: "device", status: "offline" },
-    });
-
-    const joinedRefresh = refreshPageChat(secondPane, options);
-    pending.push(joinedRefresh);
-    startup.resolve({
-      messages: [{ role: "assistant", content: "Stale startup transcript was consumed." }],
-      sessionInfo: staleAvailable,
-    });
-    await Promise.all([firstRefresh, joinedRefresh]);
-    await new Promise<void>((resolve) => {
-      setImmediate(resolve);
-    });
-
-    expect(requestCalls(request, "chat.startup")).toHaveLength(1);
-    for (const pane of [firstPane, secondPane]) {
-      expect(pane.chatMessages.map((message) => extractText(message))).toContain(
-        "Stale startup transcript was consumed.",
-      );
-      expect(pane.sessionsResult?.sessions[0]?.placement).toMatchObject({
-        runner: { kind: "device", status: "offline" },
-      });
-      expect(selectedChatSessionRow(pane)?.placement).toMatchObject({
-        runner: { kind: "device", status: "offline" },
-      });
-    }
-    expect(firstPane.sessions.state.result?.sessions[0]?.placement).toMatchObject({
-      runner: { kind: "device", status: "offline" },
     });
   });
 
@@ -696,7 +616,9 @@ describe("refreshChat", () => {
     await sendRequested.promise;
     await resumeStoredChatOutboxes(host);
     expect(host.request).toHaveBeenCalledWith("chat.send", expect.objectContaining(expectedSend), {
-      timeoutMs: 30_000,
+      timeoutMs: 300_000,
+      signal: expect.any(AbortSignal),
+      retainSentResultOnAbort: true,
     });
     expect(host.chatQueue).toEqual([]);
 
@@ -831,7 +753,9 @@ describe("refreshChat", () => {
       expect.objectContaining({ text: message, sendState: "waiting-idle" }),
     ]);
     expect(host.request).not.toHaveBeenCalledWith("chat.send", expect.anything(), {
-      timeoutMs: 30_000,
+      timeoutMs: 300_000,
+      signal: expect.any(AbortSignal),
+      retainSentResultOnAbort: true,
     });
 
     startup.resolve(idleHistory);
@@ -840,7 +764,7 @@ describe("refreshChat", () => {
       expect(host.request).toHaveBeenCalledWith(
         "chat.send",
         expect.objectContaining({ sessionKey, sessionId: "dashboard-session", message }),
-        { timeoutMs: 30_000 },
+        { timeoutMs: 300_000, signal: expect.any(AbortSignal), retainSentResultOnAbort: true },
       );
       expect(host.chatQueue).toEqual([]);
     });
@@ -1009,7 +933,7 @@ describe("handleSendChat", () => {
       expect(host.request).toHaveBeenCalledWith(
         "chat.send",
         expect.objectContaining({ message, sessionKey: "agent:main" }),
-        { timeoutMs: 30_000 },
+        { timeoutMs: 300_000, signal: expect.any(AbortSignal), retainSentResultOnAbort: true },
       );
       expect(host.request).not.toHaveBeenCalledWith("chat.abort", expect.anything());
       expect(host.chatMessage).toBe("");
@@ -1046,12 +970,14 @@ describe("handleSendChat", () => {
         expect(host.request).toHaveBeenCalledWith(
           "chat.send",
           expect.objectContaining({ message: chatMessage }),
-          { timeoutMs: 30_000 },
+          { timeoutMs: 300_000, signal: expect.any(AbortSignal), retainSentResultOnAbort: true },
         );
       } else {
         expect(dispatchClientPresentation).toHaveBeenCalledWith({ kind: "device-pairing" });
         expect(host.request).not.toHaveBeenCalledWith("chat.send", expect.anything(), {
-          timeoutMs: 30_000,
+          timeoutMs: 300_000,
+          signal: expect.any(AbortSignal),
+          retainSentResultOnAbort: true,
         });
         expect(host.chatQueue).toStrictEqual([]);
         expect(host.chatMessages).toEqual(baselineMessages);
@@ -1138,7 +1064,7 @@ describe("handleSendChat", () => {
       settingsPatch.resolve(success);
       await send;
       if (success) {
-        expect(host.request).toHaveBeenCalledWith("chat.send", {
+        expectRpc(host.request, "chat.send", {
           sessionKey: "agent:main",
           message: "start over",
           queueMode: "interrupt",
@@ -1366,10 +1292,8 @@ describe("handleSendChat", () => {
       chatMessage: "use the new reasoning and speed",
       sessionsResult,
     });
-    const settingsHost: Parameters<typeof switchChatThinkingLevel>[0] = host;
-
-    const thinkingPatch = switchChatThinkingLevel(settingsHost, "high");
-    const fastModePatch = switchChatFastMode(settingsHost, "on");
+    const thinkingPatch = switchChatSetting(host, { kind: "thinkingLevel", value: "high" });
+    const fastModePatch = switchChatSetting(host, { kind: "fastMode", value: "on" });
     const send = handleSendChat(host);
     await Promise.resolve();
 
@@ -1544,9 +1468,7 @@ describe("handleSendChat", () => {
       sessions: settingsPane.sessions,
       sessionsResult,
     });
-    const settingsHost: Parameters<typeof switchChatThinkingLevel>[0] = settingsPane;
-
-    const thinkingPatch = switchChatThinkingLevel(settingsHost, "high");
+    const thinkingPatch = switchChatSetting(settingsPane, { kind: "thinkingLevel", value: "high" });
     const send = handleSendChat(sendPane);
 
     expect(await raceWithMacrotask(send)).toBe("pending");
@@ -1690,7 +1612,9 @@ describe("handleSendChat", () => {
     const send = handleSendChat(host);
     await waitForFast(() => expect(container.scrollTop).toBe(1600));
     expect(host.request).not.toHaveBeenCalledWith("chat.send", expect.anything(), {
-      timeoutMs: 30_000,
+      timeoutMs: 300_000,
+      signal: expect.any(AbortSignal),
+      retainSentResultOnAbort: true,
     });
     container.scrollTop = 1200;
     handleChatScrollTakeover(host);
@@ -1700,7 +1624,9 @@ describe("handleSendChat", () => {
     settings.resolve(true);
     await waitForFast(() =>
       expect(host.request).toHaveBeenCalledWith("chat.send", expect.anything(), {
-        timeoutMs: 30_000,
+        timeoutMs: 300_000,
+        signal: expect.any(AbortSignal),
+        retainSentResultOnAbort: true,
       }),
     );
     ack.resolve({ status: "started", runId: "accepted-run" });
@@ -2012,7 +1938,9 @@ describe("handleSendChat", () => {
       const sending = handleSendChat(host);
       await waitForFast(() =>
         expect(host.request).toHaveBeenCalledWith("chat.send", expect.anything(), {
-          timeoutMs: 30_000,
+          timeoutMs: 300_000,
+          signal: expect.any(AbortSignal),
+          retainSentResultOnAbort: true,
         }),
       );
       const payload = findRequestPayload(host.request, "chat.send", "pending send");
@@ -2318,10 +2246,14 @@ describe("handleSendChat", () => {
       await draining;
 
       expect(host.request).not.toHaveBeenCalledWith("chat.send", expect.anything(), {
-        timeoutMs: 30_000,
+        timeoutMs: 300_000,
+        signal: expect.any(AbortSignal),
+        retainSentResultOnAbort: true,
       });
       expect(replacementRequest).not.toHaveBeenCalledWith("chat.send", expect.anything(), {
-        timeoutMs: 30_000,
+        timeoutMs: 300_000,
+        signal: expect.any(AbortSignal),
+        retainSentResultOnAbort: true,
       });
       if (outcome === "cancelled") {
         expect(listStoredChatOutboxes(host)).toStrictEqual([]);
@@ -2462,7 +2394,9 @@ describe("handleSendChat", () => {
       expect(host.chatMessages).toEqual([final]);
     });
     expect(host.request).not.toHaveBeenCalledWith("chat.send", expect.anything(), {
-      timeoutMs: 30_000,
+      timeoutMs: 300_000,
+      signal: expect.any(AbortSignal),
+      retainSentResultOnAbort: true,
     });
   });
 
@@ -2828,9 +2762,9 @@ describe("handleSendChat", () => {
     const staleHost = makeChatHost({ client });
     const send = handleSendChat(sendingHost, "delete before ack");
     await waitForFast(() => expect(sendingHost.chatQueue[0]?.sendState).toBe("sending"));
-    const id = sendingHost.chatQueue[0]?.id ?? "missing";
-    const runId = sendingHost.chatQueue[0]?.sendRunId;
-    staleHost.chatQueue = loadChatComposerSnapshot(staleHost, staleHost.sessionKey)?.queue ?? [];
+    const { id = "missing", sendRunId: runId } = sendingHost.chatQueue[0] ?? {};
+    staleHost.chatQueue =
+      loadChatComposerState(staleHost, staleHost.sessionKey).snapshot?.queue ?? [];
 
     removeQueuedMessage(staleHost, id);
     ack.resolve({ runId, status: "started" });
@@ -3182,7 +3116,7 @@ describe("handleSendChat", () => {
       stopSource();
       releaseChatAttachmentPayloads(attachments);
       const readback = expectDefined(
-        loadChatComposerSnapshot(source, source.sessionKey),
+        loadChatComposerState(source, source.sessionKey).snapshot,
         "inline failed migration readback",
       );
       expect(readback.queue[0]?.attachmentStorageError).toBe(reason);
@@ -3197,7 +3131,7 @@ describe("handleSendChat", () => {
       stopRecovered = chatOutboxOwner(recovered).subscribe(recovered);
       await retryQueuedChatMessage(recovered, item.id);
       const stored = expectDefined(
-        loadChatComposerSnapshot(recovered, recovered.sessionKey)?.queue[0],
+        loadChatComposerState(recovered, recovered.sessionKey).snapshot?.queue[0],
         "retried migrated attachment row",
       );
       expect(stored.attachmentPayload).toBeDefined();
@@ -3335,7 +3269,7 @@ describe("handleSendChat", () => {
       try {
         await handleSendChat(source);
         const original = expectDefined(
-          loadChatComposerSnapshot(source, source.sessionKey)?.queue[0],
+          loadChatComposerState(source, source.sessionKey).snapshot?.queue[0],
           "uncertain attachment send",
         );
         expect(original.sendAttempts).toBe(1);
@@ -3349,7 +3283,7 @@ describe("handleSendChat", () => {
         stopRecovered = chatOutboxOwner(host).subscribe(host);
         expect(host.chatQueue[0]?.attachments?.map(getChatAttachmentDataUrl)).toEqual([null, null]);
         await waitForFast(() =>
-          expect(loadChatComposerSnapshot(host, host.sessionKey)?.queue[0]).toMatchObject({
+          expect(loadChatComposerState(host, host.sessionKey).snapshot?.queue[0]).toMatchObject({
             attachmentStorageError: reason,
             sendState: "unconfirmed",
             sendRunId: original.sendRunId,
@@ -3358,7 +3292,7 @@ describe("handleSendChat", () => {
         await resumeStoredChatOutboxes(host);
         for (let attempt = 0; attempt < 2; attempt += 1) {
           await retryQueuedChatMessage(host, original.id);
-          expect(loadChatComposerSnapshot(host, host.sessionKey)?.queue[0]).toMatchObject({
+          expect(loadChatComposerState(host, host.sessionKey).snapshot?.queue[0]).toMatchObject({
             attachmentStorageError: reason,
             sendState: "unconfirmed",
             sendRunId: original.sendRunId,
@@ -3369,7 +3303,7 @@ describe("handleSendChat", () => {
         read.mockRestore();
         await retryQueuedChatMessage(host, original.id);
         const stored = expectDefined(
-          loadChatComposerSnapshot(host, host.sessionKey)?.queue[0],
+          loadChatComposerState(host, host.sessionKey).snapshot?.queue[0],
           "recovered uncertain row",
         );
         expect(stored.attachmentStorageError).toBeUndefined();
@@ -3691,21 +3625,18 @@ describe("handleSendChat", () => {
       try {
         await handleSendChat(source);
         const stored = expectDefined(
-          loadChatComposerSnapshot(source, source.sessionKey)?.queue[0],
+          loadChatComposerState(source, source.sessionKey).snapshot?.queue[0],
           "Blob-backed reconnect send",
         );
         const reference = expectDefined(stored.attachmentPayload, "reconnect payload reference");
         markQueuedChatSendsWaitingForReconnect(source);
         if (retry) {
+          const unconfirmed: typeof stored = { ...stored, sendState: "unconfirmed" };
           expect(
-            updateStoredChatComposerQueueItem(
+            updateStoredChatComposerQueueItems(
               source,
               source.sessionKey,
-              stored,
-              {
-                ...stored,
-                sendState: "unconfirmed",
-              },
+              [{ expected: stored, next: unconfirmed }],
               stored.agentId,
             ),
           ).toBe(true);
@@ -3881,12 +3812,15 @@ describe("handleSendChat", () => {
         sessionKey: target.sessionKey,
         ...(target.sessionKey === "global" ? { agentId: "work" } : {}),
         limit: 1000,
+        toolResultMaxChars: 2_000,
         inputRunIds: ["accepted-source"],
       },
       { timeoutMs: 30_000 },
     );
     expect(host.request).not.toHaveBeenCalledWith("chat.send", expect.anything(), {
-      timeoutMs: 30_000,
+      timeoutMs: 300_000,
+      signal: expect.any(AbortSignal),
+      retainSentResultOnAbort: true,
     });
     if (visible) {
       expect(historyReads).toBe(1);
@@ -3901,7 +3835,9 @@ describe("handleSendChat", () => {
       await resumeStoredChatOutboxes(host);
       expect(listStoredChatOutboxes(host)).toEqual([]);
       expect(host.request).not.toHaveBeenCalledWith("chat.send", expect.anything(), {
-        timeoutMs: 30_000,
+        timeoutMs: 300_000,
+        signal: expect.any(AbortSignal),
+        retainSentResultOnAbort: true,
       });
     }
   });
@@ -3986,7 +3922,9 @@ describe("handleSendChat", () => {
           expect.objectContaining({ id: source.id }),
         ]);
         expect(host.request).not.toHaveBeenCalledWith("chat.send", expect.anything(), {
-          timeoutMs: 30_000,
+          timeoutMs: 300_000,
+          signal: expect.any(AbortSignal),
+          retainSentResultOnAbort: true,
         });
         return;
       }
@@ -4088,9 +4026,11 @@ describe("handleSendChat", () => {
     const payload = findRequestPayload(request, "chat.send", "queued global send payload");
     expect(payload.sessionKey).toBe("global");
     expect(payload.agentId).toBe("work");
-    expect(loadChatComposerSnapshot({ ...host, assistantAgentId: "main" }, "global")).toBeNull();
     expect(
-      loadChatComposerSnapshot({ ...host, assistantAgentId: "work" }, "global")?.queue,
+      loadChatComposerState({ ...host, assistantAgentId: "main" }, "global").snapshot,
+    ).toBeNull();
+    expect(
+      loadChatComposerState({ ...host, assistantAgentId: "work" }, "global").snapshot?.queue,
     ).toEqual([expect.objectContaining({ sendAttempts: 1, sendState: "waiting-reconnect" })]);
   });
 
@@ -4188,8 +4128,7 @@ describe("handleSendChat", () => {
         "chat.history",
         {
           sessionKey: "agent:main",
-          limit: 80,
-          maxBytes: 256 * 1024,
+          ...historyBudget,
           inputRunIds: [
             findRequestPayload(host.request, "chat.send", "rejected send").idempotencyKey,
           ],
@@ -4282,8 +4221,7 @@ describe("handleSendChat", () => {
       {
         sessionKey: "global",
         agentId: "work",
-        limit: 80,
-        maxBytes: 256 * 1024,
+        ...historyBudget,
       },
       { timeoutMs: 30_000, signal: expect.any(AbortSignal) },
     );
@@ -4329,8 +4267,7 @@ describe("handleSendChat", () => {
         "chat.history",
         {
           sessionKey: sourceSessionKey,
-          limit: 80,
-          maxBytes: 256 * 1024,
+          ...historyBudget,
         },
         { timeoutMs: 30_000, signal: expect.any(AbortSignal) },
       ),
@@ -4349,11 +4286,11 @@ describe("handleSendChat", () => {
     expect(afterCommit).not.toHaveBeenCalled();
   });
 
-  it("shows a visible pending item for /steer on the active run", async () => {
+  it("does not add a run-lifetime queue item for an accepted /steer", async () => {
     const host = makeChatHost({
       client: clientWithRequest(
         makeRequestMock({
-          "chat.send": { status: "started", runId: "run-1", messageSeq: 2 },
+          "chat.send": { status: "started", runId: "steer-input", messageSeq: 2 },
         }),
       ),
       chatRunId: "run-1",
@@ -4371,9 +4308,8 @@ describe("handleSendChat", () => {
 
     await handleSendChat(host);
 
-    expect(host.chatQueue).toHaveLength(1);
-    expect(host.chatQueue[0]?.text).toBe("/steer tighten the plan");
-    expect(host.chatQueue[0]?.pendingRunId).toBe("run-1");
+    expect(host.chatQueue).toHaveLength(0);
+    expect(host.chatRunId).toBe("run-1");
   });
 
   it("sends a queued row through the generic outbox with only its durable steer mode", async () => {
@@ -4399,7 +4335,9 @@ describe("handleSendChat", () => {
     const sending = steerQueuedChatMessage(host, original.id);
     await waitForFast(() =>
       expect(host.request).toHaveBeenCalledWith("chat.send", expect.anything(), {
-        timeoutMs: 30_000,
+        timeoutMs: 300_000,
+        signal: expect.any(AbortSignal),
+        retainSentResultOnAbort: true,
       }),
     );
 
@@ -4420,7 +4358,7 @@ describe("handleSendChat", () => {
         sendState: "sending",
       }),
     ]);
-    expect(loadChatComposerSnapshot(host, host.sessionKey)?.queue).toEqual([
+    expect(loadChatComposerState(host, host.sessionKey).snapshot?.queue).toEqual([
       expect.objectContaining({
         id: original.id,
         queueMode: "steer",

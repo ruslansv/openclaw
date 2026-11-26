@@ -92,8 +92,7 @@ export function openWorkspaceItem<T>(
       return;
     }
     setSessionWorkspaceError(workspace, message, read);
-    const unavailable = { kind: "unavailable" as const, message };
-    preview.content = unavailable;
+    preview.content = { kind: "unavailable", message };
     read.published = capturePreview(preview);
     workspace.previews = [...workspace.previews];
   };
@@ -214,6 +213,7 @@ function updatePreviewContent(
       content.kind === "file" &&
       previous.content === content.content &&
       previous.edit?.hash === content.edit?.hash &&
+      previous.draftKey === content.draftKey &&
       previous.path === content.path &&
       previous.root === content.root &&
       previous.mimeType === content.mimeType

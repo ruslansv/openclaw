@@ -3,8 +3,11 @@
 import { runSubagentStateWorkerOperation, useSubagentControlFixture } from "../registry/subagent-control.test-support.js";
 import { afterEach, expect, it, vi } from "vitest";
 import { getRuntimeConfig } from "../../../config/config.js";
-import { patchSessionEntryCore } from "../../../config/sessions/session-accessor.js";
-import { abortControlledSubagents } from "../../../gateway/server-methods/chat-abort-runtime.js";
+import {
+  loadSessionEntry,
+  patchSessionEntryCore,
+} from "../../../config/sessions/session-accessor.js";
+import { abortControlledSubagents } from "../../../gateway/server-methods/chat-abort-descendants.js";
 import {
   createChatAbortContext,
   invokeChatAbortHandler,
@@ -21,6 +24,7 @@ import { killSessionSubagentRuns } from "../registry/subagent-control-kill.js";
 import { subagentRuns } from "../registry/subagent-registry-memory.js";
 import { mutateSubagentRuns } from "../registry/subagent-registry-persistence.js";
 import { markSubagentRunPausedAfterYield } from "../registry/subagent-registry-run-pause.js";
+import { loadSubagentRegistryFromSqlite } from "../registry/subagent-registry-state.fixture.test-support.js";
 import {
   adoptPausedSubagentRunForFollowUp,
   markRequesterTurnYielded,
@@ -30,7 +34,6 @@ import {
 } from "../registry/subagent-registry.js";
 import { writeSubagentSessionEntry } from "../registry/subagent-registry.persistence.test-support.js";
 import { rowToSubagentRunRecord } from "../registry/subagent-registry.store.codec.js";
-import { loadSubagentRegistryFromSqlite } from "../registry/subagent-registry.store.sqlite.js";
 import { testing as registryTesting } from "../registry/subagent-registry.test-helpers.js";
 import type { SubagentRunRecord } from "../registry/subagent-registry.types.js";
 import { resolveSubagentSessionStatus } from "../registry/subagent-session-metrics.js";
@@ -99,6 +102,8 @@ it.each([
     await registerSubagentRun({
       runId,
       childSessionKey,
+      childAgentId: "main",
+      sessionEntry: loadSessionEntry({ agentId: "main", sessionKey: childSessionKey }),
       requesterSessionKey: requesterKey,
       requesterAgentId: "main",
       requesterDisplayKey: requesterKey,
@@ -311,9 +316,10 @@ it.each([
   "admitted",
   "failed kill",
   "requester reset",
-  "requester replacement",
+  "requester replacement before acceptance",
+  "requester replacement after acceptance",
 ] as const)(
-  "settles a yielded requester's child after %s cancellation without reviving cancelled work",
+  "preserves a yielded requester's child completion across %s without reviving cancelled work",
   async (phase) => {
     const owner = "agent:main:main";
     const requesterKey = "agent:main:subagent:yielded-requester";
@@ -332,6 +338,8 @@ it.each([
       await registerSubagentRun({
         runId,
         childSessionKey: sessionKey,
+        childAgentId: "main",
+        sessionEntry: loadSessionEntry({ agentId: "main", storePath, sessionKey }),
         requesterSessionKey,
         requesterAgentId: "main",
         requesterTurnRunId: runId === "nested" ? "requester" : undefined,
@@ -371,8 +379,10 @@ it.each([
     const admitted = createDeferredCore<string>();
     const execute = createDeferredCore();
     const startedTurns: string[] = [];
+    const requesterReplaced = phase.startsWith("requester replacement");
+    const accepted = phase !== "requester replacement before acceptance";
     const waitBeforeExecution =
-      phase === "admitted" || phase === "requester reset" || phase === "requester replacement";
+      phase === "admitted" || phase === "requester reset" || requesterReplaced;
     type Dispatch = SubagentAnnounceDeliveryTestDeps["dispatchGatewayMethodInProcess"];
     const completion = { dispatch: dispatchGatewayMethodInProcess };
     vi.spyOn(completion, "dispatch").mockResolvedValue({
@@ -401,6 +411,9 @@ it.each([
       });
       expect(adopted?.generation).toBeGreaterThan(originalRequester.generation ?? 0);
       expect(subagentRuns.has(originalRequester.runId)).toBe(false);
+      if (accepted) {
+        options?.onAccepted?.({ status: "accepted", runId });
+      }
       admitted.resolve(runId);
       if (waitBeforeExecution) {
         await execute.promise;
@@ -437,10 +450,12 @@ it.each([
         lifecycleRevision: "replacement-incarnation",
       }));
     }
-    if (phase === "requester replacement") {
+    if (requesterReplaced) {
       await registerSubagentRun({
         runId: "replacement",
         childSessionKey: requesterKey,
+        childAgentId: "main",
+        sessionEntry: loadSessionEntry({ agentId: "main", storePath, sessionKey: requesterKey }),
         requesterSessionKey: owner,
         requesterAgentId: "main",
         requesterDisplayKey: owner,
@@ -463,7 +478,7 @@ it.each([
         await registryTesting.sweepOnceForTests();
       }
       await fixture.settle();
-      if (phase === "failed kill") {
+      if (phase === "failed kill" || phase === "requester replacement after acceptance") {
         expect(startedTurns).toEqual([requesterKey]);
       } else {
         expect(startedTurns).toEqual([]);
@@ -496,7 +511,13 @@ it.each([
           expect(resolveSubagentSessionStatus(subagentRuns.get("nested"))).toBe("killed");
         }
       }
-      expect(subagentRuns.get("nested")?.requesterSettleWake).toBeUndefined();
+      if (phase === "requester replacement before acceptance") {
+        expect(subagentRuns.get("nested")?.requesterSettleWake).toMatchObject({
+          status: "pending",
+        });
+      } else {
+        expect(subagentRuns.get("nested")?.requesterSettleWake).toBeUndefined();
+      }
       if (completedNestedOutcome) {
         expect(subagentRuns.get("nested")?.execution.outcome).toEqual(completedNestedOutcome);
       }

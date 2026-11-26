@@ -1,7 +1,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createDeferred } from "../../../test/helpers/promise.js";
+import { awaitGateBeforeSettlement, createDeferred } from "../../../test/helpers/promise.js";
 import { onTrustedMessageAuditEventForTest } from "../../audit/message-audit-events.test-support.js";
 import type { ReplyPayload } from "../../auto-reply/types.js";
 import * as sessionAccessor from "../../config/sessions/session-accessor.js";
@@ -13,7 +13,7 @@ import {
 import { updateDeliveryQueueEntryInDatabase } from "../delivery-queue-sqlite.kernel.js";
 import { resolveDeliveryQueueStateEnv } from "../delivery-queue-state-context.js";
 import { PlatformMessageNotDispatchedError } from "./deliver-types.js";
-import { failDurableDelivery } from "./delivery-completion.js";
+import * as deliveryCompletionRuntime from "./delivery-completion.js";
 import * as mediaSpool from "./delivery-queue-media-spool.js";
 import { OUTBOUND_DELIVERY_QUEUE_NAME } from "./delivery-queue-media-staging.js";
 import { renewDeliveryPlatformSendLease } from "./delivery-queue-platform-lease.js";
@@ -27,6 +27,11 @@ import {
   readQueuedEntry,
 } from "./delivery-queue.test-helpers.js";
 
+const sendRecoveryNotice = vi.hoisted(() => vi.fn());
+vi.mock("../../gateway/server-recovery-runtime-context.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../gateway/server-recovery-runtime-context.js")>()),
+  getGatewayRecoveryRuntime: () => ({ sendRecoveryNotice }),
+}));
 const resolveAdapter = vi.hoisted(() => vi.fn());
 vi.mock("./channel-resolution.js", () => ({
   resolveOutboundChannelMessageAdapter: resolveAdapter,
@@ -37,9 +42,11 @@ describe("exhausted delivery producer recovery", () => {
 
   beforeEach(() => {
     resolveAdapter.mockReset();
+    sendRecoveryNotice.mockReset().mockResolvedValue({ suppressed: false });
   });
   afterEach(() => {
     vi.restoreAllMocks();
+    vi.unstubAllEnvs();
     closeOpenClawAgentDatabasesForTest();
   });
 
@@ -203,6 +210,38 @@ describe("exhausted delivery producer recovery", () => {
     return completion;
   }
 
+  it("delivers uncertainty notice when exhausted final recovery stops without replay", async () => {
+    vi.stubEnv("OPENCLAW_STATE_DIR", tmpDir());
+    const id = "notice-after-exhaustion";
+    const completion = await preparePendingFinal(id);
+    const scope = { ...completion, env: resolveDeliveryQueueStateEnv(tmpDir()) };
+    const entry = sessionAccessor.loadSessionEntry(scope)!;
+    await sessionAccessor.replaceSessionEntry(scope, {
+      ...entry,
+      delivery: {
+        kind: "external",
+        route: { channel: "directchat", accountId: "default" },
+        context: { channel: "directchat", to: "recipient" },
+        origin: {},
+      },
+    });
+    await recover("startup");
+    expect(sendRecoveryNotice).toHaveBeenCalledExactlyOnceWith({
+      channel: "directchat",
+      to: "recipient",
+      accountId: undefined,
+      threadId: undefined,
+      text: expect.stringContaining("I couldn’t confirm whether my previous reply"),
+      idempotencyKey: "main-session-restart-recovery:pending-final:pending-final-intent",
+    });
+    expect(sessionAccessor.loadSessionEntry(scope)?.pendingDeliveryNotice?.state).toBe(
+      "acknowledged",
+    );
+    expect(readQueuedEntry(tmpDir(), id)).not.toHaveProperty("deliveryCompletion");
+    await recover("recurring");
+    expect(sendRecoveryNotice).toHaveBeenCalledTimes(1);
+  });
+
   it("settles a producer-claimed entry whose durable completion has gone stale", async () => {
     const id = "stale-producer-claimed";
     const completion = await prepareSession(id, true);
@@ -239,7 +278,7 @@ describe("exhausted delivery producer recovery", () => {
           status: "suppressed",
           reason: "no_visible_payload",
         });
-        vi.spyOn(sessionAccessor, "patchSessionEntryCore").mockRejectedValueOnce(
+        vi.spyOn(deliveryCompletionRuntime, "settleDurableDelivery").mockRejectedValueOnce(
           new Error("synthetic rejection projection failure"),
         );
         throw new PlatformMessageNotDispatchedError("synthetic permanent rejection", {
@@ -266,6 +305,7 @@ describe("exhausted delivery producer recovery", () => {
         },
       });
       vi.restoreAllMocks();
+      vi.unstubAllEnvs();
       closeOpenClawStateDatabaseForTest();
       closeOpenClawAgentDatabasesForTest();
       await recoverPendingDeliveries(options);
@@ -327,7 +367,11 @@ describe("exhausted delivery producer recovery", () => {
     if (!staged) {
       throw new Error("Expected settlement owner");
     }
-    await failDurableDelivery(completion, tmpDir());
+    await deliveryCompletionRuntime.settleDurableDelivery(
+      completion,
+      { platformSendStarted: true },
+      tmpDir(),
+    );
     expect(await queueStorage.finalizeDeliveryFailureSettlement(staged, tmpDir())).toBe(true);
     expect(
       await queueStorage.stageDeliveryFailureSettlement(staged, staged.settlement!, tmpDir()),
@@ -339,12 +383,14 @@ describe("exhausted delivery producer recovery", () => {
     await preparePendingFinal(id);
     const entered = createDeferred();
     const release = createDeferred();
-    const update = sessionAccessor.patchSessionEntryCore;
-    vi.spyOn(sessionAccessor, "patchSessionEntryCore").mockImplementationOnce(async (...args) => {
-      entered.resolve();
-      await release.promise;
-      return update(...args);
-    });
+    const settle = deliveryCompletionRuntime.settleDurableDelivery;
+    vi.spyOn(deliveryCompletionRuntime, "settleDurableDelivery").mockImplementationOnce(
+      async (...args) => {
+        entered.resolve();
+        await release.promise;
+        return settle(...args);
+      },
+    );
     const audits: string[] = [];
     const unsubscribe = onTrustedMessageAuditEventForTest((event) => {
       if (event.action === "message.outbound.finished") {
@@ -353,7 +399,11 @@ describe("exhausted delivery producer recovery", () => {
     });
     const startup = recover("startup");
     try {
-      await entered.promise;
+      await awaitGateBeforeSettlement(
+        entered.promise,
+        startup,
+        "Recovery finished before entering durable settlement",
+      );
       await recover("recurring");
       expect(audits).toEqual([]);
     } finally {
@@ -376,7 +426,7 @@ describe("exhausted delivery producer recovery", () => {
     await fs.writeFile(artifact, "audio-bytes");
     const completion = await preparePendingFinal(id, [{ text: "reply", mediaUrl: artifact }]);
     const fault = vi
-      .spyOn(sessionAccessor, "patchSessionEntryCore")
+      .spyOn(deliveryCompletionRuntime, "settleDurableDelivery")
       .mockRejectedValueOnce(new Error("synthetic owner fault"));
     await recover("startup");
     expect(await queueStorage.findDeliveryIntentOwner(id, tmpDir())).toMatchObject({

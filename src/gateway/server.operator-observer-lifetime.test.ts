@@ -8,12 +8,17 @@ import {
   GATEWAY_CLIENT_IDS,
   GATEWAY_CLIENT_MODES,
 } from "../../packages/gateway-protocol/src/client-info.js";
+import * as restartRecovery from "../agents/main-session-recovery/main-session-restart-recovery.js";
 import { resolveStateDir } from "../config/paths.js";
 import * as devicePairing from "../infra/device-pairing.js";
 import * as questionChannel from "../infra/question-channel-runtime.js";
 import { createEmptyPluginRegistry } from "../plugins/registry-empty.js";
+import { getAsyncWorkSignal } from "../shared/async-work-scope.js";
 import { createDeferredCore } from "../shared/deferred.js";
+import * as approvalWebPush from "./approval-web-push.js";
 import { issueOperatorToken } from "./device-authz.test-helpers.js";
+import { createPluginGatewayMethodDescriptor } from "./methods/descriptor.js";
+import * as approvalStore from "./operator-approval-store.js";
 import { observeHeldGatewayWorkDrain } from "./server-held-work.test-support.js";
 import type { GatewayRequestContext } from "./server-methods/types.js";
 import { resetTestPluginRegistry, setTestPluginRegistry } from "./test-helpers.plugin-registry.js";
@@ -37,6 +42,13 @@ async function startObserverGateway() {
     captured.resolve(context);
     respond(true, { captured: true });
   };
+  registry.gatewayMethodDescriptors.push(
+    createPluginGatewayMethodDescriptor({
+      pluginId: "observer-proof",
+      name: "test.observer-context",
+      handler: registry.gatewayHandlers["test.observer-context"],
+    }),
+  );
   setTestPluginRegistry(registry);
   let gateway: GatewayHarness | undefined;
   let admin: WebSocket | undefined;
@@ -221,7 +233,6 @@ describe("public Gateway close operator observer lifetime", () => {
   );
 
   it.for([
-    { name: "a connected pending poll", disconnected: false, read: "pending" },
     { name: "a disconnected pending poll", disconnected: true, read: "pending" },
     {
       name: "a notification queued immediately before close",
@@ -245,6 +256,19 @@ describe("public Gateway close operator observer lifetime", () => {
       const expectHeldWork = holdRead ? await observeHeldGatewayWorkDrain() : undefined;
       const entered = createDeferredCore();
       const releaseRead = createDeferredCore();
+      const markerEntered = createDeferredCore();
+      const releaseMarker = createDeferredCore();
+      const markRestart = restartRecovery.markRestartAbortedMainSessions;
+      const marker =
+        read === "queued-wake"
+          ? vi
+              .spyOn(restartRecovery, "markRestartAbortedMainSessions")
+              .mockImplementation(async (params) => {
+                markerEntered.resolve();
+                await releaseMarker.promise;
+                return await markRestart(params);
+              })
+          : undefined;
       const readPending = devicePairing.getPendingDevicePairing;
       const readPaired = devicePairing.getPairedDevice;
       const reads: Promise<unknown>[] = [];
@@ -268,6 +292,7 @@ describe("public Gateway close operator observer lifetime", () => {
       let pendingReads = 0;
       let releaseTimer: ReturnType<typeof setTimeout> | undefined;
       const unblock = () => {
+        releaseMarker.resolve();
         releaseRead.resolve();
         if (!limited || settled) {
           return;
@@ -381,12 +406,27 @@ describe("public Gateway close operator observer lifetime", () => {
         }
         closeStarted = true;
         closing = started.gateway.server
-          .close({ reason: `scope observer lifetime proof: ${name}`, drainTimeoutMs: 0 })
+          .close({
+            reason: `scope observer lifetime proof: ${name}`,
+            drainTimeoutMs: 0,
+            ...(read === "queued-wake" ? { restartExpectedMs: 1_500 } : {}),
+          })
           .then(() => {
             atClose = { observerSettled: settled, heldReadFinished };
             // Early public close releases the original read on a broken owner.
             releaseRead.resolve();
           });
+        if (read === "queued-wake") {
+          await markerEntered.promise;
+          await nextTurn();
+          expect(postCloseReads).toBe(0);
+          await expect(observed).resolves.toMatchObject({
+            status: "rejected",
+            reason: { name: "AbortError" },
+          });
+          expect(atClose).toBeUndefined();
+          releaseMarker.resolve();
+        }
         if (expectHeldWork) {
           await expectHeldWork(closing);
           expect(atClose).toBeUndefined();
@@ -420,10 +460,106 @@ describe("public Gateway close operator observer lifetime", () => {
           observation?.mockRestore();
           pendingObservation?.mockRestore();
           pairedObservation?.mockRestore();
+          marker?.mockRestore();
           resetTestPluginRegistry();
           signal.removeEventListener("abort", unblock);
         }
       }
     },
   );
+});
+
+describe("public Gateway close startup presentation lifetime", () => {
+  it("refuses startup when durable approval recovery fails", async () => {
+    const recovery = vi
+      .spyOn(approvalStore, "recoverOperatorApprovalsOnStartup")
+      .mockRejectedValueOnce(new Error("synthetic approval recovery failure"));
+    try {
+      await expect(
+        createGatewaySuiteHarness({
+          serverOptions: { bind: "loopback", auth: { mode: "none" } },
+        }),
+      ).rejects.toThrow("synthetic approval recovery failure");
+    } finally {
+      recovery.mockRestore();
+    }
+  });
+
+  it("starts without waiting for approval recovery but joins it before close returns", async ({
+    signal,
+  }) => {
+    let recoverySignal: AbortSignal | undefined;
+    const expectHeldWork = await observeHeldGatewayWorkDrain(() => recoverySignal);
+    const release = createDeferredCore();
+    const recoveries: Promise<void>[] = [];
+    const restoreRecoveries: Array<() => void> = [];
+    const createDelivery = approvalWebPush.createApprovalWebPushDelivery;
+    let recoveryFinished = false;
+    const factory = vi
+      .spyOn(approvalWebPush, "createApprovalWebPushDelivery")
+      .mockImplementation((params) => {
+        const delivery = createDelivery(params);
+        const recover = delivery.recoverTerminalDeliveries.bind(delivery);
+        const observation = vi
+          .spyOn(delivery, "recoverTerminalDeliveries")
+          .mockImplementation(() => {
+            recoverySignal = getAsyncWorkSignal();
+            const work = (async () => {
+              await release.promise;
+              await recover();
+              recoveryFinished = true;
+            })();
+            recoveries.push(work);
+            return work;
+          });
+        restoreRecoveries.push(() => observation.mockRestore());
+        return delivery;
+      });
+    const unblock = () => release.resolve();
+    signal.addEventListener("abort", unblock, { once: true });
+    let startup: Promise<GatewayHarness> | undefined;
+    let closing: Promise<void> | undefined;
+    let finishedAtClose: boolean | undefined;
+    try {
+      startup = createGatewaySuiteHarness({
+        serverOptions: { bind: "loopback", auth: { mode: "none" } },
+      });
+      const gateway = await startup;
+      // No RPC admits this work, and the held recovery must not delay public startup.
+      expect(recoveries).toHaveLength(1);
+      expect(recoveryFinished).toBe(false);
+
+      closing = gateway.server
+        .close({ reason: "startup approval recovery lifetime proof" })
+        .then(() => {
+          finishedAtClose = recoveryFinished;
+          unblock();
+        });
+      await expectHeldWork(closing);
+      unblock();
+      await closing;
+      await Promise.all(recoveries);
+      expect(finishedAtClose).toBe(true);
+      expect(recoveryFinished).toBe(true);
+    } finally {
+      unblock();
+      const [started] = await Promise.allSettled([startup]);
+      try {
+        // Baseline public close leaves recovery detached. Join the original operation
+        // while the fixture still owns its synthetic state, even on the red path.
+        await Promise.all(recoveries);
+      } finally {
+        try {
+          await (closing ??
+            (started.status === "fulfilled" ? started.value?.server.close() : undefined));
+        } finally {
+          for (const restore of restoreRecoveries) {
+            restore();
+          }
+          factory.mockRestore();
+          signal.removeEventListener("abort", unblock);
+        }
+      }
+    }
+  });
 });

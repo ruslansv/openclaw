@@ -33,6 +33,7 @@ export type QaMockProviderFailure = {
   code?: string;
   message: string;
   retryAfterSeconds?: number;
+  retryAfterMs?: number;
   presentation?: "anthropic-thinking";
 };
 
@@ -173,7 +174,6 @@ export type MockOpenAiRequestSnapshot = QaMockRequestSnapshot & {
 
 export type MockOpenAiRequestSnapshotInput = Omit<MockOpenAiRequestSnapshot, "cursor">;
 
-// Anthropic wire fields used by the shared Responses scenario dispatcher.
 export type AnthropicMessageContentBlock =
   | { type: "text"; text: string }
   | {
@@ -229,7 +229,6 @@ export const QA_FINAL_ONLY_MARKER_STREAMING_PROMPT_RE = /final-only marker strea
 export const QA_BLOCK_STREAMING_PROMPT_RE = /block streaming qa check/i;
 export const QA_TOOL_PROGRESS_PROMPT_RE = /tool progress( error)? qa check/i;
 export const QA_TOOL_LOOP_GLOBAL_BREAKER_PROMPT_RE = /global tool loop breaker qa check/i;
-export const QA_PROVIDER_HTTP_503_AFTER_TOOL_PROMPT_RE = /provider http 503 after tool qa check/i;
 export const QA_GROUP_VISIBLE_REPLY_TOOL_PROMPT_RE = /qa group visible reply tool check/i;
 export const QA_GROUP_PROGRESS_THEN_EMPTY_PROMPT_RE = /qa group progress then empty check/i;
 export const QA_MSTEAMS_THREAD_DEDUPE_PROMPT_RE = /qa msteams thread message-tool final dedupe/i;
@@ -344,7 +343,7 @@ export const QA_NATIVE_STOP_DELAY_MS = 180_000;
 export const QA_IMAGE_GENERATION_PROMPT_RE =
   /image generation check|capability flip image check|\/tool\s+image_generate/i;
 export const QA_REASONING_ONLY_RETRY_NEEDLE =
-  "recorded reasoning but did not produce a user-visible answer";
+  "Continue from the current conversation and answer the user's request now";
 export const QA_EMPTY_RESPONSE_RETRY_NEEDLE =
   "The previous attempt did not produce a user-visible answer.";
 export const QA_SETTLED_TOOL_TERMINAL_CONTINUATION_NEEDLE =
@@ -357,7 +356,9 @@ export const QA_TOOL_SEARCH_PROMPT_RE = /tool search qa check/i;
 export const QA_TOOL_SEARCH_FAILURE_PROMPT_RE = /tool search qa failure/i;
 export const QA_MCP_CODE_MODE_PROMPT_RE = /mcp code mode qa check/i;
 export const QA_RESTART_CODE_MODE_WAIT_PROMPT_RE = /code mode restart wait qa check/i;
-export const QA_RESTART_RECOVERY_PROMPT_RE = /previous turn was interrupted by a gateway restart/i;
+// Matches RESTART_RECOVERY_INTERRUPTION_NOTE openings, current and pre-harness-remediation.
+export const QA_RESTART_RECOVERY_PROMPT_RE =
+  /previous turn was interrupted (?:by a gateway restart|while OpenClaw was waiting on tool\/model work)/i;
 export const QA_KILL_RESTART_PROMPT_RE = /\bKILL-RESTART-PROMPT\b/u;
 export const QA_KILL_RESTART_RECOVERED_MARKER = "KILL-RESTART-RECOVERED-OK";
 const QA_AUDIO_TRANSCRIPTION_TEXT =
@@ -380,6 +381,7 @@ export type MockScenarioState = {
   repeatedRequestRecoveryAttempts: number;
   stalledTurnRecoveryAttempts: number;
   toolLoopReadAttempts: number;
+  rateLimitAfterToolInjected: boolean;
 };
 
 export function sourceDiscoveryReadPathForProvider(providerVariant: MockProviderVariant) {
@@ -493,11 +495,7 @@ export type AnthropicStreamEvent = Record<string, unknown> & {
 };
 
 export function countApproxTokens(text: string) {
-  const trimmed = text.trim();
-  if (!trimmed) {
-    return 0;
-  }
-  return Math.max(1, Math.ceil(trimmed.length / 4));
+  return Math.ceil(text.trim().length / 4);
 }
 
 export function extractEmbeddingInputTexts(input: unknown): string[] {

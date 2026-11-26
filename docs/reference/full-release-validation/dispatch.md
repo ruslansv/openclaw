@@ -53,7 +53,7 @@ This example selects normal final-release publication. Select `npmDistTag=beta`
 for a beta, or `route=prepared` when the intended consumer is the prepared release
 button. Core publication requires `all-publishable` plugins. Plugin-only normal
 publication can set `publishOpenclawNpm=false`, `pluginPublishScope=selected`,
-and explicit canonical package names in `plugins`.
+and explicit official package names in `plugins`.
 
 Every fresh run requires an explicit `validation_purpose`. `publish` verifies
 complete committed source metadata before projecting the requested publication
@@ -97,6 +97,11 @@ never replaces Q or selects its tests. A product or qualification repair creates
 a new C/Q. Explicit trusted-main or protected-tooling routes remain available
 for diagnostics, main qualification, and postpublish confidence, not fresh
 candidate-owned publication evidence.
+
+For the same candidate and exact effective inputs, a new parent can reuse
+[authenticated sealed child evidence](/reference/full-release-validation/stages)
+from another qualification SHA. To qualify execution of a new harness itself,
+set `reuse_evidence=false`. This does not change publish-admission requirements.
 
 ## Exact frozen-target test omissions
 
@@ -241,9 +246,9 @@ authenticate its bytes against that original upload and digest, and re-upload
 the unchanged plan and admission for the current attempt. GitHub removes prior
 parent artifacts on a full rerun, so retain the cache and original job logs.
 If the cache is unavailable, an accessible plan artifact can supply the same
-authenticated bytes. Missing or invalid evidence fails closed; retries never
+authenticated bytes. Missing or invalid evidence blocks release approval; retries never
 rebuild the plan, recollect registry observations, or redispatch tests.
-Release Decision also repeats canonical reuse-chain validation before a reused
+Release Decision also repeats the shared reuse-chain validation before a reused
 run can pass. The sealed target SHA, evidence SHA, policy, changed-path set,
 selected run, root run, source manifest, trusted tooling identity, and child
 tuple must all still match.

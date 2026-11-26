@@ -93,6 +93,7 @@ const OpenAICompletionsCompatSchema = Type.Object({
 const OpenAIResponsesCompatSchema = Type.Object({
   supportsTemperature: Type.Optional(Type.Boolean()),
   supportsInstructions: Type.Optional(Type.Boolean()),
+  cachesInstructions: Type.Optional(Type.Boolean()),
   sendSessionIdHeader: Type.Optional(Type.Boolean()),
   supportsLongCacheRetention: Type.Optional(Type.Boolean()),
 });
@@ -170,6 +171,25 @@ const ModelsConfigSchema = Type.Object({
 export const validateModelsConfig = Compile(ModelsConfigSchema);
 
 export type ModelsConfig = Static<typeof ModelsConfigSchema>;
+
+/** Omit malformed pricing, retaining the rows for semantic validation before exclusion. */
+export function omitInvalidModelCosts(value: unknown): Set<unknown> {
+  const paths = new Set<string>();
+  for (const error of validateModelsConfig.Errors(value)) {
+    const match = /^(\/providers\/[^/]+\/models\/\d+)\/cost(?:\/|$)/.exec(error.instancePath);
+    if (!match?.[1]) {
+      return new Set();
+    }
+    paths.add(match[1]);
+  }
+  const models = new Set<unknown>();
+  for (const modelPath of paths) {
+    models.add(Pointer.Get(value, modelPath));
+    Pointer.Delete(value, `${modelPath}/cost`);
+  }
+  return models;
+}
+
 export function formatValidationPath(error: TLocalizedValidationError): string {
   const path = Pointer.Indices(error.instancePath).join(".").replace(/\//g, ".");
   if (error.keyword === "required") {

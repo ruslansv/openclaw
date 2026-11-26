@@ -1,18 +1,28 @@
 import { DatabaseSync, type StatementSync } from "node:sqlite";
 import { expect, it, vi } from "vitest";
-import { isSessionNodePayloadSelect } from "../../test/helpers/sqlite-statement-execution-counter.js";
+import {
+  isSessionNodePayloadSelect,
+  observeSqliteReadSql,
+} from "../../test/helpers/sqlite-statement-execution-counter.js";
 import {
   appendTranscriptMessage,
   readLatestSessionTranscriptMessageEvent,
   replaceSessionEntry,
-  replaceTranscriptEvents,
   waitForSessionTranscriptProjection,
 } from "../config/sessions/session-accessor.js";
 import { readActiveTranscriptEntryAnchor } from "../config/sessions/session-accessor.sqlite-transcript-anchor.js";
-import { setCanonicalSqliteSessionMainKey } from "../config/sessions/session-canonical-key.js";
+import { replaceTranscriptEvents } from "../config/sessions/session-accessor.sqlite-transcript-write.test-support.js";
+import { captureDurableSessionActor } from "../config/sessions/session-actor-durable.js";
+import { readSessionActorProjectionReceipt } from "../config/sessions/session-actor-replica.js";
+import {
+  markCanonicalSessionValidationPending,
+  setCanonicalSqliteSessionMainKey,
+} from "../config/sessions/session-canonical-key.js";
+import { withSessionTranscriptProjectionReceipt } from "../config/sessions/session-transcript-projection-facts-scope.js";
 import { runWithSessionTranscriptReadFence } from "../config/sessions/session-transcript-read-fence.js";
 import { clearNodeSqliteKyselyCacheForDatabase } from "../infra/kysely-sync.js";
 import { runSqliteImmediateTransactionSync } from "../infra/sqlite-transaction.js";
+import { readOpenClawAgentDatabaseIdentity } from "../state/openclaw-agent-db-identity.js";
 import {
   OpenClawAgentDatabaseReadOnlyScope,
   withScopedOpenClawAgentDatabaseReadOnly,
@@ -66,6 +76,72 @@ async function withHistory(
     });
   });
 }
+
+it("reuses complete accounting facts and reloads them after a transcript write", async () => {
+  await withHistory(async ({ target, database }) => {
+    const identity = readOpenClawAgentDatabaseIdentity(database);
+    if (typeof identity.identity !== "string") {
+      throw new Error("Accounting receipt proof requires a physical database");
+    }
+    const actorTarget = {
+      sessionKey: target.transcript.sessionKey,
+      database: {
+        kind: "file" as const,
+        physicalIdentity: identity.identity,
+        birthtime: identity.birthtime,
+        nativeLocation: database.path,
+      },
+    };
+    const authority = { assertCurrent() {}, assertReadable() {}, authorize() {} };
+    const actor = captureDurableSessionActor({
+      database: target.database,
+      target: actorTarget,
+      lifetime: authority,
+    });
+    const owner = new OpenClawAgentDatabaseReadOnlyScope();
+    const reader = createReadonlySessionHistoryReader(target);
+    const options = { includeByteSize: true, includeUsage: false };
+    const read = () => owner.run(target.database, () => reader.readTranscriptAccounting(options));
+    try {
+      const before = read();
+      await actor.read(authority);
+      const receipt = readSessionActorProjectionReceipt({
+        path: database.path,
+        sessionKey: actorTarget.sessionKey,
+        sessionId: target.transcript.sessionId,
+      });
+      expect(receipt).toBeDefined();
+      const observed = observeSqliteReadSql(Object.getPrototypeOf(database.db.prepare("SELECT 1")));
+      const redundant = () =>
+        observed.queries.filter(
+          (sql) =>
+            sql.includes('from "session_nodes"') ||
+            sql.includes('from "session_participants"') ||
+            sql.includes('"reset_active_position"'),
+        );
+      try {
+        expect(withSessionTranscriptProjectionReceipt(receipt, read)).toEqual(before);
+        expect(redundant()).toEqual([]);
+        await appendTranscriptMessage(target.transcript, {
+          eventId: "accounting-next",
+          parentId: "requested-message",
+          message: { role: "user", content: "Updated accounting" },
+        });
+        await waitForSessionTranscriptProjection(target.transcript);
+        observed.queries.length = 0;
+        expect(withSessionTranscriptProjectionReceipt(receipt, read).eventCount).toBe(
+          before.eventCount! + 1,
+        );
+        expect(redundant().length).toBeGreaterThan(0);
+      } finally {
+        observed.restore();
+      }
+    } finally {
+      await actor.release();
+      owner.close();
+    }
+  });
+});
 
 it("reuses artifact summaries without payload reads and invalidates after transcript writes", async () => {
   await withHistory(async ({ target, database }) => {
@@ -178,11 +254,25 @@ it.each(["cold", "warm", "policy", "receipt"] as const)(
           reader.readRecentSessionMessagesWithStatsAsync(target.transcript, { maxMessages: 10 }),
         );
       const external = new DatabaseSync(target.database.path);
+      const selectedConnections: DatabaseSync[] = [];
       try {
-        if (admission !== "cold") {
+        if (admission === "cold") {
+          // The host fixture writer can already have published canonical admission.
+          markCanonicalSessionValidationPending(database);
+        } else {
           expect((await read()).messages.map(readChatHistoryMessageId)).toEqual([
             "requested-message",
           ]);
+          // The race must reach SQLite while canonical admission stays warm.
+          const missingEntryReader = createReadonlySessionHistoryReader({
+            ...target,
+            entryValidationKey: "agent:main:missing-row",
+          });
+          await scope.run(target.database, () =>
+            missingEntryReader.readRecentSessionMessagesWithStatsAsync(target.transcript, {
+              maxMessages: 10,
+            }),
+          );
         }
         if (admission === "policy") {
           setCanonicalSqliteSessionMainKey(database, "custom");
@@ -190,16 +280,24 @@ it.each(["cold", "warm", "policy", "receipt"] as const)(
           invalidateOpenClawAgentDatabaseValidation(database.path);
         }
         clearNodeSqliteKyselyCacheForDatabase(connection);
-        const prepare = connection.prepare.bind(connection);
+        // oxlint-disable-next-line typescript/unbound-method -- Forward with the actual native reader.
+        const prepare = DatabaseSync.prototype.prepare;
         let selectedInTransaction: boolean | undefined;
-        const prepareSpy = vi.spyOn(connection, "prepare").mockImplementation((sql) => {
-          const statement = prepare(sql);
+        const prepareSpy = vi.spyOn(DatabaseSync.prototype, "prepare").mockImplementation(function (
+          this: DatabaseSync,
+          sql,
+        ) {
+          const statement = prepare.call(this, sql);
           if (
             selectedInTransaction === undefined &&
+            this !== external &&
+            this !== database.db &&
+            this.location() === target.database.path &&
             isSessionNodePayloadSelect(sql) &&
             / from "session_nodes" where "session_key" = /i.test(sql)
           ) {
-            selectedInTransaction = connection.isTransaction;
+            selectedConnections.push(this);
+            selectedInTransaction = this.isTransaction;
             // Commit after admission but before the exact row read. The same snapshot
             // must protect both row validation and the history payload returned to callers.
             runSqliteImmediateTransactionSync(external, () => {
@@ -234,9 +332,10 @@ it.each(["cold", "warm", "policy", "receipt"] as const)(
             expect(page.messages[0]).toMatchObject({ content: "Requested history" });
           }
           expect(selectedInTransaction).toBe(admission !== "warm");
-          expect(connection.isTransaction).toBe(false);
+          const selectedConnection = selectedConnections[0]!;
+          expect(selectedConnection.isTransaction).toBe(false);
           await expect(read()).rejects.toThrow("openclaw doctor --fix");
-          expect(connection.isOpen).toBe(true);
+          expect(selectedConnection.isOpen).toBe(true);
         } finally {
           prepareSpy.mockRestore();
         }
@@ -244,6 +343,7 @@ it.each(["cold", "warm", "policy", "receipt"] as const)(
         external.close();
         scope.close();
       }
+      expect(selectedConnections[0]?.isOpen).toBe(false);
       expect(connection.isOpen).toBe(false);
     });
   },
@@ -327,7 +427,7 @@ it.each(["missing", "successor", "retained"] as const)(
   },
 );
 
-it("keeps canonical key validation on each admitted reader handle", async () => {
+it("revalidates canonical keys when repair publishes pending rows", async () => {
   await withHistory(async ({ target, database }) => {
     const reader = createReadonlySessionHistoryReader(target);
     const firstScope = new OpenClawAgentDatabaseReadOnlyScope();
@@ -346,6 +446,7 @@ it("keeps canonical key validation on each admitted reader handle", async () => 
     database.db
       .prepare("UPDATE session_nodes SET entry_valid = 1 WHERE session_key = ?")
       .run("Agent:main:readonly-history");
+    markCanonicalSessionValidationPending(database, ["Agent:main:readonly-history"]);
     await expect(
       reader.readRecentSessionMessagesWithStatsAsync(target.transcript, { maxMessages: 10 }),
     ).rejects.toThrow("openclaw doctor --fix");

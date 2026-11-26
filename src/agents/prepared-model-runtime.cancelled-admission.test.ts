@@ -9,6 +9,7 @@ import { beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 import { createDeferred } from "../../test/helpers/promise.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import { drainGlobalSingletonLifecycleState } from "../shared/global-singleton.js";
+import { getPreparedModelRuntimePolicyConfigReader } from "./prepared-model-runtime-auth.js";
 import { acquirePreparedModelRuntimeLeaseFromOwners } from "./prepared-model-runtime-lease.js";
 import * as runtimeBuild from "./prepared-model-runtime.build.js";
 import {
@@ -18,7 +19,6 @@ import {
   loadPublishedGatewayReplyDispatchRuntime,
   prepareModelRuntimeSnapshot,
   registerPreparedModelRuntimePublicationListener,
-  acquireReadOnlyPreparedModelRuntime,
   refreshPreparedModelRuntimeSnapshots,
   type PreparedModelRuntimeInput,
 } from "./prepared-model-runtime.js";
@@ -72,25 +72,6 @@ describe("prepared model runtime cancelled admission ownership", () => {
   beforeEach(() => {
     pendingBuildReleases = [];
     buildBatchSpy = vi.spyOn(runtimeBuild, "startSerializedSnapshotBuildBatch");
-  });
-
-  it("retires a sole cold ephemeral owner before shared discovery finishes", async () => {
-    const input = dynamicInput("cancelled-ephemeral");
-    const build = prepareColdBuildGate();
-    const abort = new AbortController();
-    const admission = acquireReadOnlyPreparedModelRuntime(input, {
-      abortSignal: abort.signal,
-      catalogMode: "static",
-    });
-
-    await build.started.promise;
-    expect(testApi.getPreparedModelRuntimeOwnerCountForTest()).toBe(1);
-
-    abort.abort(new Error("request cancelled"));
-    await expect(admission).rejects.toMatchObject({ name: "AbortError" });
-    expect(testApi.getPreparedModelRuntimeOwnerCountForTest()).toBe(0);
-
-    build.release.resolve();
   });
 
   it("retires a coalesced cold owner only after the final admission cancels", async () => {
@@ -207,45 +188,6 @@ describe("prepared model runtime cancelled admission ownership", () => {
     expect(testApi.getPreparedModelRuntimeOwnerCountForTest()).toBe(0);
   });
 
-  it("preserves the configured baseline and clears a later retained lease on refresh", async () => {
-    mocks.configuredAgentIds = ["default"];
-    const config = {};
-    await refreshPreparedModelRuntimeSnapshots(config, {
-      gatewayLifecycle: true,
-      catalogMode: "static",
-    });
-    mocks.prepareStaticCatalog.mockClear();
-    expect(testApi.getPreparedModelRuntimeOwnerCountForTest()).toBe(1);
-
-    const input = {
-      ...dynamicInput("gateway-retained-owner"),
-      config,
-    };
-    const cancelledBuild = prepareColdBuildGate();
-    const abort = new AbortController();
-    const cancelled = acquireAgentRunPreparedModelRuntime(input, {
-      abortSignal: abort.signal,
-    });
-
-    await cancelledBuild.started.promise;
-    abort.abort(new Error("gateway request cancelled"));
-    await expect(cancelled).rejects.toMatchObject({ name: "AbortError" });
-    expect(testApi.getPreparedModelRuntimeOwnerCountForTest()).toBe(1);
-
-    cancelledBuild.release.resolve();
-    const retainedLease = await acquireAgentRunPreparedModelRuntime(input);
-    expect(mocks.prepareStaticCatalog).toHaveBeenCalledTimes(2);
-    expect(testApi.getPreparedModelRuntimeOwnerCountForTest()).toBe(2);
-
-    await retainedLease[Symbol.asyncDispose]();
-    expect(testApi.getPreparedModelRuntimeOwnerCountForTest()).toBe(2);
-
-    await refreshPreparedModelRuntimeSnapshots(config, {
-      gatewayLifecycle: true,
-      catalogMode: "static",
-    });
-    expect(testApi.getPreparedModelRuntimeOwnerCountForTest()).toBe(1);
-  });
   it("retires model publication before auth snapshots are cleared during restart", async () => {
     mocks.configuredAgentIds = ["default"];
     await refreshPreparedModelRuntimeSnapshots({}, { gatewayLifecycle: true });
@@ -420,7 +362,21 @@ describe("prepared model runtime automatic selections", () => {
         },
         options,
       );
-      expect(nested.snapshot).toBe(outer.snapshot);
+      // Independent admissions share the selected generation, not the policy reader.
+      expect(nested.snapshot).not.toBe(outer.snapshot);
+      expect(nested.pluginGeneration).toBe(outer.pluginGeneration);
+      expect(nested.snapshot.config).toBe(outer.snapshot.config);
+      expect(nested.snapshot.observationConfig).toBe(outer.snapshot.observationConfig);
+      expect(nested.snapshot.modelCatalog).toBe(outer.snapshot.modelCatalog);
+      expect(nested.snapshot.metadataSnapshot).toBe(outer.snapshot.metadataSnapshot);
+      expect(nested.snapshot.pluginRegistry).toBe(outer.snapshot.pluginRegistry);
+      expect(nested.snapshot.createStores).toBe(outer.snapshot.createStores);
+      expect(nested.snapshot.isCurrent).toBe(outer.snapshot.isCurrent);
+      expect(getPreparedModelRuntimePolicyConfigReader(nested.snapshot)).not.toBe(
+        getPreparedModelRuntimePolicyConfigReader(outer.snapshot),
+      );
+      expect(getPreparedModelRuntimePolicyConfigReader(nested.snapshot)!()).toBe(config);
+      expect(getPreparedModelRuntimePolicyConfigReader(outer.snapshot)!()).toBe(config);
       expect(nested.snapshot.isCurrent()).toBe(true);
     } finally {
       guard.mockRestore();

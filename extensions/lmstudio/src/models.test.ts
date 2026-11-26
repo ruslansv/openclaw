@@ -1,8 +1,5 @@
 import { MAX_TIMER_TIMEOUT_MS } from "openclaw/plugin-sdk/number-runtime";
-import {
-  SELF_HOSTED_DEFAULT_CONTEXT_WINDOW,
-  SELF_HOSTED_DEFAULT_MAX_TOKENS,
-} from "openclaw/plugin-sdk/provider-setup";
+import { SELF_HOSTED_DEFAULT_CONTEXT_WINDOW } from "openclaw/plugin-sdk/provider-setup";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { cancelTrackedTextResponse } from "../../test-support/streaming-error-response.js";
 import { LMSTUDIO_DEFAULT_LOAD_CONTEXT_LENGTH } from "./defaults.js";
@@ -212,7 +209,7 @@ describe("lmstudio-models", () => {
       id: "bad-context",
       contextWindow: SELF_HOSTED_DEFAULT_CONTEXT_WINDOW,
       contextTokens: LMSTUDIO_DEFAULT_LOAD_CONTEXT_LENGTH,
-      maxTokens: SELF_HOSTED_DEFAULT_MAX_TOKENS,
+      maxTokens: 32_000,
       loaded: false,
     });
   });
@@ -248,7 +245,7 @@ describe("lmstudio-models", () => {
       id: "large-loaded-context",
       contextWindow: 262_144,
       contextTokens: 98_304,
-      maxTokens: SELF_HOSTED_DEFAULT_MAX_TOKENS,
+      maxTokens: 32_768,
       loaded: true,
     });
   });
@@ -355,7 +352,7 @@ describe("lmstudio-models", () => {
       },
       contextWindow: 262144,
       contextTokens: LMSTUDIO_DEFAULT_LOAD_CONTEXT_LENGTH,
-      maxTokens: SELF_HOSTED_DEFAULT_MAX_TOKENS,
+      maxTokens: 32_000,
     });
     expect(models[1]).toEqual({
       id: "deepseek-r1",
@@ -366,7 +363,8 @@ describe("lmstudio-models", () => {
       compat: { supportsUsageInStreaming: true },
       contextWindow: SELF_HOSTED_DEFAULT_CONTEXT_WINDOW,
       contextTokens: LMSTUDIO_DEFAULT_LOAD_CONTEXT_LENGTH,
-      maxTokens: SELF_HOSTED_DEFAULT_MAX_TOKENS,
+      // Half of the 64,000-token JIT load window stays available for the prompt.
+      maxTokens: 32_000,
     });
     expect(models[2]).toMatchObject({ id: "graded-reasoning", reasoning: true });
     expect(models[2]?.compat).toEqual({
@@ -378,6 +376,50 @@ describe("lmstudio-models", () => {
     expect(models[3]).toMatchObject({ id: "off-only-reasoning", reasoning: false });
     expect(models[3]?.compat).toEqual({ supportsUsageInStreaming: true });
   });
+
+  it.each([
+    { allowedOptions: ["off", "low", "medium"], expectedMax: "medium" },
+    { allowedOptions: ["medium", "off", "low"], expectedMax: "medium" },
+    { allowedOptions: ["low", "medium"], expectedMax: "medium" },
+    { allowedOptions: ["medium"], expectedMax: "medium" },
+    { allowedOptions: ["low"], expectedMax: "low" },
+    // Transport-vocabulary controls; these are synthetic discovery responses.
+    { allowedOptions: ["minimal"], expectedMax: "minimal" },
+    { allowedOptions: ["minimal", "low"], expectedMax: "low" },
+  ])(
+    "discovers the highest graded effort from $allowedOptions",
+    async ({ allowedOptions, expectedMax }) => {
+      const fetchMock = vi.fn(async () =>
+        Response.json({
+          models: [
+            {
+              type: "llm",
+              key: "synthetic-effort-ceiling",
+              capabilities: { reasoning: { allowed_options: allowedOptions } },
+            },
+          ],
+        }),
+      );
+      const models = await discoverLmstudioModels({
+        baseUrl: "http://localhost:1234/v1",
+        apiKey: "synthetic-no-account",
+        quiet: true,
+        fetchImpl: asFetch(fetchMock),
+      });
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(fetchMock).toHaveBeenCalledWith(
+        "http://localhost:1234/api/v1/models",
+        expect.objectContaining({ signal: expect.any(AbortSignal) }),
+      );
+      expect(models).toHaveLength(1);
+      expect(models[0]?.reasoning).toBe(true);
+      expect(models[0]?.compat?.reasoningEffortMap).toMatchObject({
+        adaptive: expectedMax,
+        max: expectedMax,
+      });
+    },
+  );
 
   it("cancels the response body after a non-ok model discovery response", async () => {
     const tracked = cancelTrackedTextResponse("unavailable", { status: 503 });

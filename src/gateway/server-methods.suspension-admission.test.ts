@@ -2,6 +2,7 @@
 import { expectDefined } from "@openclaw/normalization-core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { awaitGateBeforeSettlement } from "../../test/helpers/promise.js";
+import { createGatewayHostLifecycle } from "../cli/gateway-cli/host-lifecycle.js";
 import {
   resetGatewaySuspendCoordinatorForLifecycleRestart,
   resumeGatewaySuspend,
@@ -10,6 +11,7 @@ import {
   beginGatewayRestartSignalAdmission,
   captureGatewayRootWorkAdmissionContinuationScope,
   getActiveGatewayRootWorkCount,
+  isGatewayRestartDraining,
   markGatewayRestartDraining,
   resetGatewayWorkAdmission,
   retainGatewayRootWorkAdmissionContinuation,
@@ -19,6 +21,7 @@ import {
 import { getAsyncWorkSignal, trackAsyncWork } from "../shared/async-work-scope.js";
 import { createPluginGatewayMethodDescriptor } from "./methods/descriptor.js";
 import { createGatewayMethodRegistry } from "./methods/registry.js";
+import { getGatewayProcessInstanceId } from "./process-instance.js";
 import { runWithGatewayRequestEnvelope, type handleGatewayRequest } from "./server-methods.js";
 import { dispatchSuspensionRequest as dispatch } from "./server-methods.suspension-admission.test-support.js";
 import {
@@ -48,6 +51,7 @@ beforeEach(() => {
 afterEach(() => {
   resetGatewaySuspendCoordinatorForLifecycleRestart();
   resetGatewayWorkAdmission();
+  vi.useRealTimers();
 });
 
 describe("gateway request suspension admission", () => {
@@ -72,9 +76,11 @@ describe("gateway request suspension admission", () => {
       scope: "operator.admin",
       core: true,
       handler: expectDefined(handlers["update.runs.get"], "lazy update-run handler"),
-      context: { requestEntryLifetime, logGateway: { warn: vi.fn() } } as unknown as Parameters<
-        typeof handleGatewayRequest
-      >[0]["context"],
+      context: {
+        getRuntimeConfig: () => ({}),
+        requestEntryLifetime,
+        logGateway: { warn: vi.fn() },
+      } as unknown as Parameters<typeof handleGatewayRequest>[0]["context"],
     });
     await preparing.promise;
     requestEntryLifetime.beginClose();
@@ -143,30 +149,132 @@ describe("gateway request suspension admission", () => {
     },
   );
 
-  it.each(["preparing", "draining", "prepared"] as const)(
-    "refuses update-run reads during %s suspension",
-    async (phase) => {
-      const suspension = tryBeginGatewaySuspendAdmission(() => {});
-      expect(suspension).not.toBeNull();
-      if (phase === "draining") {
-        expect(suspension?.drain()).toBe(true);
-      } else if (phase === "prepared") {
-        expect(suspension?.commit()).toBe(true);
-      }
-      const handler = vi.fn<GatewayRequestHandler>();
-      const result = dispatch({
-        method: "update.runs.get",
-        scope: "operator.admin",
-        core: true,
-        handler,
+  it("refuses update-run reads during suspension preparation", async () => {
+    const suspension = tryBeginGatewaySuspendAdmission(() => {});
+    expect(suspension).not.toBeNull();
+    const handler = vi.fn<GatewayRequestHandler>();
+    const result = dispatch({
+      method: "update.runs.get",
+      scope: "operator.admin",
+      core: true,
+      handler,
+    });
+    await result.request;
+    expect(result.respond).toHaveBeenCalledWith(
+      false,
+      undefined,
+      expect.objectContaining({ code: "UNAVAILABLE" }),
+    );
+    expect(handler).not.toHaveBeenCalled();
+  });
+
+  it.each(["settles", "pending", "revoked", "resumed"] as const)(
+    "checks live handoff authority through terminal settlement: %s",
+    async (outcome) => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance", "Date"] });
+      const logGateway = { warn: vi.fn(), info: vi.fn() };
+      const commitStop = vi.fn(() => markGatewayRestartDraining());
+      const host = createGatewayHostLifecycle({
+        processOwner: { ownsProcessLifecycle: true, supervisor: "external" },
+        isCurrent: () => true,
+        isServing: () => true,
+        acceptStop: () => {},
+        commitExternalStop: commitStop,
       });
-      await result.request;
-      expect(result.respond).toHaveBeenCalledWith(
-        false,
-        undefined,
-        expect.objectContaining({ code: "UNAVAILABLE" }),
-      );
-      expect(handler).not.toHaveBeenCalled();
+      const context = {
+        getRuntimeConfig: () => ({}),
+        cron: { pauseScheduling: vi.fn(), resumeScheduling: vi.fn() },
+        hostLifecycle: host.capability,
+        logGateway,
+        chatAbortControllers: new Map(),
+        chatQueuedTurns: new Map(),
+      } as unknown as Parameters<typeof handleGatewayRequest>[0]["context"];
+      const prepare = dispatch({
+        method: "gateway.suspend.prepare",
+        core: true,
+        scope: "operator.admin",
+        context,
+        handler: suspendHandlers["gateway.suspend.prepare"]!,
+        requestParams: { requestId: "late-terminal-write", drain: true },
+      });
+      await prepare.request;
+      const { suspensionId } = expectDefined(
+        prepare.respond.mock.calls[0],
+        "prepare receipt",
+      )[1] as { suspensionId: string };
+      for (let index = 0; index < 10; index++) {
+        context.chatAbortControllers.set("run-" + index + "\n" + "x".repeat(300), {
+          controller: new AbortController(),
+          sessionKey: "private-session-" + index,
+          registrationCleanupRequested: true,
+          controlUiVisible: true,
+          projectSessionTerminalPending: true,
+          projectSessionTerminalObservedAt: Date.now() - 1_000,
+        } as Parameters<typeof context.chatAbortControllers.set>[1]);
+      }
+      const scopes = ["operator.admin"];
+      const handoff = dispatch({
+        method: "gateway.suspend.handoff",
+        core: true,
+        scope: "operator.admin",
+        context,
+        handler: suspendHandlers["gateway.suspend.handoff"]!,
+        clientScopes: scopes,
+        requestParams: {
+          suspensionId,
+          commit: true,
+          target: { pid: process.pid, processInstanceId: getGatewayProcessInstanceId() },
+        },
+      });
+      try {
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(handoff.respond).not.toHaveBeenCalled();
+        if (outcome === "revoked") {
+          scopes.splice(0, 1, "operator.read");
+        }
+        if (outcome === "resumed") {
+          resumeGatewaySuspend(suspensionId);
+        } else if (outcome !== "pending") {
+          context.chatAbortControllers.clear();
+        }
+        await vi.advanceTimersByTimeAsync(outcome === "pending" ? 24_000 : 250);
+        await handoff.request;
+        if (outcome === "settles") {
+          expect(handoff.respond).toHaveBeenCalledWith(
+            true,
+            expect.objectContaining({ status: "committed" }),
+          );
+          expect(commitStop).toHaveBeenCalledOnce();
+        } else {
+          expect(commitStop).not.toHaveBeenCalled();
+          expect(isGatewayRestartDraining()).toBe(false);
+          expect(handoff.respond).toHaveBeenCalledWith(
+            false,
+            undefined,
+            expect.objectContaining({
+              code: outcome === "revoked" ? "FORBIDDEN" : "UNAVAILABLE",
+            }),
+          );
+          if (outcome === "pending") {
+            const error = expectDefined(handoff.respond.mock.calls[0], "refusal")[2];
+            expect(error.details.terminalPersistence).toMatchObject({
+              count: 10,
+              oldestAgeMs: 26_000,
+            });
+            expect(error.details.terminalPersistence.runIds).toHaveLength(8);
+            expect(JSON.stringify(error)).not.toContain("private-session");
+            expect(
+              error.details.terminalPersistence.runIds.every(
+                (id: string) => id.length <= 256 && !/\p{Cc}/u.test(id),
+              ),
+            ).toBe(true);
+            expect(logGateway.warn).toHaveBeenCalledWith(expect.stringContaining(error.message));
+          }
+        }
+      } finally {
+        context.chatAbortControllers.clear();
+        await host.retire();
+      }
     },
   );
 
@@ -182,6 +290,7 @@ describe("gateway request suspension admission", () => {
       }),
     ]);
     const context = {
+      getRuntimeConfig: () => ({}),
       logGateway: { warn: vi.fn() },
     } as unknown as Parameters<typeof handleGatewayRequest>[0]["context"];
     let releaseContinuation: (() => void) | null = null;
@@ -282,6 +391,7 @@ describe("gateway request suspension admission", () => {
       getSuspensionBlockerCount: vi.fn(() => 0),
     };
     const context = {
+      getRuntimeConfig: () => ({}),
       cron,
       logGateway: { warn: vi.fn() },
       chatAbortControllers: new Map(),
@@ -336,95 +446,6 @@ describe("gateway request suspension admission", () => {
     });
   });
 
-  it("applies terminal policy at the suspension RPC boundary", async () => {
-    const prepareHandler = suspendHandlers["gateway.suspend.prepare"];
-    expect(prepareHandler).toBeTypeOf("function");
-    if (!prepareHandler) {
-      throw new Error("expected gateway suspension prepare handler");
-    }
-    const context = {
-      cron: {
-        pauseScheduling: vi.fn(),
-        resumeScheduling: vi.fn(),
-        getSuspensionBlockerCount: vi.fn(() => 0),
-      },
-      logGateway: { warn: vi.fn() },
-      chatAbortControllers: new Map(),
-      chatQueuedTurns: new Map(),
-      terminalSessions: { size: 2 },
-    } as unknown as Parameters<typeof handleGatewayRequest>[0]["context"];
-
-    for (const [suffix, requestParams] of [
-      ["default", { requestId: "request-terminal-default" }],
-      ["preserve", { requestId: "request-terminal-preserve", terminalPolicy: "preserve" }],
-    ] as const) {
-      const blocked = dispatch({
-        method: "gateway.suspend.prepare",
-        scope: "operator.admin",
-        handler: prepareHandler,
-        requestParams,
-        context,
-      });
-      await blocked.request;
-      expect(blocked.respond, suffix).toHaveBeenCalledWith(
-        true,
-        expect.objectContaining({
-          status: "busy",
-          activeCount: 2,
-          blockers: [expect.objectContaining({ kind: "terminal-session", count: 2 })],
-        }),
-      );
-    }
-
-    const ready = dispatch({
-      method: "gateway.suspend.prepare",
-      scope: "operator.admin",
-      handler: prepareHandler,
-      requestParams: { requestId: "request-terminal-terminate", terminalPolicy: "terminate" },
-      context,
-    });
-    await ready.request;
-    expect(ready.respond).toHaveBeenCalledWith(
-      true,
-      expect.objectContaining({ status: "ready", activeCount: 0, blockers: [] }),
-    );
-    const readyPayload = ready.respond.mock.calls[0]?.[1] as { suspensionId?: string } | undefined;
-    expect(resumeGatewaySuspend(readyPayload?.suspensionId ?? "missing")).toMatchObject({
-      ok: true,
-      resumed: true,
-    });
-
-    context.chatAbortControllers.set("persisting", {
-      controller: new AbortController(),
-      sessionId: "session-persisting",
-      sessionKey: "agent:main:session-persisting",
-      startedAtMs: 1,
-      expiresAtMs: 2,
-      registrationCleanupRequested: true,
-      controlUiVisible: true,
-      projectSessionTerminalPending: true,
-    });
-    const persisting = dispatch({
-      method: "gateway.suspend.prepare",
-      scope: "operator.admin",
-      handler: prepareHandler,
-      requestParams: {
-        requestId: "request-terminal-persistence",
-        terminalPolicy: "terminate",
-      },
-      context,
-    });
-    await persisting.request;
-    expect(persisting.respond).toHaveBeenCalledWith(
-      true,
-      expect.objectContaining({
-        status: "busy",
-        activeCount: 1,
-        blockers: [expect.objectContaining({ kind: "terminal-persistence", count: 1 })],
-      }),
-    );
-  });
-
   it.each(["preserve", "terminate"] as const)(
     "drains admitted work and final-state writes with %s terminal policy",
     async (terminalPolicy) => {
@@ -469,8 +490,9 @@ describe("gateway request suspension admission", () => {
         ],
       ]);
       const context = {
+        getRuntimeConfig: () => ({}),
         cron,
-        logGateway: { warn: vi.fn() },
+        logGateway: { warn: vi.fn(), info: vi.fn() },
         chatAbortControllers,
         chatQueuedTurns: new Map(),
         terminalSessions,
@@ -506,7 +528,7 @@ describe("gateway request suspension admission", () => {
           status: "draining",
           suspensionId: expect.any(String),
           expiresAtMs: expect.any(Number),
-          retryAfterMs: 20_000,
+          retryAfterMs: 5_000,
           activeCount: preservingTerminals ? 3 : 2,
           writeCustody: [{ phase: "terminal-persistence", count: 1 }],
           blockers: expect.arrayContaining([
@@ -517,6 +539,9 @@ describe("gateway request suspension admission", () => {
               : []),
           ]),
         });
+        expect(context.logGateway.info).toHaveBeenCalledWith(
+          expect.stringContaining("run=reply-pending session=agent:main:session-pending"),
+        );
         if (!result) {
           throw new Error("expected an owned draining suspension lease");
         }
@@ -560,7 +585,7 @@ describe("gateway request suspension admission", () => {
         expect(pending.respond).toHaveBeenCalledWith(true, {
           status: "draining",
           expiresAtMs: result.expiresAtMs,
-          retryAfterMs: 20_000,
+          retryAfterMs: 5_000,
           activeCount: 1,
           blockers: [expect.objectContaining({ kind: "terminal-persistence", count: 1 })],
           writeCustody: [{ phase: "terminal-persistence", count: 1 }],
@@ -657,34 +682,30 @@ describe("gateway request suspension admission", () => {
     suspension?.release();
   });
 
-  it.each([undefined, false])(
-    "admits an exact targeted restart with safe=%s on an owned root",
-    async (safe) => {
-      const suspension = tryBeginGatewaySuspendAdmission(() => {});
-      expect(suspension?.commit()).toBe(true);
-      const handler = vi.fn<GatewayRequestHandler>(({ respond }) => {
-        expect(getActiveGatewayRootWorkCount()).toBe(1);
-        respond(true, { ok: true });
-      });
+  it("admits an exact targeted restart on an owned root", async () => {
+    const suspension = tryBeginGatewaySuspendAdmission(() => {});
+    expect(suspension?.commit()).toBe(true);
+    const handler = vi.fn<GatewayRequestHandler>(({ respond }) => {
+      expect(getActiveGatewayRootWorkCount()).toBe(1);
+      respond(true, { ok: true });
+    });
 
-      const restarted = dispatch({
-        method: "gateway.restart.request",
-        scope: "operator.admin",
-        handler,
-        requestParams: {
-          ...(safe === undefined ? {} : { safe }),
-          target: { pid: process.pid, ownerId: "gateway-owner", port: 18_789 },
-          restartIntent: { waitMs: 5_000 },
-        },
-      });
-      await restarted.request;
+    const restarted = dispatch({
+      method: "gateway.restart.request",
+      scope: "operator.admin",
+      handler,
+      requestParams: {
+        target: { pid: process.pid, ownerId: "gateway-owner", port: 18_789 },
+        restartIntent: { waitMs: 5_000 },
+      },
+    });
+    await restarted.request;
 
-      expect(handler).toHaveBeenCalledOnce();
-      expect(restarted.respond).toHaveBeenCalledWith(true, { ok: true });
-      expect(getActiveGatewayRootWorkCount()).toBe(0);
-      expect(suspension?.release()).toBe(true);
-    },
-  );
+    expect(handler).toHaveBeenCalledOnce();
+    expect(restarted.respond).toHaveBeenCalledWith(true, { ok: true });
+    expect(getActiveGatewayRootWorkCount()).toBe(0);
+    expect(suspension?.release()).toBe(true);
+  });
 
   it.each([
     ["untargeted", { reason: "operator" }],

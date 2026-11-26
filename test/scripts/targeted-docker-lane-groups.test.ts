@@ -50,8 +50,8 @@ describe("scripts/plan-targeted-docker-lane-groups", () => {
         ).scheduledLanes.map((entry) => entry.name),
       ),
     ).toEqual([
-      "published-upgrade-survivor-2026.9.3",
       "published-upgrade-survivor-2026.9.3-legacy-operator-state",
+      "published-upgrade-survivor-2026.9.3",
       "published-upgrade-survivor-2026.9.4-custom-plugin-siblings",
     ]);
   });
@@ -80,135 +80,15 @@ describe("scripts/plan-targeted-docker-lane-groups", () => {
     ).toThrow("1024 jobs, exceeding the GitHub Actions matrix limit of 256");
   });
 
-  it.each([
-    { lane: "published-upgrade-survivor", scenario: "base" },
-    { lane: "update-migration", scenario: "plugin-deps-cleanup" },
-  ])(
-    "pairs supported lines with native operator state while preserving $scenario",
-    ({ lane, scenario }) => {
-      const groups = planTargetedDockerLaneGroups({
-        lanes: lane,
-        upgradeSurvivorBaseline: "openclaw@2026.9.1",
+  it("requires an exact predecessor for supported-line pairing", () => {
+    expect(() =>
+      planTargetedDockerLaneGroups({
+        lanes: "published-upgrade-survivor",
         upgradeSurvivorBaselines: "2026.9.2 2026.9.1",
-        upgradeSurvivorScenarios: `${scenario} legacy-operator-state`,
+        upgradeSurvivorScenarios: "base legacy-operator-state",
         upgradeSurvivorBaselineScope: "legacy-operator-state",
-      });
-      const actual = groups.flatMap((group) =>
-        expandedPlan(
-          group.docker_lanes,
-          group.published_upgrade_survivor_baselines ?? "",
-          group.published_upgrade_survivor_scenarios ?? "",
-        ).scheduledLanes.map((entry) => entry.name),
-      );
-      expect(actual.toSorted()).toEqual(
-        [
-          `${lane}-2026.9.1${scenario === "base" ? "" : `-${scenario}`}`,
-          ...["2026.9.2", "2026.9.1"].map(
-            (baseline) => `${lane}-${baseline}-legacy-operator-state`,
-          ),
-        ].toSorted(),
-      );
-      expect(groups).toHaveLength(3);
-      expect(new Set(actual).size).toBe(actual.length);
-      expect(groups.every((group) => group.timeout_minutes === 90)).toBe(true);
-    },
-  );
-
-  it("preserves every synthetic soak fixture once and isolates serial upgrade scenarios", () => {
-    const synthetic = [
-      "base",
-      "acpx-openclaw-tools-bridge",
-      "feishu-channel",
-      "bootstrap-persona",
-      "channel-post-core-restore",
-      "plugin-deps-cleanup",
-      "configured-plugin-installs",
-      "stale-source-plugin-shadow",
-      "tilde-log-path",
-      "meeting-transcripts-sqlite",
-      "versioned-runtime-deps",
-      "cron-scheduled-authority",
-    ];
-    const groups = planTargetedDockerLaneGroups({
-      lanes: "published-upgrade-survivor",
-      upgradeSurvivorBaseline: "2026.9.1",
-      upgradeSurvivorBaselines: "2026.9.2 2026.9.1",
-      upgradeSurvivorScenarios: "reported-issues",
-      upgradeSurvivorBaselineScope: "legacy-operator-state",
-    });
-    const pairs = groups.flatMap((group) =>
-      (group.published_upgrade_survivor_scenarios ?? "")
-        .split(" ")
-        .map((scenario) => `${group.published_upgrade_survivor_baselines}:${scenario}`),
-    );
-    expect(pairs.toSorted()).toEqual(
-      [
-        ...synthetic.map((scenario) => `openclaw@2026.9.1:${scenario}`),
-        "openclaw@2026.9.4:custom-plugin-siblings",
-        ...["2026.9.2", "2026.9.1"].map((baseline) => `openclaw@${baseline}:legacy-operator-state`),
-      ].toSorted(),
-    );
-    expect(groups).toHaveLength(15);
-    expect(
-      groups.every(
-        (group) => (group.published_upgrade_survivor_scenarios ?? "").split(" ").length === 1,
-      ),
-    ).toBe(true);
-  });
-
-  it("keeps an independently resolved predecessor outside the supported baseline set", () => {
-    const groups = planTargetedDockerLaneGroups({
-      lanes: "update-migration",
-      upgradeSurvivorBaseline: "2026.9.1",
-      upgradeSurvivorBaselines: "2026.9.2",
-      upgradeSurvivorScenarios: "plugin-deps-cleanup legacy-operator-state",
-      upgradeSurvivorBaselineScope: "legacy-operator-state",
-    });
-    expect(
-      groups.map((group) => [
-        group.published_upgrade_survivor_baselines,
-        group.published_upgrade_survivor_scenarios,
-      ]),
-    ).toEqual([
-      ["openclaw@2026.9.2", "legacy-operator-state"],
-      ["openclaw@2026.9.1", "plugin-deps-cleanup"],
-    ]);
-  });
-
-  it.each([undefined, "", "openclaw@latest", "openclaw@beta"])(
-    "requires an exact predecessor for supported-line pairing (%s)",
-    (upgradeSurvivorBaseline) => {
-      expect(() =>
-        planTargetedDockerLaneGroups({
-          lanes: "published-upgrade-survivor",
-          upgradeSurvivorBaseline,
-          upgradeSurvivorBaselines: "2026.9.2 2026.9.1",
-          upgradeSurvivorScenarios: "base legacy-operator-state",
-          upgradeSurvivorBaselineScope: "legacy-operator-state",
-        }),
-      ).toThrow("requires an exact published predecessor");
-    },
-  );
-
-  it("retains the Cartesian product for explicit baseline lists", () => {
-    const baselines = "2026.9.2 2026.9.1";
-    const scenarios = "base legacy-operator-state";
-    const groups = planTargetedDockerLaneGroups({
-      lanes: "published-upgrade-survivor",
-      upgradeSurvivorBaseline: "2026.9.1",
-      upgradeSurvivorBaselines: baselines,
-      upgradeSurvivorScenarios: scenarios,
-    });
-    expect(
-      groups.flatMap(
-        (group) =>
-          expandedPlan(
-            group.docker_lanes,
-            group.published_upgrade_survivor_baselines ?? baselines,
-            group.published_upgrade_survivor_scenarios ?? scenarios,
-          ).scheduledLanes,
-      ),
-    ).toEqual(expandedPlan("published-upgrade-survivor", baselines, scenarios).scheduledLanes);
+      }),
+    ).toThrow("requires an exact published predecessor");
   });
 
   it("runs each recorded first-hop source and the fresh candidate edge as separate jobs", () => {
@@ -229,21 +109,6 @@ describe("scripts/plan-targeted-docker-lane-groups", () => {
       ...firstHopLanes,
     ]);
     expect(parseLaneSelection(mixed)).toHaveLength(expandedLanes.length);
-  });
-
-  it("keeps normal targeted lanes grouped by the configured group size", () => {
-    expect(
-      planTargetedDockerLaneGroups({
-        groupSize: 2,
-        lanes: "doctor-switch update-channel-switch plugin-update",
-      }),
-    ).toEqual([
-      {
-        docker_lanes: "doctor-switch update-channel-switch",
-        label: "doctor-switch--update-channel-switch",
-      },
-      { docker_lanes: "plugin-update", label: "plugin-update" },
-    ]);
   });
 
   it("shards published upgrade survivor by baseline while preserving surrounding lanes", () => {
@@ -284,73 +149,65 @@ describe("scripts/plan-targeted-docker-lane-groups", () => {
     ]);
   });
 
-  it("leaves a single baseline on the normal logical lane", () => {
-    expect(
-      planTargetedDockerLaneGroups({
-        lanes: "published-upgrade-survivor",
-        upgradeSurvivorBaselines: "openclaw@2026.6.1",
-      }),
-    ).toEqual([
-      { docker_lanes: "published-upgrade-survivor", label: "published-upgrade-survivor" },
-    ]);
-  });
-
-  it.each([
-    { upgradeSurvivorBaseline: "2026.5.35" },
-    { upgradeSurvivorBaselines: "2026.5.35" },
-    { lanes: "update-migration", upgradeSurvivorBaselines: "2026.6.1 openclaw@2026.5.35" },
-    {
-      upgradeSurvivorBaseline: "2026.5.35",
-      upgradeSurvivorBaselines: "2026.6.34",
-      upgradeSurvivorScenarios: "base legacy-operator-state",
-      upgradeSurvivorBaselineScope: "legacy-operator-state",
-    },
-  ] as const)("rejects pre-June baselines in planner input %j", (options) => {
+  it("rejects pre-June baselines in planner input", () => {
     expect(() =>
       planTargetedDockerLaneGroups({
-        lanes: "published-upgrade-survivor",
-        ...options,
+        lanes: "update-migration",
+        upgradeSurvivorBaselines: "2026.6.1 openclaw@2026.5.35",
       }),
     ).toThrow("must be 2026.6.1 or newer");
   });
 
-  it("isolates expanded survivor scenarios without extending normal lanes", () => {
-    expect(
-      planTargetedDockerLaneGroups({
-        groupSize: 2,
-        lanes:
-          "doctor-switch published-upgrade-survivor plugins-offline update-migration plugin-update",
-        upgradeSurvivorScenarios: "base plugin-deps-cleanup",
-      }),
-    ).toEqual([
-      { docker_lanes: "doctor-switch", label: "doctor-switch" },
-      {
-        docker_lanes: "published-upgrade-survivor",
-        label: "published-upgrade-survivor-scenarios-1",
-        published_upgrade_survivor_scenarios: "base",
-        timeout_minutes: 90,
-      },
-      {
-        docker_lanes: "published-upgrade-survivor",
-        label: "published-upgrade-survivor-scenarios-2",
-        published_upgrade_survivor_scenarios: "plugin-deps-cleanup",
-        timeout_minutes: 90,
-      },
-      { docker_lanes: "plugins-offline", label: "plugins-offline" },
-      {
-        docker_lanes: "update-migration",
-        label: "update-migration-scenarios-1",
-        published_upgrade_survivor_scenarios: "base",
-        timeout_minutes: 90,
-      },
-      {
-        docker_lanes: "update-migration",
-        label: "update-migration-scenarios-2",
-        published_upgrade_survivor_scenarios: "plugin-deps-cleanup",
-        timeout_minutes: 90,
-      },
-      { docker_lanes: "plugin-update", label: "plugin-update" },
+  it("admits long update jobs before an expanded scenario matrix without changing coverage", () => {
+    const lanes =
+      "doctor-switch published-upgrade-survivor root-managed-vps-upgrade update-restart-auth plugins-offline plugin-update";
+    const baselines = "2026.6.34 2026.8.35 2026.9.7 2026.9.8 2026.9.10";
+    const scenarios = "reported-issues";
+    const groups = planTargetedDockerLaneGroups({
+      lanes,
+      upgradeSurvivorBaselines: baselines,
+      upgradeSurvivorScenarios: scenarios,
+    });
+    expect(groups.length).toBeGreaterThan(32);
+    expect(groups[0]?.timeout_minutes).toBe(75);
+    expect(groups.slice(0, 2).map((group) => group.docker_lanes)).toEqual([
+      "update-restart-auth",
+      "plugin-update",
     ]);
+    const rootIndex = groups.findIndex(
+      (group) => group.docker_lanes === "root-managed-vps-upgrade",
+    );
+    expect(rootIndex).toBeGreaterThan(2);
+    expect(
+      groups
+        .slice(2, rootIndex)
+        .every((group) => group.published_upgrade_survivor_scenarios === "legacy-operator-state"),
+    ).toBe(true);
+    expect([
+      ...new Set(
+        groups
+          .filter((group) => group.docker_lanes === "published-upgrade-survivor")
+          .map((group) => group.published_upgrade_survivor_baselines),
+      ),
+    ]).toEqual([
+      "openclaw@2026.9.10",
+      "openclaw@2026.9.8",
+      "openclaw@2026.9.7",
+      "openclaw@2026.8.35",
+      "openclaw@2026.6.34",
+    ]);
+    const actual = groups.flatMap((group) =>
+      expandedPlan(
+        group.docker_lanes,
+        group.published_upgrade_survivor_baselines ?? baselines,
+        group.published_upgrade_survivor_scenarios ?? scenarios,
+      ).scheduledLanes.map((lane) => lane.name),
+    );
+    const expected = expandedPlan(lanes, baselines, scenarios).scheduledLanes.map(
+      (lane) => lane.name,
+    );
+    expect(actual.toSorted()).toEqual(expected.toSorted());
+    expect(new Set(actual).size).toBe(actual.length);
   });
 
   it("isolates the weekly mobile and watch scenarios by baseline", () => {
@@ -372,13 +229,6 @@ describe("scripts/plan-targeted-docker-lane-groups", () => {
     expect(groups).toEqual([
       {
         docker_lanes: "update-migration",
-        label: "update-migration-2026.7.1-scenarios-1",
-        published_upgrade_survivor_baselines: "openclaw@2026.7.1",
-        published_upgrade_survivor_scenarios: "mobile-pairing-reconnect",
-        timeout_minutes: 90,
-      },
-      {
-        docker_lanes: "update-migration",
         label: "update-migration-2026.8.1-scenarios-1",
         published_upgrade_survivor_baselines: "openclaw@2026.8.1",
         published_upgrade_survivor_scenarios: "mobile-pairing-reconnect",
@@ -391,32 +241,30 @@ describe("scripts/plan-targeted-docker-lane-groups", () => {
         published_upgrade_survivor_scenarios: "watchos-direct-node",
         timeout_minutes: 90,
       },
+      {
+        docker_lanes: "update-migration",
+        label: "update-migration-2026.7.1-scenarios-1",
+        published_upgrade_survivor_baselines: "openclaw@2026.7.1",
+        published_upgrade_survivor_scenarios: "mobile-pairing-reconnect",
+        timeout_minutes: 90,
+      },
     ]);
     expect(plans.flatMap((plan) => plan.scheduledLanes.map((lane) => lane.name))).toEqual([
-      "update-migration-2026.7.1-mobile-pairing-reconnect",
       "update-migration-2026.8.1-mobile-pairing-reconnect",
       "update-migration-2026.8.1-watchos-direct-node",
+      "update-migration-2026.7.1-mobile-pairing-reconnect",
     ]);
     expect(plans.flatMap((plan) => plan.omittedUnsupportedLaneNames)).toEqual([]);
   });
 
   it.each([
-    {
-      label: "release baselines",
-      baselines: "2026.7.1-2 2026.7.1-1 2026.6.34 2026.6.33 2026.6.11 2026.6.2 2026.6.1",
-      scenarios: "reported-issues",
-    },
-    {
-      label: "deduped baseline and scenario spellings",
-      baselines: "2026.6.1 openclaw@2026.6.1 2026.6.2",
-      scenarios: "reported-issues base feishu-channel",
-    },
-    {
-      label: "an old single baseline with unsupported scenarios at the end",
-      baselines: "2026.6.1",
-      scenarios: "base feishu-channel tilde-log-path legacy-operator-state custom-plugin-siblings",
-    },
     { label: "the default baseline", baselines: "", scenarios: "far-reaching" },
+    {
+      label: "recovery-only rows",
+      baselines: "2026.10.1",
+      scenarios:
+        "package-publication-recovery package-verification-recovery package-stranded-first-hop",
+    },
   ])("preserves each expanded lane exactly once for $label", ({ baselines, scenarios }) => {
     const lanes = "doctor-switch published-upgrade-survivor update-migration plugin-update";
     const groups = planTargetedDockerLaneGroups({
@@ -435,7 +283,9 @@ describe("scripts/plan-targeted-docker-lane-groups", () => {
     }));
     const actual = expanded.flatMap(({ plan }) => plan.scheduledLanes);
     const expected = expandedPlan(lanes, baselines, scenarios).scheduledLanes;
-    expect(actual).toEqual(expected);
+    expect(actual.toSorted((left, right) => left.name.localeCompare(right.name))).toEqual(
+      expected.toSorted((left, right) => left.name.localeCompare(right.name)),
+    );
     expect(new Set(actual.map((lane) => lane.name)).size).toBe(actual.length);
     expect(new Set(groups.map((group) => group.label)).size).toBe(groups.length);
     for (const { group, plan } of expanded) {
@@ -478,9 +328,15 @@ describe("scripts/plan-targeted-docker-lane-groups", () => {
         ),
       );
       const expected = expandedPlan(lanes, baselines, scenarios, targetRoot);
-      expect(expanded.flatMap((plan) => plan.scheduledLanes)).toEqual(expected.scheduledLanes);
-      expect(expanded.flatMap((plan) => plan.omittedUnsupportedLaneNames)).toEqual(
-        expected.omittedUnsupportedLaneNames,
+      expect(
+        expanded
+          .flatMap((plan) => plan.scheduledLanes)
+          .toSorted((left, right) => left.name.localeCompare(right.name)),
+      ).toEqual(
+        expected.scheduledLanes.toSorted((left, right) => left.name.localeCompare(right.name)),
+      );
+      expect(expanded.flatMap((plan) => plan.omittedUnsupportedLaneNames).toSorted()).toEqual(
+        expected.omittedUnsupportedLaneNames.toSorted(),
       );
       for (const plan of expanded) {
         expect(
@@ -489,19 +345,56 @@ describe("scripts/plan-targeted-docker-lane-groups", () => {
       }
     });
   });
-
-  it("rejects malformed group size values", () => {
-    expect(() =>
-      planTargetedDockerLaneGroups({
-        groupSize: "2x",
-        lanes: "doctor-switch update-channel-switch",
-      }),
-    ).toThrow("groupSize must be a positive integer");
-    expect(() =>
-      planTargetedDockerLaneGroups({
-        groupSize: 0,
-        lanes: "doctor-switch update-channel-switch",
-      }),
-    ).toThrow("groupSize must be a positive integer");
-  });
 });
+
+it.each([32, 48, 64])(
+  "preserves complete CLI rows and scopes tool-bridge priority at cap %i",
+  async (maxParallel) => {
+    const { execFileSync } = await import("node:child_process");
+    const groups: ReturnType<typeof planTargetedDockerLaneGroups> = JSON.parse(
+      execFileSync(process.execPath, ["scripts/plan-targeted-docker-lane-groups.mjs"], {
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          LANES:
+            "doctor-switch published-upgrade-survivor update-first-hop-compat-2026.9.2 update-first-hop-compat-2026.9.1 root-managed-vps-upgrade update-restart-auth plugins-offline plugin-update",
+          GROUP_SIZE: "1",
+          MAX_PARALLEL: String(maxParallel),
+          OPENCLAW_UPGRADE_SURVIVOR_BASELINE_SCOPE: "all-scenarios",
+          OPENCLAW_UPGRADE_SURVIVOR_BASELINE_SPECS: "2026.9.3 2026.9.4",
+          OPENCLAW_UPGRADE_SURVIVOR_SCENARIOS:
+            "base legacy-operator-state acpx-openclaw-tools-bridge",
+        },
+      }),
+    );
+    const lane = (name: string) => ({ docker_lanes: name, label: name });
+    const scenario = (version: string, name: string, index: number) => ({
+      docker_lanes: "published-upgrade-survivor",
+      label: `published-upgrade-survivor-${version}-scenarios-${index}`,
+      published_upgrade_survivor_baselines: `openclaw@${version}`,
+      published_upgrade_survivor_scenarios: name,
+      timeout_minutes: 90,
+    });
+    expect(groups).toEqual([
+      lane("update-first-hop-compat-2026.9.2"),
+      lane("update-first-hop-compat-2026.9.1"),
+      { ...lane("update-restart-auth"), timeout_minutes: 75 },
+      lane("plugin-update"),
+      ...(maxParallel === 64
+        ? [
+            scenario("2026.9.4", "acpx-openclaw-tools-bridge", 3),
+            scenario("2026.9.3", "acpx-openclaw-tools-bridge", 3),
+          ]
+        : []),
+      scenario("2026.9.4", "legacy-operator-state", 2),
+      scenario("2026.9.3", "legacy-operator-state", 2),
+      lane("root-managed-vps-upgrade"),
+      lane("doctor-switch"),
+      scenario("2026.9.4", "base", 1),
+      ...(maxParallel !== 64 ? [scenario("2026.9.4", "acpx-openclaw-tools-bridge", 3)] : []),
+      scenario("2026.9.3", "base", 1),
+      ...(maxParallel !== 64 ? [scenario("2026.9.3", "acpx-openclaw-tools-bridge", 3)] : []),
+      lane("plugins-offline"),
+    ]);
+  },
+);

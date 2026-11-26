@@ -1,5 +1,6 @@
 import fs from "node:fs/promises";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { resolveStateDir } from "../../config/paths.js";
 import { formatErrorMessage } from "../../infra/errors.js";
 import { acquireGatewayLock } from "../../infra/gateway-lock.js";
@@ -7,6 +8,7 @@ import { hasActiveGatewayStateOwner } from "../../infra/gateway-state-owner.js";
 import type { PackageUpdateTransaction } from "../../infra/package-update-swap-contract.js";
 import { isSqliteLockError } from "../../infra/sqlite-error-diagnostics.js";
 import { createSqliteLifecycleAggregateError } from "../../infra/sqlite-lifecycle-errors.js";
+import { readUpdateDatabaseGenerationsIsolated } from "../../infra/update-candidate-state.js";
 import {
   createUpdateDatabaseBackup,
   type UpdateDatabaseBackup,
@@ -29,6 +31,31 @@ import {
 import { UpdateCommandRecoveryPendingError } from "./update-command-recovery-error.js";
 
 type Progress = MutableUpdateExecutionParams["progress"];
+
+/** Attribute the update's own boot writes only when Doctor's baseline still matches.
+ * Accepted: another writer during the boot window is attributed the same way. */
+export async function adoptUpdateBootDatabaseWrites(
+  backup: UpdateDatabaseBackup,
+  env: NodeJS.ProcessEnv,
+  boot: () => Promise<UpdateRunResult>,
+): Promise<UpdateRunResult> {
+  const paths = [
+    ...new Set([...backup.databases.map((entry) => entry.path), ...backup.missingPaths]),
+  ];
+  const read = () => readUpdateDatabaseGenerationsIsolated(paths, { env }).catch(() => undefined);
+  const expected = backup.migration?.to ?? backup.sourceGenerations;
+  const unchanged = isDeepStrictEqual(await read(), expected);
+  const result = await boot();
+  const booted = unchanged ? await read() : undefined;
+  if (booted) {
+    if (backup.migration) {
+      backup.migration.to = booted;
+    } else {
+      backup.sourceGenerations = booted;
+    }
+  }
+  return result;
+}
 
 export async function captureUpdateDatabases(params: {
   transaction: PackageUpdateTransaction;
@@ -106,8 +133,13 @@ export async function captureUpdateDatabases(params: {
         stateDir: resolveStateDir(env),
         config: source.config,
         env,
+        // Under confirmed custody no writer can race a raw family copy. A native
+        // source open would rebuild an exited writer's WAL index, changing the
+        // recorded generation and disabling automatic restoration.
+        preserveSourceArtifacts: maintenance !== null && unavailable === undefined,
         timeoutMs: execution.updateStepTimeoutMs,
         nodeRunner: execution.packageUpdateNodeRunner,
+        postgresOffline: maintenance !== null && unavailable === undefined,
       });
       params.assertCurrent();
       maintenance?.assertCurrent();
@@ -142,8 +174,9 @@ export async function captureUpdateDatabases(params: {
     unavailable === undefined &&
     backup.databases.every((entry) => typeof backup.sourceGenerations[entry.path] === "string");
   if (!restorable) {
+    transaction.databaseBackupRoot = undefined;
     backup.warnings.push(
-      `Automatic database restoration is disabled because ${unavailable ? `the Gateway could not be confirmed stopped during capture: ${unavailable}` : "a source database changed or its write generation could not be captured"}. Snapshots remain available at ${backup.directory}; later writes must be preserved.`,
+      `Automatic database restoration is disabled because ${unavailable ? `the Gateway could not be confirmed stopped during capture: ${unavailable}` : "a source database changed or its write generation could not be captured"}. Snapshots remain available at ${backup.directory} even after successful activation; later writes must be preserved.`,
     );
   }
   const step: UpdateStepResult = {
@@ -153,7 +186,7 @@ export async function captureUpdateDatabases(params: {
     durationMs: Date.now() - startedAt,
     exitCode: 0,
     diagnostics: [
-      `Databases snapshotted at ${backup.directory}. Verified successful activation removes these snapshots; otherwise retain them with the update's recovery artifacts.`,
+      `Databases snapshotted at ${backup.directory}. ${restorable ? "Verified successful activation removes these snapshots; otherwise retain them with the update's recovery artifacts." : "These snapshots require manual recovery and remain available after successful activation."}`,
       ...backup.databases.map(
         (entry) =>
           `${entry.path} -> ${entry.snapshotPath}; schema ${entry.userVersion}; ${entry.sizeBytes} bytes; SHA-256 ${entry.sha256}`,
@@ -181,6 +214,10 @@ export async function restoreFailedUpdateDatabases(params: {
   const refuse = async (reason: string) => {
     params.backup.restoreRefusal ??= reason;
     params.result.reason = "state-migrated-no-rollback";
+    if (params.result.recovery?.serviceRestartSafe !== false) {
+      params.result.recovery = { serviceRestartSafe: false, reason: "state-migration-started" };
+    }
+    params.result.recovery.dataAtRisk ??= "state-migrated-no-rollback";
     params.result.rollbackOutcome = { status: "not-attempted", reason };
     const step: UpdateStepResult = {
       name: "database rollback",
@@ -203,7 +240,11 @@ export async function restoreFailedUpdateDatabases(params: {
     if (hasCommandProcessCleanupError(error)) {
       throw error;
     }
-    params.result.recovery = { serviceRestartSafe: false, reason: "source-rollback-failed" };
+    if (params.result.recovery?.serviceRestartSafe === false) {
+      params.result.recovery.reason = "source-rollback-failed";
+    } else {
+      params.result.recovery = { serviceRestartSafe: false, reason: "source-rollback-failed" };
+    }
     return await refuse(formatErrorMessage(error));
   }
   params.assertCurrent();
@@ -214,9 +255,13 @@ export async function restoreFailedUpdateDatabases(params: {
     return await refuse("Migration receipt belongs to a different database backup");
   }
   try {
+    const journalReconciliationFailures: string[] = [];
     const migratedPaths = await restoreUpdateDatabaseBackup({
       ...params,
       expectedGenerations: params.backup.migration?.to ?? params.backup.sourceGenerations,
+      onJournalReconciliationFailures: (failures) => {
+        journalReconciliationFailures.push(...failures);
+      },
     });
     if (migratedPaths === null) {
       return await refuse(
@@ -235,6 +280,11 @@ export async function restoreFailedUpdateDatabases(params: {
         ...migratedPaths.map(
           (file) => `Migrated database file retained for manual recovery: ${file}`,
         ),
+        ...journalReconciliationFailures.map(
+          (failure) =>
+            "Journal policy re-establishment failed (recoverable; while no process holds the files run PRAGMA journal_mode=WAL): " +
+            failure,
+        ),
       ],
     };
     params.result.steps.push(step);
@@ -244,8 +294,13 @@ export async function restoreFailedUpdateDatabases(params: {
   } catch (cause) {
     // A partly restored shared ledger must never be reopened by candidate
     // finalization: that would migrate the recovery image again.
+    params.result.recovery = {
+      serviceRestartSafe: false,
+      reason: "state-migration-started",
+      dataAtRisk: "rollback-state-unverified",
+    };
     throw new UpdateCommandRecoveryPendingError(
-      `Database rollback could not finish; keep the Gateway stopped. Preserve ${params.backup.directory} and <database>.migrated-${params.runId}. Run the compatible candidate's Doctor to inspect recovery before restarting.`,
+      `Database rollback could not finish (data at risk: rollback-state-unverified); keep the Gateway stopped. Preserve ${params.backup.directory} and <database>.migrated-${params.runId}. Run the compatible candidate's Doctor to inspect recovery before restarting.`,
       { cause },
     );
   }

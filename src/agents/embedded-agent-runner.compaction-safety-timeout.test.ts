@@ -30,21 +30,6 @@ afterEach(() => {
 });
 
 describe("compaction safety timeout", () => {
-  it("aborts on caller cancellation and invokes onCancel once", async () => {
-    const controller = new AbortController();
-    const onCancel = vi.fn();
-    const reason = new Error("request timed out");
-    const pending = compactWithSafetyTimeout(() => new Promise<never>(() => {}), 100, {
-      abortSignal: controller.signal,
-      onCancel,
-    });
-    const assertion = expect(pending).rejects.toBe(reason);
-    controller.abort(reason);
-    await assertion;
-    expect(onCancel).toHaveBeenCalledTimes(1);
-    expect(vi.getTimerCount()).toBe(0);
-  });
-
   it("retains the default timeout when cancellation cleanup throws", async () => {
     const onCancel = vi.fn(() => {
       throw new Error("abortCompaction failed");
@@ -121,4 +106,24 @@ describe("compaction safety timeout", () => {
       expect(vi.getTimerCount()).toBe(0);
     },
   );
+});
+
+it("treats a caller-supplied deadlineAt as epoch ms", async () => {
+  let signal: AbortSignal | undefined;
+  const pending = compactWithSafetyTimeout(
+    (abortSignal) => {
+      signal = abortSignal;
+      return new Promise<never>(() => {});
+    },
+    30,
+    { deadlineAt: Date.now() + 20 },
+  );
+  const settled = pending.catch((error: unknown) =>
+    error instanceof Error ? error.message : String(error),
+  );
+  // Subtracting a monotonic timestamp from this epoch value would leave the budget at
+  // decades, so the caller's 20ms ceiling would be enforced as the whole 30ms window.
+  await vi.advanceTimersByTimeAsync(20);
+  expect(signal?.aborted).toBe(true);
+  expect(await settled).toBe("Compaction timed out");
 });

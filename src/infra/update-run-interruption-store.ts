@@ -18,8 +18,9 @@ import {
   readUpdateRunRecord,
 } from "./update-run-read.kernel.js";
 import { finishUpdateRunRecord, type UpdateRunRecord } from "./update-run-record.js";
+import { upsertStep } from "./update-run-step-upsert.js";
 import { recordUpdateRunVerificationRecord } from "./update-run-verification.js";
-import { persistRun, updateRunLedgerSchema, upsertStep } from "./update-run-write.js";
+import { persistRun, updateRunLedgerSchema } from "./update-run-write.js";
 
 export const installedUpdateCandidateSchema = z.object({
   version: z.string().trim().min(1).max(1024),
@@ -75,9 +76,9 @@ export function persistInterruptedUpdateObservation(
   options: UpdateRunLedgerOptions,
   assertCurrent: (stage: "transaction" | "commit") => void,
 ): InterruptedUpdateSettlementResult {
+  assertCurrent("transaction");
   return runExistingOpenClawStateWriteTransaction(
     ({ db }) => {
-      assertCurrent("transaction");
       const accept = (run: UpdateRunRecord | undefined): InterruptedUpdateSettlementResult => {
         assertCurrent("commit");
         return { accepted: true, run };
@@ -106,7 +107,7 @@ export function persistInterruptedUpdateObservation(
       const uncertain = input.cleanup === "pending" || input.cleanup === "unknown";
       const verification = uncertain ? undefined : input.verification;
       if (!verification && previous && input.cleanup === undefined) {
-        return { accepted: true, run: current };
+        return accept(current);
       }
       upsertStep(current, {
         step: "reconcile:settle",

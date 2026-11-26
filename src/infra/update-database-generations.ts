@@ -4,6 +4,7 @@ import { hashFileDescriptorSync } from "./file-descriptor.js";
 import { openNodeSqliteDatabase } from "./node-sqlite.js";
 import { hasNodeErrorCode } from "./path-guards.js";
 import {
+  createSqliteFileGenerationReader,
   readStableSqliteFileGeneration,
   sameSqliteFileGeneration,
 } from "./sqlite-file-generation.js";
@@ -13,6 +14,11 @@ import { truncateSqliteWal } from "./sqlite-wal-checkpoint.js";
 import { readDatabaseIdentityBirthtime } from "./sqlite-worker-identity.js";
 
 export type UpdateDatabaseGenerations = Record<string, string | null>;
+export type UpdateDatabaseGenerationObservation = {
+  generation: string | null;
+  emptyReaderAlternate?: string;
+  rebuiltIndexAlternate?: string;
+};
 export type UpdateDatabaseWriteReceipt = {
   unchanged: boolean;
   fromGenerations?: UpdateDatabaseGenerations;
@@ -62,10 +68,7 @@ function readWalIndexHeader(pathname: string): Buffer | null {
     if (
       !before.isFile() ||
       !current.isFile() ||
-      before.dev !== after.dev ||
-      before.ino !== after.ino ||
-      before.dev !== current.dev ||
-      before.ino !== current.ino ||
+      [after, current].some((stat) => before.dev !== stat.dev || before.ino !== stat.ino) ||
       first !== 48 ||
       second !== 48 ||
       !header.subarray(0, 48).equals(header.subarray(48, 96))
@@ -78,55 +81,92 @@ function readWalIndexHeader(pathname: string): Buffer | null {
   }
 }
 
+function sameWalIndexPublication(before: Buffer | null, after: Buffer | null) {
+  if (!before || !after) {
+    return before === after;
+  }
+  // Reopening a retained WAL can rebuild its index with iChange reset to zero.
+  // Frame count, commit checksum, and WAL salts still bind the same publication.
+  return (
+    before.equals(after) ||
+    (after.readUInt32LE(8) === 0 &&
+      after.readUInt32LE(16) !== 0 &&
+      before.subarray(0, 8).equals(after.subarray(0, 8)) &&
+      before.subarray(12, 40).equals(after.subarray(12, 40)))
+  );
+}
+
 /** Run only in an isolated process, after all source handles drain, or under a
  * schema-maintenance owner before live reads are admitted: raw close
  * can release this process's SQLite locks. Inspect only the supplied inventory. */
+export function readUpdateDatabaseGenerationObservation(
+  pathname: string,
+): UpdateDatabaseGenerationObservation {
+  const entry = fs.lstatSync(pathname, { bigint: true, throwIfNoEntry: false });
+  if (!entry) {
+    if (
+      ["-wal", "-journal"].some((suffix) =>
+        fs.lstatSync(`${pathname}${suffix}`, { throwIfNoEntry: false }),
+      )
+    ) {
+      throw new Error(`Database is absent but retained journal data exists: ${pathname}`);
+    }
+    return { generation: null };
+  }
+  if (!entry.isFile()) {
+    throw new Error(`Database generation requires a regular file: ${pathname}`);
+  }
+  const before = readWalIndexHeader(pathname);
+  const readGeneration = createSqliteFileGenerationReader();
+  const generation = readStableSqliteFileGeneration(pathname, readGeneration);
+  const content = readCommittedContent(pathname);
+  const current = readStableSqliteFileGeneration(pathname, readGeneration);
+  const after = readWalIndexHeader(pathname);
+  if (
+    !sameSqliteFileGeneration(generation, current) ||
+    !sameWalIndexPublication(before, after) ||
+    (generation.wal && generation.wal.size > 0n && after?.[12] !== 1)
+  ) {
+    throw new Error(`SQLite WAL commit publication could not be verified: ${pathname}`);
+  }
+  const identity = [
+    generation.database.dev.toString(),
+    generation.database.ino.toString(),
+    readDatabaseIdentityBirthtime(entry),
+    content,
+  ];
+  const change = after?.subarray(8, 12).toString("hex") ?? null;
+  const checksum = after?.subarray(24, 32).toString("hex") ?? null;
+  const fingerprint = (writeChange: string | null, writeChecksum: string | null) =>
+    sha256Hex(JSON.stringify([...identity, writeChange, writeChecksum]));
+  // Native read-only opens may create/remove a zero-write WAL index. Preserve
+  // all real commit evidence, including changed-back rows and replacements.
+  const emptyReader =
+    !generation.journal &&
+    (generation.wal?.size ?? 0n) === 0n &&
+    (after === null || (change === "00000000" && checksum === "0000000000000000"));
+  return {
+    generation: fingerprint(change, checksum),
+    ...(after !== null &&
+    after.readUInt32LE(16) !== 0 &&
+    (generation.wal?.size ?? 0n) > 0n &&
+    change !== "00000000"
+      ? { rebuiltIndexAlternate: fingerprint("00000000", checksum) }
+      : {}),
+    ...(emptyReader
+      ? {
+          emptyReaderAlternate:
+            after === null ? fingerprint("00000000", "0000000000000000") : fingerprint(null, null),
+        }
+      : {}),
+  };
+}
+
 export function readUpdateDatabaseGenerations(paths: readonly string[]): UpdateDatabaseGenerations {
   return Object.fromEntries(
-    paths.map((pathname) => {
-      const entry = fs.lstatSync(pathname, { bigint: true, throwIfNoEntry: false });
-      if (!entry) {
-        if (
-          ["-wal", "-journal"].some((suffix) =>
-            fs.lstatSync(`${pathname}${suffix}`, { throwIfNoEntry: false }),
-          )
-        ) {
-          throw new Error(`Database is absent but retained journal data exists: ${pathname}`);
-        }
-        return [pathname, null];
-      }
-      if (!entry.isFile()) {
-        throw new Error(`Database generation requires a regular file: ${pathname}`);
-      }
-      const before = readWalIndexHeader(pathname);
-      const generation = readStableSqliteFileGeneration(pathname);
-      const content = readCommittedContent(pathname);
-      const current = readStableSqliteFileGeneration(pathname);
-      const after = readWalIndexHeader(pathname);
-      if (
-        !sameSqliteFileGeneration(generation, current) ||
-        (before === null ? after !== null : !after?.equals(before)) ||
-        (generation.wal && generation.wal.size > 0n && after?.[12] !== 1)
-      ) {
-        throw new Error(`SQLite WAL commit publication could not be verified: ${pathname}`);
-      }
-      // Checkpoints preserve iChange and the last committed frame checksum,
-      // including TRUNCATE, which resets frame count and salts.
-      // A reversed write leaving identical bytes and write evidence is
-      // indistinguishable from no write; restoring loses no later data.
-      return [
-        pathname,
-        sha256Hex(
-          JSON.stringify([
-            generation.database.dev.toString(),
-            generation.database.ino.toString(),
-            readDatabaseIdentityBirthtime(entry),
-            content,
-            after?.subarray(8, 12).toString("hex") ?? null,
-            after?.subarray(24, 32).toString("hex") ?? null,
-          ]),
-        ),
-      ];
-    }),
+    paths.map((pathname) => [
+      pathname,
+      readUpdateDatabaseGenerationObservation(pathname).generation,
+    ]),
   );
 }

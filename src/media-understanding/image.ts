@@ -1,7 +1,10 @@
+import { randomUUID } from "node:crypto";
+import { prepareHeadersForSimpleCompletion } from "@openclaw/ai/transports";
 import { clampPositiveTimerTimeoutMs } from "@openclaw/normalization-core/number-coercion";
 import { isPromiseLike } from "@openclaw/normalization-core/promise-like";
 import { isRecord } from "@openclaw/normalization-core/record-coerce";
 import { normalizeMediaProviderId } from "../../packages/media-understanding-common/src/provider-id.js";
+import { raceWithTimeout } from "../../packages/retry/src/index.js";
 import { isMinimaxVlmModel, minimaxUnderstandImage } from "../agents/minimax-vlm.js";
 import { requireApiKey, resolveApiKeyForProviderCore } from "../agents/model-auth.js";
 import { resolveProviderRequestCapabilities } from "../agents/provider-attribution.js";
@@ -20,6 +23,7 @@ import {
   hasImageReasoningOnlyResponse,
 } from "../agents/tools/image-tool.helpers.js";
 import { isSecretRef } from "../config/types.secrets.js";
+import { racePromiseWithAbortSignal } from "../infra/abort-signal.js";
 import { complete } from "../llm/stream.js";
 import type { AssistantMessage, Context, Model, ProviderStreamOptions } from "../llm/types.js";
 import { runPluginStreamConsumer } from "../plugins/plugin-instance-scope.js";
@@ -297,59 +301,36 @@ async function withImageDescriptionTimeout<T>(params: {
   createTimeoutError: (timeoutMs: number) => Error;
 }): Promise<T> {
   params.signal?.throwIfAborted();
-  if (params.timeoutMs === undefined && !params.signal) {
-    return await params.task;
+  const abortError = (signal: AbortSignal) =>
+    signal.reason instanceof Error
+      ? signal.reason
+      : new Error("image description aborted", { cause: signal.reason });
+  if (params.timeoutMs === undefined) {
+    return await racePromiseWithAbortSignal(params.task, params.signal, abortError);
   }
-  let timeout: NodeJS.Timeout | undefined;
-  let removeAbortListener: (() => void) | undefined;
-  const races: Promise<T>[] = [params.task];
-  if (params.timeoutMs !== undefined) {
-    races.push(
-      new Promise<never>((_, reject) => {
-        timeout = setTimeout(() => {
-          params.controller.abort();
-          reject(params.createTimeoutError(params.timeoutMs!));
-        }, params.timeoutMs);
-      }),
-    );
-  }
-  if (params.signal) {
-    races.push(
-      new Promise<never>((_, reject) => {
-        const onAbort = () => {
-          try {
-            params.signal?.throwIfAborted();
-          } catch (error) {
-            reject(
-              error instanceof Error
-                ? error
-                : new Error("image description aborted", { cause: error }),
-            );
-          }
-        };
-        params.signal?.addEventListener("abort", onAbort, { once: true });
-        removeAbortListener = () => params.signal?.removeEventListener("abort", onAbort);
-        if (params.signal?.aborted) {
-          onAbort();
-        }
-      }),
-    );
-  }
-  try {
-    return await Promise.race(races);
-  } finally {
-    removeAbortListener?.();
-    if (timeout) {
-      clearTimeout(timeout);
-    }
-  }
+  const timeoutMs = params.timeoutMs;
+  return await raceWithTimeout(
+    params.task,
+    timeoutMs,
+    () => {
+      params.controller.abort();
+      throw params.createTimeoutError(timeoutMs);
+    },
+    {
+      signal: params.signal,
+      onAbort: (signal) => {
+        throw abortError(signal);
+      },
+    },
+  );
 }
 
 export async function describeImagesWithModelPayloadTransformCore(
   params: ImagesDescriptionRequest,
   onPayload: ProviderStreamOptions["onPayload"],
 ): Promise<ImagesDescriptionResult> {
-  return await runWithAsyncWorkResources(async (onAcquired) => {
+  return await runWithAsyncWorkResources(async (onAcquired, captureWorkContext) => {
+    let runInRuntime = <T>(run: () => T): T => run();
     let assertResourcesOpen: (() => void) | undefined;
     const prompt = params.prompt ?? "Describe the image.";
     params.signal?.throwIfAborted();
@@ -364,11 +345,13 @@ export async function describeImagesWithModelPayloadTransformCore(
       params.provider,
     );
     let runtimeValue: string;
-    let model: Model | undefined;
+    let model: Model;
     const resolutionTask = trackAsyncWork(() =>
       resolveImageRuntime({ ...params, signal: requestSignal }, (resources) => {
         onAcquired({ release: async () => await resources[Symbol.asyncDispose]() });
         assertResourcesOpen = resources.assertResourcesOpen;
+        runInRuntime = resources.run ?? ((run) => run());
+        runInRuntime(captureWorkContext);
       }),
     );
 
@@ -388,146 +371,159 @@ export async function describeImagesWithModelPayloadTransformCore(
       if (!isMinimaxVlmModel(params.provider, params.model) || !isUnknownModelError(err)) {
         throw err;
       }
-      const fallback = await withImageDescriptionTimeout({
-        controller,
-        signal: params.signal,
-        timeoutMs: configuredTimeoutMs,
-        createTimeoutError: (timeoutMs) =>
-          buildImageDescriptionTimeoutError({ phase: "setup", timeoutMs }),
-        task: trackAsyncWork(() => resolveMinimaxVlmFallbackRuntime(params)),
-      });
-      return await describeImagesWithMinimax({
-        assertResourcesOpen,
-        runtimeValue: fallback.runtimeValue,
-        provider: params.provider,
-        modelId: params.model,
-        modelBaseUrl: fallback.modelBaseUrl,
-        prompt,
-        timeoutMs: params.timeoutMs,
-        images: params.images,
-        allowPrivateNetwork,
-        signal: params.signal,
-      });
-    }
-
-    const apiKey = runtimeValue;
-    params.signal?.throwIfAborted();
-    assertResourcesOpen?.();
-    const setupDurationMs = Date.now() - startedAtMs;
-
-    if (isMinimaxVlmModel(model.provider, model.id)) {
-      return await describeImagesWithMinimax({
-        assertResourcesOpen,
-        runtimeValue,
-        provider: model.provider,
-        modelId: model.id,
-        modelBaseUrl: model.baseUrl,
-        prompt,
-        timeoutMs: params.timeoutMs,
-        images: params.images,
-        request: getModelProviderRequestTransport(model),
-        signal: params.signal,
+      return await runInRuntime(async () => {
+        const fallback = await withImageDescriptionTimeout({
+          controller,
+          signal: params.signal,
+          timeoutMs: configuredTimeoutMs,
+          createTimeoutError: (timeoutMs) =>
+            buildImageDescriptionTimeoutError({ phase: "setup", timeoutMs }),
+          task: trackAsyncWork(() => resolveMinimaxVlmFallbackRuntime(params)),
+        });
+        return await describeImagesWithMinimax({
+          assertResourcesOpen,
+          runtimeValue: fallback.runtimeValue,
+          provider: params.provider,
+          modelId: params.model,
+          modelBaseUrl: fallback.modelBaseUrl,
+          prompt,
+          timeoutMs: params.timeoutMs,
+          images: params.images,
+          allowPrivateNetwork,
+          signal: params.signal,
+        });
       });
     }
 
-    const resolvedRuntimeContext = getResolvedImageRuntimeContext(model);
-    // Prepared auth may carry sentinel-protected request headers. Resolve them only at this
-    // final direct-completion boundary so provider SDKs never receive sentinel placeholders.
-    const requestModel = unwrapModelHeaderSentinelsForProviderEgress(
-      model,
-      "image description provider request",
-    );
-    const providerStreamFn = registerProviderStreamForModel({
-      model: requestModel,
-      cfg: resolvedRuntimeContext?.cfg ?? params.cfg,
-      agentDir: resolvedRuntimeContext?.agentDir ?? params.agentDir,
-      wrapProviderStream: true,
-      ...(resolvedRuntimeContext?.workspaceDir
-        ? { workspaceDir: resolvedRuntimeContext.workspaceDir }
-        : params.workspaceDir
-          ? { workspaceDir: params.workspaceDir }
-          : {}),
-    });
-
-    const promptInUserContent = shouldPlaceImagePromptInUserContent(model);
-    const context: Context = {
-      ...(promptInUserContent ? {} : { systemPrompt: prompt }),
-      messages: [
-        {
-          role: "user",
-          content: [
-            ...(promptInUserContent ? [{ type: "text" as const, text: prompt }] : []),
-            ...params.images.map((image) => ({
-              type: "image" as const,
-              data: image.buffer.toString("base64"),
-              mimeType: image.mime ?? "image/jpeg",
-            })),
-          ],
-          timestamp: Date.now(),
-        },
-      ],
-    };
-
-    const maxTokens = resolveImageToolMaxTokens(model.maxTokens, params.maxTokens);
-    const completeImage = async (retry = false) => {
+    return await runInRuntime(async () => {
+      captureWorkContext();
+      const apiKey = runtimeValue;
       params.signal?.throwIfAborted();
       assertResourcesOpen?.();
-      const payloadHandler = retry ? imageRetryPayloadHandler(onPayload) : onPayload;
-      const timeoutMs = configuredTimeoutMs;
-      const streamOptions = {
-        apiKey,
-        maxTokens,
-        signal: requestSignal,
-        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+      const setupDurationMs = Date.now() - startedAtMs;
+
+      if (isMinimaxVlmModel(model.provider, model.id)) {
+        return await describeImagesWithMinimax({
+          assertResourcesOpen,
+          runtimeValue,
+          provider: model.provider,
+          modelId: model.id,
+          modelBaseUrl: model.baseUrl,
+          prompt,
+          timeoutMs: params.timeoutMs,
+          images: params.images,
+          request: getModelProviderRequestTransport(model),
+          signal: params.signal,
+        });
+      }
+
+      const resolvedRuntimeContext = getResolvedImageRuntimeContext(model);
+      // Prepared auth may carry sentinel-protected request headers. Resolve them only at this
+      // final direct-completion boundary so provider SDKs never receive sentinel placeholders.
+      const requestModel = unwrapModelHeaderSentinelsForProviderEgress(
+        model,
+        "image description provider request",
+      );
+      const providerStreamFn = registerProviderStreamForModel({
+        model: requestModel,
+        cfg: resolvedRuntimeContext?.cfg ?? params.cfg,
+        agentDir: resolvedRuntimeContext?.agentDir ?? params.agentDir,
+        wrapProviderStream: true,
+        ...(resolvedRuntimeContext?.workspaceDir
+          ? { workspaceDir: resolvedRuntimeContext.workspaceDir }
+          : params.workspaceDir
+            ? { workspaceDir: params.workspaceDir }
+            : {}),
+      });
+
+      const promptInUserContent = shouldPlaceImagePromptInUserContent(model);
+      const context: Context = {
+        ...(promptInUserContent ? {} : { systemPrompt: prompt }),
+        messages: [
+          {
+            role: "user",
+            content: [
+              ...(promptInUserContent ? [{ type: "text" as const, text: prompt }] : []),
+              ...params.images.map((image) => ({
+                type: "image" as const,
+                data: image.buffer.toString("base64"),
+                mimeType: image.mime ?? "image/jpeg",
+              })),
+            ],
+            timestamp: Date.now(),
+          },
+        ],
+      };
+
+      const maxTokens = resolveImageToolMaxTokens(model.maxTokens, params.maxTokens);
+      // One image request carries one routing identity across the reasoning-only retry: re-rolling
+      // it per attempt would split a single image request across two provider conversations. The
+      // identity stays a routing header because a stream sessionId would also give unrelated
+      // providers prompt-cache affinity and retained WebSocket sessions.
+      const imageRequestHeaders = prepareHeadersForSimpleCompletion(requestModel, {
+        sessionId: randomUUID(),
         ...(requestModel.provider === "github-copilot"
           ? { headers: { "x-initiator": "user", "Copilot-Vision-Request": "true" } }
           : {}),
-        ...(payloadHandler ? { onPayload: payloadHandler } : {}),
+      });
+      const completeImage = async (retry = false) => {
+        params.signal?.throwIfAborted();
+        assertResourcesOpen?.();
+        const payloadHandler = retry ? imageRetryPayloadHandler(onPayload) : onPayload;
+        const timeoutMs = configuredTimeoutMs;
+        const streamOptions = {
+          apiKey,
+          maxTokens,
+          signal: requestSignal,
+          ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+          ...(imageRequestHeaders ? { headers: imageRequestHeaders } : {}),
+          ...(payloadHandler ? { onPayload: payloadHandler } : {}),
+        };
+        const task: Promise<AssistantMessage> = trackAsyncWork(() => {
+          if (!providerStreamFn) {
+            return complete(requestModel, context, streamOptions, assertResourcesOpen);
+          }
+          const stream = providerStreamFn(requestModel, context, streamOptions);
+          // Acquire consumption before yielding so retirement cannot strand the returned stream.
+          return runPluginStreamConsumer(stream, async () => await (await stream).result());
+        });
+        return await withImageDescriptionTimeout({
+          controller,
+          signal: params.signal,
+          timeoutMs,
+          createTimeoutError: (requestTimeoutMs) =>
+            buildImageDescriptionTimeoutError({
+              phase: "request",
+              timeoutMs: requestTimeoutMs,
+              setupDurationMs,
+            }),
+          task,
+        });
       };
-      const task: Promise<AssistantMessage> = trackAsyncWork(() => {
-        if (!providerStreamFn) {
-          return complete(requestModel, context, streamOptions, assertResourcesOpen);
-        }
-        const stream = providerStreamFn(requestModel, context, streamOptions);
-        // Acquire consumption before yielding so retirement cannot strand the returned stream.
-        return runPluginStreamConsumer(stream, async () => await (await stream).result());
-      });
-      return await withImageDescriptionTimeout({
-        controller,
-        signal: params.signal,
-        timeoutMs,
-        createTimeoutError: (requestTimeoutMs) =>
-          buildImageDescriptionTimeoutError({
-            phase: "request",
-            timeoutMs: requestTimeoutMs,
-            setupDurationMs,
-          }),
-        task,
-      });
-    };
 
-    const message = await completeImage();
-    try {
+      const message = await completeImage();
+      try {
+        const text = coerceImageAssistantText({
+          message,
+          provider: model.provider,
+          model: model.id,
+        });
+        return { text, model: model.id };
+      } catch (err) {
+        if (!isImageModelNoTextError(err) || !hasImageReasoningOnlyResponse(message)) {
+          throw err;
+        }
+      }
+
+      params.signal?.throwIfAborted();
+      const retryMessage = await completeImage(true);
       const text = coerceImageAssistantText({
-        message,
+        message: retryMessage,
         provider: model.provider,
         model: model.id,
       });
       return { text, model: model.id };
-    } catch (err) {
-      if (!isImageModelNoTextError(err) || !hasImageReasoningOnlyResponse(message)) {
-        throw err;
-      }
-    }
-
-    params.signal?.throwIfAborted();
-    const retryMessage = await completeImage(true);
-    const text = coerceImageAssistantText({
-      message: retryMessage,
-      provider: model.provider,
-      model: model.id,
     });
-    return { text, model: model.id };
   });
 }
 

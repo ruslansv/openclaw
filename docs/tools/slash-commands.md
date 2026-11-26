@@ -8,7 +8,14 @@ read_when:
   - Understanding how skill commands are registered
 ---
 
-The Gateway handles commands sent as standalone messages starting with `/`.
+The Gateway recognizes text slash commands, directives, and inline shortcuts only
+when the sender text starts with `/` (leading whitespace and channel-owned bot
+addressing are allowed). Ordinary prose and quotations such as
+`Send /model to choose another model.` stay unchanged.
+A leading directive can still be followed by a task or chained with other directives,
+for example `/think high /verbose on explain this code`. Once a message starts
+with `/`, existing chained directive parsing remains; this is not Markdown-aware
+quote parsing.
 Host-only bash commands use `! <cmd>` (with `/bash <cmd>` as an alias).
 
 When a conversation is bound to an ACP session, normal text routes to the ACP
@@ -25,8 +32,9 @@ command handling is enabled for the surface.
   </Card>
   <Card title="Directives" icon="sliders">
     `/think`, `/fast`, `/verbose`, `/trace`, `/reasoning`, `/elevated`,
-    `/exec`, `/model`, `/queue` — stripped from the message before the model
-    sees it. Most persist session settings when sent alone. `/exec` security
+    `/exec`, `/model`, `/queue` — interpreted before the model processes a
+    message. Most persist session settings when sent alone. The command and
+    delivered acknowledgement remain in conversation history. `/exec` security
     and approval options apply only to their message.
   </Card>
   <Card title="Inline shortcuts" icon="bolt">
@@ -37,19 +45,25 @@ command handling is enabled for the surface.
 
 <AccordionGroup>
   <Accordion title="Directive behavior details">
-    - Directives are stripped from the message before the model sees it.
+    - Inline directives are stripped from the task text before the model processes it.
       Removal leaves the remaining text's spacing and line endings intact,
       including code indentation. Only the recognized directive, its arguments,
       and an adjacent separator (or its own line ending when alone on a line)
       are removed. Text with no recognized directive is unchanged.
       Added prompt context is not scanned for text commands or stripped as directives.
+    - Integrations that wrap sender text in envelopes or sender labels must supply
+      clean command text as `CommandBody` or `BodyForCommands`. A wrapped `Body`
+      alone no longer exposes a command; a plain slash-leading `Body` still works.
+      A slash on a later line does not turn a prose message into a command.
     - In **directive-only** messages (the message is only directives), they
-      persist to the session and reply with an acknowledgement.
+      persist to the session and reply with an acknowledgement. Both the literal
+      command and its delivered acknowledgement are retained as user/assistant
+      messages for later turns.
       `/exec security=... ask=...` is the exception: these options apply only
       to the current message and never change later turns. Include them with
       the task. Use [session permission modes](/gateway/permission-modes) for
       session-wide policy. `/exec host=... node=...` still persists placement.
-    - In **normal chat** messages with other text, they act as inline hints and
+    - In **messages starting with a slash** that include task text, directives act as inline hints and
       do **not** persist session settings.
       Model selection is the exception: an authorized inline `/model` or
       configured `/<alias>` persists the session selection. Owner/admin `-a`
@@ -60,6 +74,20 @@ command handling is enabled for the surface.
       senders see directives treated as plain text.
   </Accordion>
 </AccordionGroup>
+
+Command replies delivered through the shared dispatcher are part of the conversation
+on every channel. Native command menus and button selections on Discord and
+Telegram, Slack argument menus, and Mattermost model pickers are also retained after delivery.
+These exchanges appear in session history and later model context. If a command
+reply is delivered while a turn is running, its exchange is recorded after that
+turn settles so the running answer is not interrupted.
+Login codes, pairing codes,
+login URLs, and sensitive `/config set` or `/debug set` values are redacted in the
+recorded copy; delivered instructions and command execution are unchanged.
+`/new` and `/reset` record their command and confirmation in the new session,
+without changing the old transcript. `/stop` records the command with its abort
+notice. `/btw` and `/side` remain ephemeral; ordinary message edits and deletions
+do not rewrite transcript history.
 
 <a id="config" />
 
@@ -78,7 +106,7 @@ command handling is enabled for the surface.
     plugins: false,
     debug: false,
     restart: true, // enables /restart and /update
-    ownerAllowFrom: ["discord:123456789012345678"],
+    ownerAllowFrom: ["discord:user:123456789012345678"],
     allowFrom: {
       "*": ["user1"],
       discord: ["user:123"],
@@ -99,6 +127,10 @@ command handling is enabled for the surface.
   `channels.<provider>.commands.native`. On Discord, `false` skips slash-command
   registration. Previously registered commands may stay visible until removed.
 </ParamField>
+
+The system prompt omits the `/reasoning` and `/status` hints when both text and
+native commands are disabled on the session's channel. Guidance uses channel-level
+native settings; per-account overrides may differ. Text-only surfaces keep the hints.
 
 <ParamField path="commands.nativeSkills" type='boolean | "auto"' default='"auto"'>
   Registers skill commands natively when supported. Auto: on for
@@ -142,9 +174,13 @@ command handling is enabled for the surface.
   first owner. Control UI pairing has an explicit owner checkbox. Authorized
   non-owners receive a refusal with the exact configuration command for their
   sender ID when using an owner-only command such as `/restart` or `/update`.
-  Use `channel:id` (for example, `discord:123456789012345678`). If an upgrade
-  leaves a legacy `channel:user:id` owner entry, run `openclaw doctor --fix`.
-  Doctor rewrites recognized channel entries and reports their list positions.
+  Use the channel's direct-user target, for example `discord:user:123456789012345678`
+  or `telegram:123456789`. Doctor preserves `user:` when the channel requires it
+  to distinguish users from shared conversations. This keeps the same owner usable
+  for both command authorization and heartbeat delivery.
+  If an older update removed that kind, run `openclaw doctor --fix`. Doctor restores
+  it only from matching config backup history; otherwise it reports the exact
+  owner entry to correct after you confirm the user ID.
 </ParamField>
 
 Channel plugins can enforce owner-only command access through their
@@ -272,7 +308,7 @@ plugins, and installed skills.
 
         **Scope in one line:** `-s` changes only this session, `-a` also updates the agent default, and `-g` also updates the shared global default. Without a flag, `agents.defaults.modelSelectionScope` applies when set. Omission changes only this session.
 
-        Configured `/<alias>` shorthands accept the same trailing scope and `--runtime` options as `/model <alias>`.
+        Configured `/<alias>` shorthands recognize aliases from `agents.defaults.models` and the current agent's `agents.entries.<id>.models`. They accept the same trailing scope and `--runtime` options as `/model <alias>`; another agent's aliases do not apply.
 
         | Goal | Command | Effect |
         | --- | --- | --- |
@@ -318,6 +354,7 @@ user skill directly.
     | --- | --- |
     | `/skill <name> [input]` | Run a skill by name |
     | `/learn [request]` | Draft one reviewable skill from the current conversation or named sources through [Skill Workshop](/tools/skill-workshop) |
+    | `/learn undo <id>` | Owner-only. Revert every skill change one background review made, as the notice's **Undo** button does |
     | `/loop [interval] <prompt>` | Owner-only. Repeat a prompt in this conversation; omit the interval for self-paced checks |
     | `/loop status` | Owner-only. List loops bound to this conversation |
     | `/loop stop [name]` | Owner-only. Stop matching loops bound to this conversation |
@@ -394,7 +431,7 @@ User-invocable skills are exposed as slash commands:
     By default, skill commands route to the model as a normal request.
 
     Skills can declare `command-dispatch: tool` to route directly to a tool
-    (deterministic, no model involvement).
+    (fixed rules, no model involvement).
 
   </Accordion>
   <Accordion title="Native command arguments">
@@ -422,6 +459,8 @@ use the Control UI Tools panel or config surfaces.
 ## `/loop`: recurring conversation work
 
 `/loop` is owner-only because it uses the cron control-plane tool. `/loop 5m check deploy status` asks the agent to create a fixed-cadence cron job in the current conversation. Without an interval, `/loop watch for new issues` creates a self-paced loop that checks more often while active and backs off toward 1 hour while quiet. `/loop status` lists the conversation's loop jobs. `/loop stop [name]` removes them.
+
+Multiline prompts retain their line breaks and indentation. Generated loop names collapse whitespace onto one line; the recurring prompt keeps the complete text.
 
 ## `/model`: model selection
 
@@ -580,6 +619,8 @@ tool output).
 
 `/btw` is a quick side question about the current session context. Alias: `/side`.
 
+Questions can span multiple lines or start on the line after `/btw` or `/side`. Pasted errors, blank lines, and indentation are preserved in the question.
+
 ```text
 /btw what are we doing right now?
 /side what changed while the main run continued?
@@ -606,11 +647,12 @@ See [BTW side questions](/tools/btw) for the full behavior.
     - **Native Discord commands:** `agent:<agentId>:discord:slash:<userId>`
     - **Native Slack commands:** `agent:<agentId>:slack:slash:<userId>` (prefix configurable via `channels.slack.slashCommand.sessionPrefix`)
     - **Native Telegram commands:** run in the chat session like text commands.
+    - Native commands entering shared reply dispatch restore an archived command-source session in place before execution. The session ID and history are retained. Restart-recovery tombstones, active worker placement, and non-human or unauthorized requests remain blocked with recovery guidance; archive and retention policies are unchanged. Discord's direct status and picker shortcuts do not use this dispatch path.
     - **`/login`** requires a private chat or Control UI session. It shows provider buttons without starting sign-in. API keys and local setup use the Control UI handoff. `/login codex` still selects OpenAI device pairing. Retry messages name the exact connection command.
     - **`/login openrouter`** sends a browser sign-in action through the Gateway's managed HTTPS address. Approve access in your browser, then return to chat for the saved result. See [OpenRouter](/providers/openrouter#getting-started) for address requirements. Use `/login cancel` to cancel a pending sign-in.
     - After login, model restrictions can prompt **Show all provider models** or **Keep current restrictions**. Credentials stay saved either way, and the question does not block another sign-in. An expired question or changed restrictions opens a fresh choice without signing in again. `/login cancel` can cancel the pending question without removing saved credentials.
     - Chat login applies saved credentials directly to the running Gateway. If sign-in status cannot be confirmed, use `/login refresh`, then `/models`; you do not need to repeat authentication.
-    - **`/stop`** targets the active chat session to abort the current run.
+    - **`/stop`** targets the active chat session to abort the selected run and stop its ordinary Gateway or sandbox commands, including commands that already yielded a process handle. Later model runs, commands, and queued input remain untouched while Stop prepares cancellation. It waits for command cleanup and reports an error if cleanup cannot be confirmed. Services started with `background: true` keep running; stop those separately with their process handle.
 
   </Accordion>
   <Accordion title="Slack specifics">
@@ -621,7 +663,7 @@ See [BTW side questions](/tools/btw) for the full behavior.
   </Accordion>
   <Accordion title="Fast path and inline shortcuts">
     - Command-only messages from allowlisted senders are handled immediately (bypass queue + model).
-    - Inline shortcuts (`/help`, `/commands`, `/status`, `/whoami`) also work embedded in normal messages and are stripped before the model sees the remaining text.
+    - Inline shortcuts (`/help`, `/commands`, `/status`, `/whoami`) can accompany task text in messages starting with `/`, and are stripped before the model sees the remaining text. Mid-sentence mentions such as `Please explain /status` do not run a shortcut.
     - In Control UI, every non-skill slash command can be selected in the middle of a draft. The command runs separately, only the command invocation is removed, and the surrounding draft remains unsent.
     - In Control UI (WebChat), selecting a skill from slash completion inserts the existing `$skill-name` reference into the message (for example, `Please use $weather to check Sydney`).
     - Inline command dispatch follows the same connection, permission, and confirmation checks as sending that command by itself. Typing slash-like prose without selecting or submitting the completion does not execute it.

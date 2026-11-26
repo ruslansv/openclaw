@@ -35,7 +35,17 @@ export type FinishUpdateParams = UpdateRestartParams & {
   candidateSchemaVersions?: OpenClawSchemaVersions;
   previousSchemaVersions?: OpenClawSchemaVersions;
   previousVerified?: boolean;
+  /** Prevent the driver's progress observer from re-opening state during a restart. */
+  suspendProgress?: () => () => void;
   originalManagedServiceRuntime?: OriginalManagedServiceRuntime;
   activationConfig?: import("./update-command-config-snapshot.js").UpdateConfigSnapshot;
   rollbackBlockedReason?: "state-migrated-no-rollback" | "rollback-state-unverified";
+};
+
+export type FinishUpdateOptions = {
+  candidateRuntime?: boolean;
+  /** Set by the candidate after it adopts restart and terminal reporting. */
+  adoptedFinalization?: true;
+  onGatewayStartAttempted?: () => void;
+  beforeFinalization?: () => Promise<void>;
 };

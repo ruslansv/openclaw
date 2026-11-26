@@ -12,7 +12,11 @@ import {
 import type { PluginHostCleanupResult } from "../plugins/host-hook-cleanup.types.js";
 import { withPluginHttpRouteRegistry } from "../plugins/http-registry.js";
 import { PluginInstanceDrainTimeoutError } from "../plugins/plugin-instance-error.js";
-import { getPluginInstance, type PluginInstanceHandle } from "../plugins/plugin-instance-scope.js";
+import {
+  getPluginInstance,
+  pluginInvocationContext,
+  type PluginInstanceHandle,
+} from "../plugins/plugin-instance-scope.js";
 import type { PluginRegistry } from "../plugins/registry-types.js";
 import { disposePluginRegistryInstances } from "../plugins/runtime.js";
 import {
@@ -24,13 +28,35 @@ import type { GatewayPluginReloadStatus } from "./server-plugin-runtime-generati
 
 const PLUGIN_RELOAD_ADMITTED_WORK_TIMEOUT_MS = 60_000;
 
-class PluginAdmittedWorkTimeoutError extends Error {
-  constructor(pluginIds: ReadonlySet<string>, cause: PluginHostCleanupTimeoutError) {
+/** Automatic reload waits outside admission; this error carries observation, not authority. */
+export class PluginReloadDeferredError extends Error {
+  readonly appliesWhen =
+    "After retained plugin work and previous cleanup finish, or after a Gateway restart. The previous plugin configuration remains active until then.";
+
+  constructor(
+    message: string,
+    readonly instances: readonly PluginInstanceHandle[],
+    readonly priorCleanup?: Promise<unknown>,
+  ) {
+    super(message);
+  }
+}
+
+export class PluginAdmittedWorkTimeoutError extends Error {
+  /** Previous-generation instances whose pre-stop drain expired, from the failing registry. */
+  readonly instances: readonly PluginInstanceHandle[];
+
+  constructor(
+    pluginIds: ReadonlySet<string>,
+    instances: readonly PluginInstanceHandle[],
+    cause: PluginHostCleanupTimeoutError,
+  ) {
     const ids = [...pluginIds].join(", ");
     super(
-      `plugin ${ids} admitted work did not settle within 60s; the previous plugin generation stays active. Use \`openclaw plugins reload ${[...pluginIds].join(" ")} --wait\` to wait until it finishes.`,
+      `plugin ${ids} admitted work did not settle within 60s; the previous plugin generation stays active. Use \`openclaw plugins reload ${[...pluginIds].join(" ")} --wait\` to wait until it finishes. If an agent turn holds this plugin, end that turn first or use the plugins tool with action reloadAndResume; waiting inside the same turn cannot make progress.`,
       { cause },
     );
+    this.instances = instances;
   }
 }
 
@@ -47,7 +73,14 @@ export function createPluginReloadCleanup({
   recordWarning,
   retainRetirement,
   waitForDrain = false,
+  priorCleanup,
 }: {
+  priorCleanup?: () =>
+    | {
+        settled: Promise<unknown>;
+        instances: readonly PluginInstanceHandle[];
+      }
+    | undefined;
   waitForDrain?: boolean;
   previousRegistry: PluginRegistry;
   changedPluginIds: Set<string>;
@@ -58,7 +91,10 @@ export function createPluginReloadCleanup({
   log: ReturnType<typeof createSubsystemLogger>;
   recordCleanup: (result: PluginHostCleanupResult) => void;
   recordWarning: (warning: string) => void;
-  retainRetirement: (retire: () => Promise<PluginHostCleanupResult>) => void;
+  retainRetirement: (
+    retire: () => Promise<PluginHostCleanupResult>,
+    instances: readonly PluginInstanceHandle[],
+  ) => void;
 }) {
   let pendingServiceCleanup: ReturnType<typeof getPluginServiceCleanupSettlement>;
   let admittedWorkDeadlineAtMs: number | undefined;
@@ -163,7 +199,27 @@ export function createPluginReloadCleanup({
         const errors = await withPluginHostCleanupTimeout(
           `plugin ${record.id} resources`,
           async () => {
-            const result = await getPluginInstance(record)?.dispose();
+            const instance = getPluginInstance(record);
+            const result = await instance?.dispose(
+              instance.disposing
+                ? undefined
+                : async () => {
+                    const { runPluginHostLifecycleCleanup } =
+                      await import("../plugins/host-hook-cleanup.js");
+                    const host = await runPluginHostLifecycleCleanup({
+                      registry,
+                      pluginId: record.id,
+                      reason: "restart",
+                    });
+                    recordCleanup(host);
+                    if (host.failures.length) {
+                      throw new AggregateError(
+                        host.failures.map(({ error }) => error),
+                        `Plugin ${record.id} lifecycle cleanup failed`,
+                      );
+                    }
+                  },
+            );
             return collectResourceFailures(result?.errors ?? []);
           },
         );
@@ -230,22 +286,28 @@ export function createPluginReloadCleanup({
     const errors: unknown[] = [];
     // A caller's deadline cannot release rejected B/C ownership. Retain the raw
     // completion with the Gateway, including failures that must block later retries.
-    retainRetirement(async () => {
-      const failures: unknown[] = [];
-      await attempt(failures, async () => {
-        await services?.stop({ strict: true, pluginIds: changedPluginIds });
-      });
-      const result = await disposePluginRegistryInstances(registry, previousRegistry);
-      for (const { error, hookId } of result.failures) {
-        failures.push(
-          ...(hookId === "instance" ? await collectResourceFailures([error]) : [error]),
-        );
-      }
-      if (failures.length) {
-        throw new AggregateError(failures, "Unpublished plugin resource cleanup failed");
-      }
-      return result;
-    });
+    retainRetirement(
+      async () => {
+        const failures: unknown[] = [];
+        await attempt(failures, async () => {
+          await services?.stop({ strict: true, pluginIds: changedPluginIds });
+        });
+        const result = await disposePluginRegistryInstances(registry, previousRegistry);
+        for (const { error, hookId } of result.failures) {
+          failures.push(
+            ...(hookId === "instance" ? await collectResourceFailures([error]) : [error]),
+          );
+        }
+        if (failures.length) {
+          throw new AggregateError(failures, "Unpublished plugin resource cleanup failed");
+        }
+        return result;
+      },
+      registry.plugins.flatMap((record) => {
+        const instance = getPluginInstance(record);
+        return instance ? [instance] : [];
+      }),
+    );
     for (const record of registry.plugins) {
       if (!previousRegistry.plugins.includes(record)) {
         // Disposal joins admitted consumers before running the legacy stop hook,
@@ -275,16 +337,18 @@ export function createPluginReloadCleanup({
       throw new AggregateError(errors, "Unpublished plugin resource cleanup failed");
     }
   };
+  const previousInstances = (pluginIds: ReadonlySet<string>) =>
+    previousRegistry.plugins.flatMap((record) => {
+      const instance = pluginIds.has(record.id) && getPluginInstance(record);
+      return instance ? [instance] : [];
+    });
   const drainRetainedWork = async (
     pluginIds: ReadonlySet<string>,
     signal: AbortSignal,
     reportStatus: (status: GatewayPluginReloadStatus) => void,
     { includeConsumers = false, includeCalls = false } = {},
   ) => {
-    const instances = previousRegistry.plugins.flatMap((record) => {
-      const instance = pluginIds.has(record.id) && getPluginInstance(record);
-      return instance ? [instance] : [];
-    });
+    const instances = previousInstances(pluginIds);
     const count = instances.reduce(
       (total, instance) =>
         total + instance.retainedWorkCount + (includeCalls ? instance.ordinaryCallCount : 0),
@@ -308,7 +372,7 @@ export function createPluginReloadCleanup({
       );
     } catch (error) {
       if (error instanceof PluginHostCleanupTimeoutError) {
-        throw new PluginAdmittedWorkTimeoutError(pluginIds, error);
+        throw new PluginAdmittedWorkTimeoutError(pluginIds, instances, error);
       }
       throw error;
     }
@@ -316,12 +380,16 @@ export function createPluginReloadCleanup({
   return {
     attempt,
     drainRetainedWork,
-    stopPreviousServices: async (services: PluginServicesHandle | null, strict: boolean) => {
+    stopPreviousServices: async (
+      services: PluginServicesHandle | null,
+      strict: boolean,
+      pluginIds: ReadonlySet<string> = changedPluginIds,
+    ) => {
       try {
         await services?.stop({
           strict: true,
           deadlineAtMs: Date.now() + PLUGIN_SERVICE_REPLACEMENT_STOP_TIMEOUT_MS,
-          pluginIds: changedPluginIds,
+          pluginIds,
         });
       } catch (error) {
         pendingServiceCleanup = strict ? getPluginServiceCleanupSettlement(error) : undefined;
@@ -370,21 +438,47 @@ export function createPluginReloadCleanup({
       pendingServiceCleanup && pendingServiceCleanup.error !== error
         ? new AggregateError([pendingServiceCleanup.error, error], "Previous plugin cleanup failed")
         : error,
-    reserveResourceHandoff: (pluginIds: ReadonlySet<string>) => {
+    assertAutomaticReloadIdle: (pluginIds: ReadonlySet<string>) => {
+      const cleanup = priorCleanup?.();
+      const instances = [
+        ...new Set([...previousInstances(pluginIds), ...(cleanup?.instances ?? [])]),
+      ];
+      if (
+        cleanup ||
+        instances.some((instance) => instance.retainedWorkCount || instance.ordinaryCallCount)
+      ) {
+        throw new PluginReloadDeferredError(
+          "Plugin " +
+            [...pluginIds].join(", ") +
+            " reload is waiting for retained work, calls, or previous cleanup; the previous plugin configuration remains active.",
+          instances,
+          cleanup?.settled,
+        );
+      }
+    },
+    assertResourceHandoff: (pluginIds: ReadonlySet<string>) => {
       const releases: Array<() => void> = [];
-      const release = () => releases.splice(0).forEach((close) => close());
-      try {
-        for (const record of previousRegistry.plugins) {
-          const instance = pluginIds.has(record.id) && getPluginInstance(record);
-          if (instance) {
-            releases.push(instance.reserveReplacement());
+      const heldInstances = pluginInvocationContext.getStore()?.retainedInstances;
+      for (const record of previousRegistry.plugins) {
+        if (pluginIds.has(record.id)) {
+          const instance = getPluginInstance(record);
+          if (instance?.hasActiveCall) {
+            throw new Error(
+              `Plugin ${record.id} cannot replace itself from its own active call; retry after the call finishes.`,
+            );
+          }
+          // A turn retains its instances between callbacks; waiting here would wait on itself.
+          if (instance && heldInstances?.includes(instance)) {
+            throw new Error(
+              `Plugin ${record.id} cannot replace itself from its own active turn; retry after the turn finishes.`,
+            );
           }
         }
-      } catch (error) {
-        release();
-        throw error;
       }
-      return release;
+      for (const instance of previousInstances(pluginIds)) {
+        releases.push(instance.reserveReplacement());
+      }
+      return () => releases.forEach((release) => release());
     },
     drainInstances,
     drainMemory: async (drain: () => Promise<{ errors: readonly unknown[] }>) => {
@@ -415,14 +509,14 @@ export function createPluginReloadCleanup({
       pluginIds: ReadonlySet<string>,
       signal: AbortSignal,
       reportStatus: (status: GatewayPluginReloadStatus) => void,
-      assertCurrent: () => void,
+      checkpoint: () => Promise<void>,
     ) => {
       // Sidecars release their capability consumers before finite work and callbacks drain.
       await drainRetainedWork(pluginIds, signal, reportStatus, {
         includeConsumers: true,
         includeCalls: true,
       });
-      assertCurrent();
+      await checkpoint();
       if (retainedWorkQueued) {
         recordWarning("Plugin replacement waited for retained work to finish.");
       }
@@ -432,7 +526,7 @@ export function createPluginReloadCleanup({
         }
       } catch (error) {
         if (error instanceof PluginHostCleanupTimeoutError) {
-          throw new PluginAdmittedWorkTimeoutError(pluginIds, error);
+          throw new PluginAdmittedWorkTimeoutError(pluginIds, previousInstances(pluginIds), error);
         }
         throw error;
       }

@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { createOpenClawStateLeaseLostError } from "./openclaw-state-lease-error.js";
 import { withOpenClawStateLeaseWorkerAdmission } from "./openclaw-state-lease-worker-owner.js";
 import { OpenClawStateLeaseError, withOpenClawStateLease } from "./openclaw-state-lease.js";
 
@@ -16,7 +17,13 @@ vi.mock("./openclaw-state-lease-worker-storage.js", () => ({
   acquireLease: async () => ({ kind: "acquired", expiresAt: fixture.expiresAt }),
   createOpenClawStateLeaseWorkerStorage: fixture.forbiddenSqlite,
 }));
+// mock-isolation: Keep SQLite/storage outside this synthetic native-admission fixture.
 vi.mock("./openclaw-state-lease-storage.js", () => ({
+  createOpenClawStateLeaseLostErrorFromDatabase: (
+    identity: Parameters<typeof createOpenClawStateLeaseLostError>[0],
+    _database: unknown,
+    cause?: unknown,
+  ) => createOpenClawStateLeaseLostError(identity, cause),
   prepareLeaseDatabase: fixture.forbiddenSqlite,
   resolveLeaseDatabasePath: () => "/synthetic-state/lease.sqlite",
   verifyOpenClawStateLeaseOwnership: () => {
@@ -49,6 +56,25 @@ beforeEach(() => {
 afterEach(() => {
   expect(fixture.forbiddenSqlite).not.toHaveBeenCalled();
   vi.useRealTimers();
+});
+
+it("keeps a lease with a worker expiry 30 days ahead alive", async () => {
+  fixture.expiresAt = Date.now() + 30 * 24 * 60 * 60_000;
+  await withOpenClawStateLease(
+    {
+      scope: "projects.checkout",
+      key: "synthetic-clock-skew",
+      database: { scope: "shared" },
+      leaseMs: 1_000,
+      waitMs: 0,
+    },
+    async (lease) => {
+      await vi.advanceTimersByTimeAsync(100);
+      expect(lease.signal.aborted).toBe(false);
+      lease.assertOwned();
+    },
+  );
+  expect(vi.getTimerCount()).toBe(0);
 });
 
 it.each(["live", "expired", "renewed"] as const)(

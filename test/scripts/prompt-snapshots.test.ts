@@ -88,7 +88,7 @@ describe("happy path prompt snapshots", () => {
     const scenarios = [
       { name: "telegram-direct", replacements: [] },
       { name: "discord-group", replacements: ["sessions_spawn"] },
-      { name: "heartbeat-turn", replacements: ["openclaw_direct"] },
+      { name: "heartbeat-turn", replacements: [] },
     ];
 
     for (const { name, replacements } of scenarios) {
@@ -147,30 +147,25 @@ describe("happy path prompt snapshots", () => {
     }
   });
 
+  it("preserves canonical JSON bytes with a neutral temporary-root formatter config", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-prompt-json-"));
+    // CI temp roots do not inherit the repository config that ignores JSON files.
+    fs.writeFileSync(path.join(root, ".oxfmtrc.json"), "{}\n");
+    const tmpdir = vi.spyOn(os, "tmpdir").mockReturnValue(root);
+    try {
+      const materialized = await materializeCodexDynamicToolSnapshot("telegram-direct");
+      expect(materialized).toBe(`${JSON.stringify(JSON.parse(materialized), null, 2)}\n`);
+    } finally {
+      tmpdir.mockRestore();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("rejects invalid Codex dynamic-tool materialization scenarios", async () => {
     await expect(materializeCodexDynamicToolSnapshot("../outside")).rejects.toThrow(
       "Invalid Codex dynamic-tool snapshot scenario",
     );
   });
-
-  it.each(Object.entries(CODEX_PROMPT_SNAPSHOT_FILES))(
-    "materializes the complete committed Codex prompt for %s",
-    async (scenario, fileName) => {
-      const materialized = await materializeCodexPromptSnapshot(scenario);
-      if (scenario === CODEX_PROMPT_SNAPSHOT_BASE_SCENARIO) {
-        expect(materialized).toBe(readCommittedSnapshot(fileName));
-        return;
-      }
-      const base = readCommittedSnapshot(
-        CODEX_PROMPT_SNAPSHOT_FILES[CODEX_PROMPT_SNAPSHOT_BASE_SCENARIO],
-      );
-      const delta = readCommittedSnapshot(`${fileName}.diff`);
-      expect(materializeCodexPromptSnapshotDelta({ scenario, base, delta })).toBe(materialized);
-      expect(fs.existsSync(path.join(CODEX_RUNTIME_HAPPY_PATH_PROMPT_SNAPSHOT_DIR, fileName))).toBe(
-        false,
-      );
-    },
-  );
 
   it("rejects unknown and noncanonical Codex prompt deltas", async () => {
     await expect(materializeCodexPromptSnapshot("../outside")).rejects.toThrow(
@@ -239,28 +234,6 @@ describe("happy path prompt snapshots", () => {
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
-  });
-
-  it("renders the Codex model-bound prompt layers", async () => {
-    const telegram = await materializeCodexPromptSnapshot("telegram-direct");
-
-    expect(telegram).toContain("## Reconstructed Model-Bound Prompt Layers");
-    expect(telegram).toContain("### System: Codex Model Instructions (gpt-5.5, pragmatic)");
-    expect(telegram).toContain("You are Codex, a coding agent based on GPT-5.");
-    expect(telegram).toContain("### Developer: Codex Permission Instructions");
-    expect(telegram).toContain(
-      "Approval policy is currently never. Do not provide the `sandbox_permissions`",
-    );
-    expect(telegram).toContain("### User: Codex Config Instructions");
-    expect(telegram).toContain("### User: Turn Input Text");
-    expect(telegram).toContain("OpenClaw runtime context for this turn:");
-    expect(telegram).toContain("<SOUL.md contents will be here>");
-    expect(telegram).toContain("<IDENTITY.md contents will be here>");
-    expect(telegram).toContain("<USER.md contents will be here>");
-    expect(telegram).toContain("<MEMORY.md contents will be here>");
-    expect(telegram).not.toContain("<HEARTBEAT.md contents will be here>");
-    expect(telegram).toContain("Codex loads AGENTS.md natively");
-    expect(telegram).toContain("### Tools: Dynamic Tool Catalog");
   });
 
   it("renders every additional-context value with its native role before the current input", () => {

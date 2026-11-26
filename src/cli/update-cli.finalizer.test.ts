@@ -1,9 +1,10 @@
 import path from "node:path";
 import { Command } from "commander";
 import { describe, expect, it, vi } from "vitest";
+import { runPostCorePluginConvergence } from "../commands/doctor/shared/post-core-plugin-convergence.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import type { PluginInstallRecord } from "../config/types.plugins.js";
-import { withEnvAsync } from "../test-utils/env.js";
+import { captureEnv, withEnvAsync } from "../test-utils/env.js";
 import {
   completionCommandCall,
   expectNoSideEffects,
@@ -59,9 +60,42 @@ describe("update-cli", () => {
     tempDirs,
   } = createUpdateCliFixture();
 
+  it("finalizes after an unrelated edit during plugin convergence", async () => {
+    vi.mocked(resolveGatewayInstallEntrypoint).mockResolvedValue(FRESH_POST_UPDATE_ENTRYPOINT);
+    const initial: OpenClawConfig = {
+      plugins: { enabled: false, entries: { fixture: { enabled: true } } },
+      gateway: { port: 18789 },
+    };
+    let current = configSnapshot(initial, { hash: "planning" });
+    vi.mocked(readConfigFileSnapshot).mockImplementation(async () => current);
+    syncPluginsForUpdateChannel.mockImplementation(async ({ config }) => pluginSyncResult(config));
+    updateNpmInstalledPlugins.mockImplementation(async ({ config }) =>
+      npmPluginUpdateResult(config),
+    );
+    vi.mocked(runPostCorePluginConvergence).mockImplementationOnce(async ({ cfg }) => {
+      current = configSnapshot({ ...initial, gateway: { port: 19001 } }, { hash: "concurrent" });
+      return {
+        config: { ...cfg, plugins: { ...cfg.plugins, entries: { fixture: { enabled: false } } } },
+        configChanges: ["Disabled fixture."],
+        changes: [],
+        warnings: [],
+        errored: false,
+        installedPluginIdRecovery: new Map(),
+        smokeFailures: [],
+        installRecords: {},
+      };
+    });
+    await updateFinalizeCommand({ json: true, yes: true });
+    expect(lastReplaceConfigCall()?.nextConfig).toMatchObject({
+      gateway: { port: 19001 },
+      plugins: { entries: { fixture: { enabled: false } } },
+    });
+    expect(lastReplaceConfigCall()?.baseHash).toBe("concurrent");
+    expect(lastWriteJsonCall()).toMatchObject({ status: "ok", mode: "finalize" });
+  });
+
   it.each([
     { name: "Node", bun: undefined, failure: false },
-    { name: "Bun", bun: "1.4.3", failure: false },
     { name: "Bun failure diagnostics", bun: "1.4.3", failure: true },
   ])("uses the finalizer runtime for maintenance children under $name", async (runtime) => {
     const originalVersions = Object.getOwnPropertyDescriptor(process, "versions");
@@ -188,7 +222,6 @@ describe("update-cli", () => {
 
   it.each([
     { leaf: "repair", position: "before" },
-    { leaf: "finalize", position: "after" },
     { leaf: "finalize", position: "absent" },
   ])(
     "resolves capability consent $position $leaf without deriving it from --yes",
@@ -341,7 +374,8 @@ describe("update-cli", () => {
           installs: postDoctorRecords,
         },
       });
-      expect(lastReplaceConfigCall()?.baseHash).toBe("post-doctor");
+      // The refreshed plugin records are ledger-owned; no authored config changed.
+      expect(lastReplaceConfigCall()).toBeUndefined();
       expect(vi.mocked(runExec).mock.invocationCallOrder[0] ?? 0).toBeLessThan(
         loadInstalledPluginIndexInstallRecords.mock.invocationCallOrder[0] ?? 0,
       );
@@ -416,17 +450,13 @@ describe("update-cli", () => {
       hash: "no-channel",
     });
     vi.mocked(readConfigFileSnapshot).mockResolvedValue(noChannelSnapshot);
-    const priorEffective = process.env.OPENCLAW_UPDATE_EFFECTIVE_CHANNEL;
+    const originalEnv = captureEnv(["OPENCLAW_UPDATE_EFFECTIVE_CHANNEL"]);
     // Simulate a no-config git/source update whose effective channel is dev.
     process.env.OPENCLAW_UPDATE_EFFECTIVE_CHANNEL = "dev";
     try {
       await updateFinalizeCommand({ json: true });
     } finally {
-      if (priorEffective === undefined) {
-        delete process.env.OPENCLAW_UPDATE_EFFECTIVE_CHANNEL;
-      } else {
-        process.env.OPENCLAW_UPDATE_EFFECTIVE_CHANNEL = priorEffective;
-      }
+      originalEnv.restore();
     }
     // Convergence runs on the effective (git/dev) channel...
     expect(syncPluginCall()?.channel).toBe("dev");

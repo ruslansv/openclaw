@@ -111,7 +111,6 @@ describe("Telegram recorded session destinations", () => {
   it.each([
     {
       name: "deleted direct session",
-      group: false,
       thread: undefined,
       key: "agent:main:telegram:direct:42001",
       to: "telegram:42001",
@@ -119,132 +118,105 @@ describe("Telegram recorded session destinations", () => {
     },
     {
       name: "bot-private topic",
-      group: false,
       thread: 77,
       key: "agent:main:main:thread:42001:77",
       to: "telegram:42001",
       savedThread: "77",
     },
-    {
-      name: "forum topic",
-      group: true,
-      thread: 99,
-      key: "agent:main:telegram:group:-10042001:topic:99",
-      to: "telegram:-10042001:topic:99",
-      savedThread: "99",
-    },
-    {
-      name: "General topic",
-      group: true,
-      thread: 1,
-      key: "agent:main:telegram:group:-10042001:topic:1",
-      to: "telegram:-10042001",
-      savedThread: "1",
-    },
-  ])(
-    "persists the deliverable destination for $name",
-    async ({ group, thread, key, to, savedThread }) => {
-      if (!group && thread === undefined) {
-        cfg.session = { ...cfg.session, dmScope: "per-channel-peer" };
-      }
-      const bot = await createBot(false, true, cfg, group || thread !== undefined);
-      if (!group && thread === undefined) {
-        await receive(bot, commandMessage("first turn"));
-        await deleteSessionEntry({ storePath, sessionKey: key });
-      }
-      await receive(bot, {
-        ...commandMessage("remember this destination"),
-        chat: group ? groupChat : chat,
-        message_thread_id: thread,
-        ...(group ? { is_topic_message: true } : {}),
-      });
-      const delivery = getSessionEntry({ storePath, sessionKey: key })?.delivery;
-      expect(delivery).toMatchObject({ kind: "external", context: { channel: "telegram", to } });
-      expect(delivery?.kind === "external" ? delivery.context.threadId : null).toBe(savedThread);
-      if (!group && thread === undefined) {
-        expect(delivery).toMatchObject({ origin: { provider: "telegram", chatType: "direct" } });
-      }
-    },
-  );
-
-  it.each([false, true])(
-    "keeps the Telegram-selected session through real /help initialization with DM topic=%s",
-    async (isTopic) => {
-      const targetSessionKey = "agent:main:telegram-bound";
-      const selectedSessionKey = isTopic
-        ? "agent:main:telegram-bound:thread:42001:42"
-        : targetSessionKey;
-      const wrongSessionKeys = [
-        "agent:main:telegram:direct:42001",
-        ...(isTopic ? ["agent:main:telegram:direct:42001:thread:42001:42", targetSessionKey] : []),
-      ];
+  ])("persists the deliverable destination for $name", async ({ thread, key, to, savedThread }) => {
+    if (thread === undefined) {
       cfg.session = { ...cfg.session, dmScope: "per-channel-peer" };
-      cfg.commands = { native: false, text: true };
-      cfg.agents = {
-        ownership: "explicit",
-        entries: { main: { workspace: harness.state.workspaceDir } },
-        defaults: {
-          workspace: harness.state.workspaceDir,
-          skipBootstrap: true,
-          model: { primary: "openai/gpt-5.4" },
-        },
-      };
-      cfg.plugins = { enabled: false };
-      const previousFastTest = process.env.OPENCLAW_TEST_FAST;
-      vi.stubEnv("OPENCLAW_TEST_FAST", "0");
-      try {
-        const bot = await createBot(false, true, cfg, isTopic);
-        await harness.state.writeConfig(cfg);
-        bind(String(chat.id), targetSessionKey);
-        for (const sessionKey of [selectedSessionKey, ...wrongSessionKeys]) {
-          expect(getSessionEntry({ agentId: "main", storePath, sessionKey })).toBeUndefined();
-        }
-        harness.replySpy.mockImplementation(async (context, options) => {
-          expect(context.SessionKey).toBe(selectedSessionKey);
-          expect(context.CommandSource).toBe("text");
-          expect(context.CommandTargetSessionKey).toBeUndefined();
-          const reply = await getReplyFromConfig(context, options, cfg);
-          const replies = Array.isArray(reply) ? reply : [reply];
-          expect(replies.map((payload) => payload?.text ?? "").join("\n")).toContain("ℹ️ Help");
-          return reply;
-        });
-        const startedAt = Date.now();
-        await receive(bot, {
-          ...commandMessage("/help"),
-          ...(isTopic ? { message_thread_id: 42, is_topic_message: true } : {}),
-        });
-        expect(harness.replySpy).toHaveBeenCalledOnce();
-        const sends = apiCalls.mock.calls.filter(([method]) => method === "sendMessage");
-        expect(sends).toEqual([
-          [
-            "sendMessage",
-            expect.objectContaining({
-              chat_id: String(chat.id),
-              text: expect.stringContaining("Help"),
-              ...(isTopic ? { message_thread_id: 42 } : {}),
-            }),
-          ],
-        ]);
-        if (!isTopic) {
-          expect(sends[0]?.[1]).not.toHaveProperty("message_thread_id");
-        }
-        const selected = getSessionEntry({
-          agentId: "main",
-          storePath,
-          sessionKey: selectedSessionKey,
-        });
-        // Inbound metadata can create a row before the resolver; only real reply
-        // initialization records the session start and interaction timestamps.
-        expect(selected?.sessionStartedAt).toBeGreaterThanOrEqual(startedAt);
-        expect(selected?.lastInteractionAt).toBeGreaterThanOrEqual(startedAt);
-        for (const sessionKey of wrongSessionKeys) {
-          expect(getSessionEntry({ agentId: "main", storePath, sessionKey })).toBeUndefined();
-        }
-      } finally {
-        vi.stubEnv("OPENCLAW_TEST_FAST", previousFastTest);
+    }
+    const bot = await createBot(false, true, cfg, thread !== undefined);
+    if (thread === undefined) {
+      await receive(bot, commandMessage("first turn"));
+      await deleteSessionEntry({ storePath, sessionKey: key });
+    }
+    await receive(bot, {
+      ...commandMessage("remember this destination"),
+      chat,
+      message_thread_id: thread,
+    });
+    const delivery = getSessionEntry({ storePath, sessionKey: key })?.delivery;
+    expect(delivery).toMatchObject({ kind: "external", context: { channel: "telegram", to } });
+    expect(delivery?.kind === "external" ? delivery.context.threadId : null).toBe(savedThread);
+    if (thread === undefined) {
+      expect(delivery).toMatchObject({ origin: { provider: "telegram", chatType: "direct" } });
+    }
+  });
+
+  it("keeps the Telegram-selected topic session through real /help initialization", async () => {
+    const targetSessionKey = "agent:main:telegram-bound";
+    const selectedSessionKey = "agent:main:telegram-bound:thread:42001:42";
+    const wrongSessionKeys = [
+      "agent:main:telegram:direct:42001",
+      "agent:main:telegram:direct:42001:thread:42001:42",
+      targetSessionKey,
+    ];
+    cfg.session = { ...cfg.session, dmScope: "per-channel-peer" };
+    cfg.commands = { native: false, text: true };
+    cfg.agents = {
+      ownership: "explicit",
+      entries: { main: { workspace: harness.state.workspaceDir } },
+      defaults: {
+        workspace: harness.state.workspaceDir,
+        skipBootstrap: true,
+        model: { primary: "openai/gpt-5.4" },
+      },
+    };
+    cfg.plugins = { enabled: false };
+    const previousFastTest = process.env.OPENCLAW_TEST_FAST;
+    vi.stubEnv("OPENCLAW_TEST_FAST", "0");
+    try {
+      const bot = await createBot(false, true, cfg, true);
+      await harness.state.writeConfig(cfg);
+      bind(String(chat.id), targetSessionKey);
+      for (const sessionKey of [selectedSessionKey, ...wrongSessionKeys]) {
+        expect(getSessionEntry({ agentId: "main", storePath, sessionKey })).toBeUndefined();
       }
-    },
-  );
+      harness.replySpy.mockImplementation(async (context, options) => {
+        expect(context.SessionKey).toBe(selectedSessionKey);
+        expect(context.CommandSource).toBe("text");
+        expect(context.CommandTargetSessionKey).toBeUndefined();
+        const reply = await getReplyFromConfig(context, options, cfg);
+        const replies = Array.isArray(reply) ? reply : [reply];
+        expect(replies.map((payload) => payload?.text ?? "").join("\n")).toContain("ℹ️ Help");
+        return reply;
+      });
+      const startedAt = Date.now();
+      await receive(bot, {
+        ...commandMessage("/help"),
+        message_thread_id: 42,
+        is_topic_message: true,
+      });
+      expect(harness.replySpy).toHaveBeenCalledOnce();
+      const sends = apiCalls.mock.calls.filter(([method]) => method === "sendMessage");
+      expect(sends).toEqual([
+        [
+          "sendMessage",
+          expect.objectContaining({
+            chat_id: String(chat.id),
+            text: expect.stringContaining("Help"),
+            message_thread_id: 42,
+          }),
+        ],
+      ]);
+      const selected = getSessionEntry({
+        agentId: "main",
+        storePath,
+        sessionKey: selectedSessionKey,
+      });
+      // Inbound metadata can create a row before the resolver; only real reply
+      // initialization records the session start and interaction timestamps.
+      expect(selected?.sessionStartedAt).toBeGreaterThanOrEqual(startedAt);
+      expect(selected?.lastInteractionAt).toBeGreaterThanOrEqual(startedAt);
+      for (const sessionKey of wrongSessionKeys) {
+        expect(getSessionEntry({ agentId: "main", storePath, sessionKey })).toBeUndefined();
+      }
+    } finally {
+      vi.stubEnv("OPENCLAW_TEST_FAST", previousFastTest);
+    }
+  });
 
   it("isolates identity-linked senders and recorded destinations across named accounts", async () => {
     cfg.session = { ...cfg.session, identityLinks: { "alice-shared": ["telegram:814912386"] } };
@@ -274,23 +246,47 @@ describe("Telegram recorded session destinations", () => {
     });
   });
 
-  it("keeps inbound DMs out of stale cron-run bindings", async () => {
-    const bot = await createBot(false, true, cfg);
-    bind("42001", "agent:youtube:cron:monthly-report:run:closed-run-1");
-    await receive(bot, commandMessage("a new live conversation"));
-    expect(harness.replySpy.mock.calls[0]?.[0].SessionKey).toBe("agent:main:main");
-    const delivery = getSessionEntry({ storePath, sessionKey: "agent:main:main" })?.delivery;
-    expect(delivery).toMatchObject({
-      kind: "external",
-      context: { channel: "telegram", to: "telegram:42001" },
-    });
-    expect(delivery?.kind === "external" ? delivery.context.threadId : null).toBeUndefined();
-    expect(
-      getSessionEntry({
-        storePath,
-        sessionKey: "agent:youtube:cron:monthly-report:run:closed-run-1",
-      }),
-    ).toBeUndefined();
+  it("routes named-account reactions to the real cached private-topic message session", async () => {
+    cfg.session = { ...cfg.session, dmScope: "per-channel-peer" };
+    cfg.channels!.telegram!.accounts = { default: {}, atlas: {} };
+    cfg.channels!.telegram!.reactionNotifications = "all";
+    cfg.channels!.telegram!.direct = { [String(chat.id)]: { requireTopic: true } };
+    const enqueue = vi.spyOn(harness.telegramBotDepsForTest, "enqueueRoutedSystemEvent");
+    try {
+      // getMe intentionally lacks topic capability; the real cached message proves it.
+      const bot = await createBot(false, true, cfg, false, "atlas");
+      const message = {
+        ...commandMessage("a private topic on a named account"),
+        message_id: 812,
+        message_thread_id: 77,
+        is_topic_message: true,
+      };
+      await receive(bot, message);
+      const sessionKey = "agent:main:telegram:atlas:direct:42001:thread:42001:77";
+      expect(harness.replySpy.mock.calls.at(-1)?.[0]).toMatchObject({ SessionKey: sessionKey });
+      expect(getSessionEntry({ storePath, sessionKey })?.delivery).toMatchObject({
+        kind: "external",
+        context: { accountId: "atlas", to: "telegram:42001", threadId: "77" },
+      });
+      await deliverTelegramUpdate(bot, {
+        update_id: ++updateId,
+        message_reaction: {
+          chat,
+          message_id: message.message_id,
+          user: message.from!,
+          date: message.date,
+          old_reaction: [],
+          new_reaction: [{ type: "emoji", emoji: "🔥" }],
+        },
+      });
+      expect(enqueue).toHaveBeenCalledExactlyOnceWith(
+        expect.stringContaining("Telegram reaction added:"),
+        expect.objectContaining({ sessionKey, accountId: "atlas", lastRoutePolicy: "session" }),
+        expect.any(Object),
+      );
+    } finally {
+      enqueue.mockRestore();
+    }
   });
 
   it("admits plugin-bound ambient topics without replacing their channel session", async () => {

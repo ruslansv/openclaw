@@ -13,7 +13,10 @@ import { GatewayServiceStopUnsafeError } from "../../daemon/service-inspection-e
 import type { GatewayServiceState } from "../../daemon/service-types.js";
 import type { CallGatewayCliOptions } from "../../gateway/call.js";
 import { GATEWAY_STALE_INSTALL_CLOSE_REASON } from "../../gateway/stale-install.js";
-import { createGatewayCloseTransportError } from "../../gateway/transport-error.js";
+import {
+  createGatewayCloseTransportError,
+  createGatewayTimeoutTransportError,
+} from "../../gateway/transport-error.js";
 import type { PortUsage } from "../../infra/ports-types.js";
 import { DEFAULT_UPDATE_STEP_TIMEOUT_MS } from "../../infra/update-run-timeouts.js";
 
@@ -36,8 +39,12 @@ vi.mock("../../gateway/local-http-probe.js", () => ({
     resolveWebSocketTarget: async () => ({ url: "ws://127.0.0.1:18789" }),
   }),
 }));
+// mock-isolation: Drain policy uses explicit fixture credentials, independent of device storage.
 vi.mock("../daemon-cli/restart-health-probe.js", () => ({
-  resolveGatewayRestartProbeContext: async () => ({ config: {}, auth: {} }),
+  resolveGatewayRestartProbeContext: async () => ({
+    config: {},
+    auth: { token: "fixture-token" },
+  }),
 }));
 vi.mock("./update-command-service-plan.js", () => ({
   resolveUpdatedGatewayRestartPort: async () => 18789,
@@ -153,7 +160,7 @@ function fixture(
       return options.resident ?? { pid: 42, shutdownBudget: { timeoutMs: 25_000 } };
     }
     if (request.method === "system.info") {
-      return { pid: 42, processInstanceId: "resident-instance" };
+      return { pid: options.resident?.pid ?? 42, processInstanceId: "resident-instance" };
     }
     if (request.method === "gateway.suspend.prepare") {
       const observed = expectDefined(
@@ -220,16 +227,66 @@ it.each([
   },
 );
 
-it("waits for admitted work to become idle before stopping", async () => {
-  const f = fixture({ observations: [draining("embedded-run", "1 active agent turn"), ready()] });
-  const running = withGatewayMaintenanceDrain(f.params, f.stop);
-  await vi.advanceTimersByTimeAsync(0);
-  expect(f.events).toEqual(["status", "observe:draining"]);
+it.each(["running", "stopped"] as const)(
+  "waits for resident work even when the service reports %s",
+  async (status) => {
+    const f = fixture({ observations: [draining("embedded-run", "1 active agent turn"), ready()] });
+    f.params.state.running = status === "running";
+    f.params.state.runtime = { status, pid: 42 };
+    const running = withGatewayMaintenanceDrain(f.params, f.stop);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.events).toEqual(["status", "observe:draining"]);
+    expect(f.stop).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(100);
+    await expect(running).resolves.toBe("stopped");
+    expect(f.events).toEqual(["status", "observe:draining", "observe:ready", "stop"]);
+    expect(f.warn).not.toHaveBeenCalled();
+  },
+);
+
+it.each([
+  { status: "stopped", port: "free", skip: true },
+  { status: "running", port: "free", skip: false },
+  { status: "unknown", port: "free", skip: false },
+  { status: "stopped", port: "busy", skip: false },
+  { status: "stopped", port: "unknown", skip: false },
+] as const)(
+  "handles connection refusal with a $status service and $port port (skip=$skip)",
+  async ({ status, port, skip }) => {
+    const f = fixture();
+    f.params.state.running = status === "running";
+    f.params.state.runtime = { status };
+    mocks.call.mockRejectedValue(
+      Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" }),
+    );
+    mocks.portUsage.mockResolvedValue({ port: 18789, status: port, listeners: [], hints: [] });
+    if (!skip) {
+      await expectNormalDeadline(f);
+      return;
+    }
+    const running = withGatewayMaintenanceDrain({ ...f.params, timeoutMs: undefined }, f.stop);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.stop).toHaveBeenCalledOnce();
+    await expect(running).resolves.toBe("stopped");
+    expect(f.warn).not.toHaveBeenCalled();
+  },
+);
+
+it("retains stop authority after checking an offline Gateway port", async () => {
+  const f = fixture();
+  f.params.state.running = false;
+  f.params.state.runtime = { status: "stopped" };
+  mocks.call.mockRejectedValue(
+    Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" }),
+  );
+  mocks.portUsage.mockImplementation(async () => {
+    f.loseAuthority();
+    return { port: 18789, status: "free", listeners: [], hints: [] };
+  });
+  const outcome = withGatewayMaintenanceDrain(f.params, f.stop).catch((error: unknown) => error);
+  await vi.advanceTimersByTimeAsync(f.params.timeoutMs);
+  expect(await outcome).toMatchObject({ message: "service operation authority lost" });
   expect(f.stop).not.toHaveBeenCalled();
-  await vi.advanceTimersByTimeAsync(100);
-  await expect(running).resolves.toBe("stopped");
-  expect(f.events).toEqual(["status", "observe:draining", "observe:ready", "stop"]);
-  expect(f.warn).not.toHaveBeenCalled();
 });
 
 it.each(["admitted work", "published resident", "expired observation"] as const)(
@@ -369,6 +426,77 @@ it.each(["ready", "draining"] as const)(
   },
 );
 
+it("allows a 24-second handoff without extending other RPC timeouts", async () => {
+  const f = fixture({ observations: [ready()] });
+  const original = mocks.call.getMockImplementation()!;
+  mocks.call.mockImplementation((request: CallGatewayCliOptions) => {
+    if (request.method !== "gateway.suspend.handoff") {
+      return original(request);
+    }
+    return new Promise((resolve, reject) => {
+      const deadline = setTimeout(
+        () => reject(new Error("transport deadline")),
+        request.timeoutMs ?? undefined,
+      );
+      setTimeout(() => {
+        clearTimeout(deadline);
+        resolve(original(request));
+      }, 24_000);
+    });
+  });
+  const running = withGatewayMaintenanceDrain(
+    { ...f.params, drainPolicy: "interrupt-after-drain" },
+    f.stop,
+  );
+  await vi.advanceTimersByTimeAsync(24_000);
+  await expect(running).resolves.toBe("stopped");
+  expect(f.events).not.toContain("resume");
+  for (const [request] of mocks.call.mock.calls) {
+    expect(request.timeoutMs).toBe(request.method === "gateway.suspend.handoff" ? 30_000 : 10_000);
+  }
+});
+
+it.each(["timeout", "terminal-refusal"] as const)(
+  "preserves a %s handoff error without replaying the stop",
+  async (reason) => {
+    const f = fixture({ observations: [ready()] });
+    const terminalPersistence = { count: 1, oldestAgeMs: 25_000, runIds: ["fixture-run"] };
+    const failure =
+      reason === "timeout"
+        ? createGatewayTimeoutTransportError({
+            timeoutMs: 30_000,
+            requestDispatched: true,
+            connectionDetails: {
+              url: "ws://127.0.0.1:18789",
+              urlSource: "local loopback",
+              message: "Gateway target: ws://127.0.0.1:18789",
+            },
+          })
+        : new GatewayProtocolRequestError({
+            code: "UNAVAILABLE",
+            message: "terminal persistence pending",
+            details: { terminalPersistence },
+          });
+    const original = mocks.call.getMockImplementation()!;
+    mocks.call.mockImplementation((request: CallGatewayCliOptions) => {
+      if (request.method === "gateway.suspend.handoff") {
+        throw failure;
+      }
+      return original(request);
+    });
+    await expect(
+      withGatewayMaintenanceDrain({ ...f.params, drainPolicy: "interrupt-after-drain" }, f.stop),
+    ).rejects.toBe(failure);
+    expect(
+      mocks.call.mock.calls.filter(([request]) => request.method === "gateway.suspend.handoff"),
+    ).toHaveLength(1);
+    expect(f.events).not.toContain("stop");
+    if (reason === "terminal-refusal") {
+      expect(failure).toMatchObject({ details: { terminalPersistence } });
+    }
+  },
+);
+
 it.each(["busy", "expired", "unknown-custody", "held-custody", "unavailable"] as const)(
   "refuses immutable interruption with a %s lifecycle observation",
   async (reason) => {
@@ -461,6 +589,25 @@ it.each([25_000, 325_000])(
   },
 );
 
+it("warns when resume fails without replacing the native stop error", async () => {
+  const f = fixture();
+  const failure = new Error("native stop failed");
+  f.stop.mockRejectedValue(failure);
+  const call = mocks.call.getMockImplementation()!;
+  mocks.call.mockImplementation(async (request: CallGatewayCliOptions) => {
+    if (request.method === "gateway.suspend.resume") {
+      throw new Error("resume transport failed");
+    }
+    return await call(request);
+  });
+  await expect(withGatewayMaintenanceDrain(f.params, f.stop)).rejects.toBe(failure);
+  expect(f.warn).toHaveBeenCalledWith(
+    expect.stringMatching(
+      /resident-suspension.*resume transport failed.*the Gateway reopens admission automatically when the lease expires \(within 2 minutes\)/,
+    ),
+  );
+});
+
 it.each(["authority", "boot"] as const)(
   "refuses a changed %s while observing the resident",
   async (change) => {
@@ -473,6 +620,41 @@ it.each(["authority", "boot"] as const)(
       change === "authority" ? "service operation authority lost" : "Gateway process changed",
     );
     expect(f.events).toEqual(change === "authority" ? ["status", "observe:ready"] : ["status"]);
+    expect(f.stop).not.toHaveBeenCalled();
+  },
+);
+
+// Runtime recovery reruns a Gateway whose Node fails admission under another
+// Node: systemd's main process is the launcher and its child serves (#202954).
+it.each([
+  { listener: { pid: 43, ppid: 42 }, explicit: false, stops: true },
+  { listener: { pid: 43, ppid: 42 }, explicit: true, stops: true },
+  { listener: { pid: 43, ppid: 7 }, explicit: false, stops: false },
+  { listener: { pid: 44, ppid: 42 }, explicit: false, stops: false },
+])(
+  "drains a resident $listener.pid served under launcher $listener.ppid (explicit=$explicit, stops=$stops)",
+  async ({ listener, explicit, stops }) => {
+    const f = fixture({ resident: { pid: 43 } });
+    mocks.portUsage.mockResolvedValue({
+      port: 18789,
+      status: "busy",
+      listeners: [listener],
+      hints: [],
+    });
+    const running = withGatewayMaintenanceDrain(
+      { ...f.params, ...(explicit ? { drainPolicy: "interrupt-after-drain" as const } : {}) },
+      f.stop,
+    );
+    if (stops) {
+      await expect(running).resolves.toBe("stopped");
+      expect(f.events).toEqual(
+        explicit
+          ? ["status", "observe:ready", "handoff", "stop"]
+          : ["status", "observe:ready", "stop"],
+      );
+      return;
+    }
+    await expect(running).rejects.toThrow("Gateway process changed");
     expect(f.stop).not.toHaveBeenCalled();
   },
 );

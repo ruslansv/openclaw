@@ -1,3 +1,4 @@
+import { asOptionalRecord } from "@openclaw/normalization-core/record-coerce";
 import { describe, expect, it } from "vitest";
 import type { Model } from "../types.js";
 import { createZeroUsage } from "../usage.test-support.js";
@@ -57,6 +58,67 @@ function geminiToolReplayContext(
 }
 
 describe("openai completions params", () => {
+  describe("LiteLLM tool signatures", () => {
+    const signature = "SIG-LITELLM-OPAQUE==";
+    const model = makeCompletionsModel({
+      id: "gemini-3-flash-preview",
+      provider: "custom-litellm",
+      baseUrl: "https://proxy.example.test/v1",
+    });
+
+    it("captures LiteLLM provider-specific signature fields from the stream", async () => {
+      const output = createAssistantOutput(model);
+      const chunks = [
+        makeCompletionsChunk({
+          tool_calls: [
+            {
+              index: 0,
+              id: "call_abc",
+              type: "function",
+              function: { name: "echo_value", arguments: "{}" },
+              provider_specific_fields: { thought_signature: signature },
+            },
+          ],
+        }),
+        makeCompletionsChunk({}, "tool_calls"),
+      ];
+      await processCompletionsStream(streamChunks(chunks), output, model, { push() {} });
+      expectRecordFields(output.content[0], { type: "toolCall", thoughtSignature: signature });
+    });
+
+    it.each([
+      { scenario: "same route", thoughtSignature: signature, replay: true },
+      { scenario: "different API", thoughtSignature: signature, sourceApi: "openai-responses" },
+      { scenario: "reasoning details", thoughtSignature: '{"type":"reasoning.encrypted"}' },
+      { scenario: "skip validator", thoughtSignature: "skip_thought_signature_validator" },
+      { scenario: "truncation", thoughtSignature: "SIG..." },
+    ])(
+      "replays only complete same-route signatures: $scenario",
+      ({ thoughtSignature, sourceApi, replay }) => {
+        const params = buildOpenAICompletionsParams(
+          model,
+          geminiToolReplayContext(model, {
+            thoughtSignature,
+            sourceApi,
+            includeUserAndResult: true,
+          }),
+          undefined,
+        );
+        const assistant = params.messages
+          .map(asOptionalRecord)
+          .find((message) => message?.role === "assistant");
+        const calls = assistant?.tool_calls;
+        const call = Array.isArray(calls) ? calls[0] : undefined;
+        expect(call).toBeDefined();
+        if (replay) {
+          expect(call).toHaveProperty("provider_specific_fields.thought_signature", signature);
+        } else {
+          expect(call).not.toHaveProperty("provider_specific_fields");
+        }
+      },
+    );
+  });
+
   describe("Gemini thought_signature round-trip on OpenAI-compatible completions", () => {
     const geminiModel = makeCompletionsModel({
       id: "gemini-3-flash-preview",
@@ -174,42 +236,24 @@ describe("openai completions params", () => {
       );
     });
 
-    it("uses the Gemini skip-validator signature when no thought_signature was captured", () => {
-      const params = buildOpenAICompletionsParams(
-        geminiModel,
-        geminiToolReplayContext(geminiModel),
-        undefined,
-      ) as { messages: Array<Record<string, unknown>> };
+    it.each(["gemini-3-flash-preview", "gemini-3.8-flash", "gemini-4-argon"])(
+      "uses the skip-validator signature for unsigned %s replay",
+      (id) => {
+        const target = { ...geminiModel, id };
+        const params = buildOpenAICompletionsParams(
+          target,
+          geminiToolReplayContext(target),
+          undefined,
+        ) as { messages: Array<Record<string, unknown>> };
 
-      const assistant = params.messages.find((message) => message.role === "assistant") as
-        | { tool_calls?: Array<{ extra_content?: { google?: { thought_signature?: string } } }> }
-        | undefined;
-      expect(assistant?.tool_calls?.[0]?.extra_content?.google?.thought_signature).toBe(
-        "skip_thought_signature_validator",
-      );
-    });
-
-    it("falls back to skip_thought_signature_validator when a captured same-route Gemini 3 signature is truncated", () => {
-      // Compaction-truncated sig: 109 chars, length mod 4 == 1.
-      // Same-route assistant tool-call whose captured thoughtSignature is truncated.
-      // The guard should fall back to the sentinel instead of dropping the field.
-      const params = buildOpenAICompletionsParams(
-        geminiModel,
-        geminiToolReplayContext(geminiModel, {
-          arguments: { value: "repro" },
-          thoughtSignature:
-            "CmcBjz1rX55U6JcpC2oZVTk40Kx6nVK8LKzbl61rOFztcvSdL7pdIvBEDyJLRqWrPVpdD+rj3GsJ3f9PG6b2Ry2UnK38+dInfGIlJbXHt++EC",
-        }),
-        undefined,
-      ) as { messages: Array<Record<string, unknown>> };
-
-      const assistant = params.messages.find((message) => message.role === "assistant") as
-        | { tool_calls?: Array<{ extra_content?: { google?: { thought_signature?: string } } }> }
-        | undefined;
-      expect(assistant?.tool_calls?.[0]?.extra_content?.google?.thought_signature).toBe(
-        "skip_thought_signature_validator",
-      );
-    });
+        const assistant = params.messages.find((message) => message.role === "assistant") as
+          | { tool_calls?: Array<{ extra_content?: { google?: { thought_signature?: string } } }> }
+          | undefined;
+        expect(assistant?.tool_calls?.[0]?.extra_content?.google?.thought_signature).toBe(
+          "skip_thought_signature_validator",
+        );
+      },
+    );
 
     it("drops the field when the model is not Gemini 3 and the captured same-route signature is truncated", () => {
       // gemini-2.5-pro: requiresGoogleCompatToolCallThoughtSignature returns false,
@@ -257,28 +301,5 @@ describe("openai completions params", () => {
         | undefined;
       expect(assistant?.tool_calls?.[0]?.extra_content).toBeUndefined();
     });
-
-    it.each([
-      ["gemini-pro-latest", "Gemini Pro Latest"],
-      ["gemini-flash-latest", "Gemini Flash Latest"],
-      ["gemini-flash-lite-latest", "Gemini Flash Lite Latest"],
-    ])(
-      "uses the Gemini skip-validator signature for unsigned tool calls on %s",
-      (modelId, modelName) => {
-        const latestModel = { ...geminiModel, id: modelId, name: modelName };
-        const params = buildOpenAICompletionsParams(
-          latestModel,
-          geminiToolReplayContext(latestModel),
-          undefined,
-        ) as { messages: Array<Record<string, unknown>> };
-
-        const assistant = params.messages.find((message) => message.role === "assistant") as
-          | { tool_calls?: Array<{ extra_content?: { google?: { thought_signature?: string } } }> }
-          | undefined;
-        expect(assistant?.tool_calls?.[0]?.extra_content?.google?.thought_signature).toBe(
-          "skip_thought_signature_validator",
-        );
-      },
-    );
   });
 });

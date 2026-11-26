@@ -179,6 +179,7 @@ describe("openclaw.chat hosted lifecycle", () => {
         operationalRunInstance,
         approvalAuthority: authority,
         fullPermission,
+        assertAutoApproveChangesCurrent: fullPermission ? () => {} : undefined,
         gatewayContextResolver: () => liveContext,
         approvalSignals: [controller.signal],
         ...(loss === "worker" ? { workerTurnClaim } : {}),
@@ -186,9 +187,7 @@ describe("openclaw.chat hosted lifecycle", () => {
       const requestResponses = makeRespond();
       const rootsAtResponse: number[] = [];
       const persistedHistoryAtResponse: unknown[][] = [];
-      const appendHistory = fullPermission
-        ? transcriptStoreMocks.appendTranscriptTurn
-        : transcriptStoreMocks.appendTranscriptTurnAsync;
+      const appendHistory = transcriptStoreMocks.appendTurn;
       const pendingChat = withGatewayToolCallerIdentity(identity, () =>
         handleGatewayRequest({
           req: {

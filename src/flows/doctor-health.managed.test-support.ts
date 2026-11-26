@@ -50,6 +50,8 @@ import { runDoctorHealthFlow } from "./doctor-health.js";
 const { mocks } = await import("./doctor-health.test-support.js");
 
 type DoctorManagedRepairOutcome =
+  | "interactive-ready"
+  | "interactive-declined"
   | "ready"
   | "archive-verification"
   | "clean-stopped-repair"
@@ -67,6 +69,7 @@ type DoctorManagedRepairOutcome =
   | "config-refused"
   | "workspace-cleanup-failed"
   | "approvals-malformed"
+  | "approvals-malformed-canonical"
   | "approvals-conflicting"
   | "approvals-migrated"
   | "restart-unhealthy"
@@ -80,7 +83,9 @@ export function registerDoctorManagedRepairTests(outcomes: readonly DoctorManage
       await withOpenClawTestState({ scenario: "minimal" }, async (state) => {
         // These cases own managed agent repair after shared-state initialization.
         materializeSharedStateDatabase(state.env);
-        const clean = outcome.startsWith("clean-") || outcome.startsWith("update-");
+        const interactive = outcome.startsWith("interactive-");
+        const declined = outcome === "interactive-declined";
+        const clean = declined || outcome.startsWith("clean-") || outcome.startsWith("update-");
         const archiveVerification = outcome === "archive-verification";
         const current = clean || archiveVerification;
         const inspectionOnly = outcome === "clean-force-inspect";
@@ -109,20 +114,20 @@ export function registerDoctorManagedRepairTests(outcomes: readonly DoctorManage
         mocks.config.mockReturnValue(cfg);
         const configBefore = fs.readFileSync(state.configPath);
         const approvalsCase = outcome.startsWith("approvals-");
-        const approvalsBlocked = approvalsCase && outcome !== "approvals-migrated";
+        const approvalsBlocked = outcome === "approvals-malformed";
+        const approvalsRetained = approvalsCase && outcome !== "approvals-migrated";
         const approvalsPath = state.statePath("exec-approvals.json");
         const canonicalApprovals = {
           version: 1 as const,
           defaults: { security: "deny" as const },
           agents: {},
         };
-        const approvalsBefore =
-          outcome === "approvals-malformed"
-            ? '{"version":1,"agents":'
-            : serializeExecApprovals({ version: 1, defaults: { security: "full" }, agents: {} });
+        const approvalsBefore = outcome.startsWith("approvals-malformed")
+          ? '{"version":1,"agents":'
+          : serializeExecApprovals({ version: 1, defaults: { security: "full" }, agents: {} });
         if (approvalsCase) {
           fs.writeFileSync(approvalsPath, approvalsBefore);
-          if (outcome === "approvals-conflicting") {
+          if (outcome === "approvals-conflicting" || outcome === "approvals-malformed-canonical") {
             writeExecApprovalsConfigRow({
               db: openOpenClawStateDatabase({ env: state.env }).db,
               file: canonicalApprovals,
@@ -212,20 +217,27 @@ export function registerDoctorManagedRepairTests(outcomes: readonly DoctorManage
         });
         const restart = vi.fn(async () => {
           events.push("restart");
-          if (outcome === "ready") {
+          if (outcome === "ready" || outcome === "interactive-ready") {
             for (const agentId of ["main", "research"]) {
               expect(() =>
                 assertNoOpenClawAgentDatabaseLeases(agentId, { env: state.env }),
               ).not.toThrow();
             }
           }
-          for (const agentId of ["main", "research"]) {
-            const reopened = openOpenClawAgentDatabase({ agentId, env: state.env });
-            expect(reopened.db.prepare("PRAGMA user_version").get()?.user_version).toBe(
-              OPENCLAW_AGENT_SCHEMA_VERSION,
-            );
+          // A refusal before schema convergence restores the captured service,
+          // whose prior runtime already served this state. Other cases prove that
+          // the candidate can reopen every migrated database before health passes.
+          if (outcome !== "repair-failed" && outcome !== "config-refused") {
+            for (const agentId of ["main", "research"]) {
+              const reopened = openOpenClawAgentDatabase({ agentId, env: state.env });
+              expect(reopened.db.prepare("PRAGMA user_version").get()?.user_version).toBe(
+                OPENCLAW_AGENT_SCHEMA_VERSION,
+              );
+            }
           }
-          running = true;
+          // An unhealthy restart leaves the service down; a running service with
+          // unverified readiness is a warning, covered by the readiness tests.
+          running = outcome !== "restart-unhealthy";
           return { outcome: "completed" as const };
         });
         const start = vi.fn(async () => {
@@ -254,14 +266,25 @@ export function registerDoctorManagedRepairTests(outcomes: readonly DoctorManage
           }),
           readLoadState: async () => ({ status: running ? "loaded" : "not-loaded" }),
           isLoaded: async () => running,
-          isEnabled: async () => running,
+          // Stopping the process leaves the native autostart policy unchanged.
+          isEnabled: async () => true,
           stop,
           start,
           restart,
         });
         mocks.runContributions.mockImplementation(async (ctx) => {
           events.push("repair");
-          expect(ctx.gatewayMaintenanceActive).toBe(!inspectionOnly);
+          expect(ctx.gatewayMaintenanceActive).toBe(!inspectionOnly && !declined);
+          if (interactive) {
+            expect(ctx.prompter.shouldRepair).toBe(false);
+            expect(running).toBe(declined);
+            expect(
+              await ctx.prompter.confirmAutoFix({
+                message: "Apply a selected repair?",
+                initialValue: true,
+              }),
+            ).toBe(false);
+          }
           if (clean || archiveVerification) {
             return;
           }
@@ -283,10 +306,17 @@ export function registerDoctorManagedRepairTests(outcomes: readonly DoctorManage
                 doctorOnlyStateMigrations: true,
               }),
             });
-            expect(approvals.warnings.length > 0).toBe(approvalsBlocked);
+            expect(approvals.warnings.length > 0).toBe(approvalsRetained);
+            expect(approvals.warningDisposition).toBe(
+              approvalsRetained && !approvalsBlocked ? "recoverable" : undefined,
+            );
             await collectSecurityWarnings(ctx.cfg, state.env);
           }
-          if (outcome === "ready" || outcome === "store-close-failed") {
+          if (
+            outcome === "ready" ||
+            outcome === "interactive-ready" ||
+            outcome === "store-close-failed"
+          ) {
             // Later diagnostics reopen runtime handles after the migration closes its own.
             const reopened = openOpenClawAgentDatabase({ agentId: "main", env: state.env });
             openOpenClawAgentDatabase({ agentId: "research", env: state.env });
@@ -318,6 +348,14 @@ export function registerDoctorManagedRepairTests(outcomes: readonly DoctorManage
           }
         });
         const runtime = { log: vi.fn(), error: vi.fn(), exit: vi.fn() };
+        if (declined) {
+          mocks.lint.mockImplementation(async (diagnosticRuntime) => {
+            expect(running).toBe(true);
+            expect(events).toEqual([]);
+            diagnosticRuntime.log("Synthetic diagnostic finding; repairs remain pending.");
+            return 1;
+          });
+        }
         const archiveTransform = archiveVerification
           ? vi.spyOn(mediaArchiveTransform, "transformMediaArchiveContent")
           : undefined;
@@ -342,6 +380,11 @@ export function registerDoctorManagedRepairTests(outcomes: readonly DoctorManage
         };
         if (outcome === "config-refused") {
           runtime.exit.mockImplementation(expectProcessOwnerReleased);
+        }
+        const originalTty = Object.getOwnPropertyDescriptor(process.stdin, "isTTY");
+        if (interactive) {
+          Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true });
+          mocks.confirm.mockReset().mockResolvedValue(false).mockResolvedValueOnce(!declined);
         }
         try {
           const modernUpdate = outcome.startsWith("update-") && outcome !== "update-legacy";
@@ -372,9 +415,9 @@ export function registerDoctorManagedRepairTests(outcomes: readonly DoctorManage
           }
           mocks.restartedHealthy = outcome !== "restart-unhealthy";
           const run = runDoctorHealthFlow(runtime, {
-            ...(inspectionOnly ? {} : { repair: true }),
+            ...(interactive || inspectionOnly ? {} : { repair: true }),
             force,
-            nonInteractive: true,
+            ...(interactive ? {} : { nonInteractive: true }),
           });
           if (outcome === "update-no-restart") {
             await expect(run).rejects.toThrow("update parent");
@@ -394,7 +437,7 @@ export function registerDoctorManagedRepairTests(outcomes: readonly DoctorManage
             expect(mocks.waitForGatewayHealthyRestart).not.toHaveBeenCalled();
             expect(runtime.log).toHaveBeenCalledWith(
               expect.stringMatching(
-                /Gateway activation skipped.*inconclusive.*gateway status --deep/,
+                /Gateway activation skipped.*inconclusive.*gateway status --deep/s,
               ),
             );
             expectProcessOwnerReleased();
@@ -413,7 +456,7 @@ export function registerDoctorManagedRepairTests(outcomes: readonly DoctorManage
           if (outcome === "repair-failed") {
             await expect(run).rejects.toThrow("synthetic migration failure");
           } else if (outcome === "config-refused") {
-            await expect(run).rejects.toThrow("persisted repair state is not ready");
+            await run;
             expect(runtime.exit).toHaveBeenCalledWith(1);
           } else if (outcome === "store-close-failed") {
             await expect(run).rejects.toThrow("synthetic database close failure");
@@ -436,12 +479,31 @@ export function registerDoctorManagedRepairTests(outcomes: readonly DoctorManage
             expect(fs.readFileSync(initial.path)).toEqual(agentBefore);
             return;
           }
+          if (declined) {
+            expect(events).toEqual([]);
+            expect(stop).not.toHaveBeenCalled();
+            expect(restart).not.toHaveBeenCalled();
+            expect(runtime.log).toHaveBeenCalledWith(
+              "Synthetic diagnostic finding; repairs remain pending.",
+            );
+            expect(runtime.exit).toHaveBeenCalledExactlyOnceWith(1);
+            expect(mocks.lint).toHaveBeenCalledBefore(runtime.exit);
+            expect(fs.readFileSync(state.configPath)).toEqual(configBefore);
+            expect(fs.readFileSync(initial.path)).toEqual(agentBefore);
+            return;
+          }
           const shouldRestart =
+            outcome === "interactive-ready" ||
             outcome === "ready" ||
             archiveVerification ||
+            outcome === "repair-failed" ||
+            outcome === "store-close-failed" ||
+            outcome === "config-refused" ||
+            outcome === "workspace-cleanup-failed" ||
             outcome === "restart-unhealthy" ||
             outcome === "clean-stopped-repair" ||
             outcome === "clean-force-repair" ||
+            approvalsRetained ||
             outcome === "approvals-migrated" ||
             outcome === "update-legacy";
           expect(events).toEqual(
@@ -470,16 +532,23 @@ export function registerDoctorManagedRepairTests(outcomes: readonly DoctorManage
             );
           }
           if (approvalsCase) {
-            if (approvalsBlocked) {
+            if (approvalsRetained) {
               expect(fs.readFileSync(approvalsPath, "utf8")).toBe(approvalsBefore);
-              expect(() => loadExecApprovalsReadOnly()).toThrow(
-                ExecApprovalsMigrationRequiredError,
-              );
+              if (approvalsBlocked) {
+                expect(() => loadExecApprovalsReadOnly()).toThrow(
+                  ExecApprovalsMigrationRequiredError,
+                );
+              } else {
+                expect(loadExecApprovalsReadOnly().defaults?.security).toBe("deny");
+              }
             } else {
               expect(fs.existsSync(approvalsPath)).toBe(false);
               expect(loadExecApprovalsReadOnly().defaults?.security).toBe("full");
             }
-            if (outcome === "approvals-conflicting") {
+            if (
+              outcome === "approvals-conflicting" ||
+              outcome === "approvals-malformed-canonical"
+            ) {
               expect(
                 readExecApprovalsConfigRow(openOpenClawStateDatabase({ env: state.env }).db)
                   ?.raw_json,
@@ -488,15 +557,24 @@ export function registerDoctorManagedRepairTests(outcomes: readonly DoctorManage
           }
           if (
             outcome === "ready" ||
+            outcome === "interactive-ready" ||
             clean ||
             archiveVerification ||
-            outcome === "approvals-migrated"
+            (approvalsCase && !approvalsBlocked)
           ) {
             expect(mocks.outro).toHaveBeenCalledWith("Doctor complete.");
           } else {
             expect(mocks.outro).not.toHaveBeenCalledWith("Doctor complete.");
           }
         } finally {
+          if (interactive) {
+            if (originalTty) {
+              Object.defineProperty(process.stdin, "isTTY", originalTty);
+            } else {
+              Reflect.deleteProperty(process.stdin, "isTTY");
+            }
+            mocks.confirm.mockReset().mockResolvedValue(true);
+          }
           archiveRepair?.mockRestore();
           archiveTransform?.mockRestore();
           releaseOpenClawAgentDatabaseLease(leaseId, { env: state.env });

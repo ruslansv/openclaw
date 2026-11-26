@@ -1,10 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { sanitizeForLog } from "../../packages/terminal-core/src/ansi.js";
 import { getPluginValueInstance } from "../plugins/plugin-instance-scope.js";
-import {
-  collectRegistryInvocationInstances,
-  PluginInvocationScope,
-} from "../plugins/plugin-invocation-scope.js";
+import { PluginInvocationScope } from "../plugins/plugin-invocation-scope.js";
 import type { ContextEngineRegistration } from "../plugins/registry-contribution-types.js";
 import {
   getPluginRegistryInspectionResources,
@@ -59,7 +56,9 @@ export class ContextEngineFactoryResources {
   }
 
   run<T>(operation: () => T | Promise<T>): Promise<T> {
-    return this.work.track(() => this.context(() => this.invoke(operation)));
+    return this.work.track(() =>
+      this.context(() => (this.invocations ? this.invocations.run(operation) : operation())),
+    );
   }
 
   runCleanup<T>(operation: () => T): T {
@@ -77,10 +76,6 @@ export class ContextEngineFactoryResources {
 
   beginCleanup(): void {
     this.cleanupInvocations ??= this.invocations?.beginCleanup();
-  }
-
-  private invoke<T>(operation: () => T): T {
-    return this.invocations ? this.invocations.run(operation) : operation();
   }
 
   wrap<T>(value: T): T {
@@ -125,17 +120,18 @@ function retainContextEngineFactorySource(
     if (source && !primary?.coversSource(source)) {
       claims.push(source.retain());
     }
-    const instances = collectRegistryInvocationInstances(registry);
-    if (claims.length === 0 && instances.size === 0) {
+    // The selected factory may be borrowed from another registry (including the fallback).
+    // Physical source claims above remain broad enough for cleanup, but work is exact.
+    const instance = registration && getPluginValueInstance(registration.factory);
+    const instances = instance ? [instance] : [];
+    if (claims.length === 0 && instances.length === 0) {
       return undefined;
     }
     const invocations = primary
-      ? primary.createInvocationScope(registry)
+      ? primary.createInvocationScope(registry, instances)
       : new PluginInvocationScope(registry, instances, {
           // A managed factory owns a logical consumer even on a caller-owned root view.
-          retained:
-            registration !== undefined &&
-            getPluginValueInstance(registration.factory) !== undefined,
+          retained: instance !== undefined,
         });
     return new ContextEngineFactoryResources(claims, invocations);
   } catch (error) {

@@ -37,9 +37,7 @@ export function formatToolAggregateParts(
     const slash = m.lastIndexOf("/");
     const dir = m.slice(0, slash);
     const base = m.slice(slash + 1);
-    if (!grouped[dir]) {
-      grouped[dir] = [];
-    }
+    grouped[dir] ??= [];
     grouped[dir].push(base);
   }
 
@@ -98,6 +96,7 @@ function isPathLike(value: string): boolean {
     !value.includes("·") &&
     !value.includes("&&") &&
     !value.includes("||") &&
-    /^~?(\/[^\s]+)+$/.test(value)
+    // One `\S+` spans every later `/`. Repeating the group only adds exponential backtracking.
+    /^~?\/\S+$/.test(value)
   );
 }

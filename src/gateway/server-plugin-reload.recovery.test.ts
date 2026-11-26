@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
 import path from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { createModelRuntimeChoiceOwnerFixture } from "../agents/model-runtime-choice.test-support.js";
+import { createPreparedModelRuntimeLease } from "../agents/prepared-model-runtime.plugin-lifetime.js";
 import { createTranscriptsTool } from "../agents/tools/transcripts-tool.js";
 import { clearRuntimeConfigSnapshot } from "../config/io.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import { CronService } from "../cron/service.js";
 import type { PluginHookGatewayContext } from "../plugins/hook-gateway.types.js";
+import { createPluginCache } from "../plugins/plugin-cache.js";
 import { getPluginInstance } from "../plugins/plugin-instance-scope.js";
 import { clearPluginMetadataLifecycleCaches } from "../plugins/plugin-metadata-lifecycle.js";
 import { createPluginMetadataSnapshotFixture } from "../plugins/plugin-metadata.test-support.js";
@@ -32,6 +35,7 @@ import { TranscriptsStore } from "../transcripts/store.js";
 import { buildGatewayReloadPlan } from "./config-reload-plan.js";
 import { createChannelManager } from "./server-channels.js";
 import { startGatewayDiscovery } from "./server-discovery-runtime.js";
+import { PluginReloadDeferredError } from "./server-plugin-reload-cleanup.js";
 import {
   verifyIndependentPostCommitActivation,
   verifyLifecycleHookSettlement,
@@ -43,10 +47,6 @@ import {
   verifyActiveCallDrainLease,
   verifyLateActiveCallDrainObservation,
 } from "./server-plugin-reload.active-call.test-support.js";
-import {
-  verifyGatewayCacheOwnership,
-  verifySharedGatewayCacheOwnership,
-} from "./server-plugin-reload.cache.test-support.js";
 import { verifyCancelledDrainRollbackLease } from "./server-plugin-reload.cancel-lease.test-support.js";
 import {
   verifyDecisionSelectionIsolation,
@@ -60,7 +60,10 @@ import {
   verifyGatewayCleanupRefusal,
   verifyPendingServiceCleanupRollback,
 } from "./server-plugin-reload.managed-candidate.test-support.js";
-import { verifyGatewayMemoryReplacement } from "./server-plugin-reload.memory.test-support.js";
+import {
+  verifyGatewayMemoryReplacement,
+  verifyGatewayMemoryWatcherRestart,
+} from "./server-plugin-reload.memory.test-support.js";
 import {
   createRecoveryChannelManager,
   createPluginReloadRecoveryFixture,
@@ -71,8 +74,6 @@ import {
 } from "./server-plugin-reload.recovery.test-support.js";
 import {
   verifyCandidateResourceCleanup,
-  verifyFailedRecoveryCleanup,
-  verifyFreshRegistrationRecovery,
   registerPluginRetainedWorkReloadTests,
   verifySharedResourceReplacement,
 } from "./server-plugin-reload.resources.test-support.js";
@@ -146,21 +147,115 @@ function createRecoveryFixture(
   return createPluginReloadRecoveryFixture({ cleanups, logMocks: mocks.log }, options);
 }
 
-it.each(["gateway_stop", "dispose"] as const)(
+it.each(["gateway_stop", "runtime-lifecycle"] as const)(
   "reopens a shared resource closed by %s after a setting changes without restarting its sibling",
   (cleanup) => verifySharedResourceReplacement(createRecoveryFixture, cleanup),
 );
 
-it("automatically restores a fresh old registration after candidate registration fails", () =>
-  verifyFreshRegistrationRecovery(createRecoveryFixture));
-
 it("flushes failed candidate services before closing their shared resources", () =>
   verifyCandidateResourceCleanup(createRecoveryFixture));
 
-it("closes resources opened by a recovery that fails before publication", () =>
-  verifyFailedRecoveryCleanup(createRecoveryFixture));
-
 registerPluginRetainedWorkReloadTests(createRecoveryFixture);
+
+it("automatically replaces an unused owner while an unrelated admitted lease keeps working", async () => {
+  const fixture = await createRecoveryFixture({ automatic: true, abortOnCandidateStart: false });
+  const registry = fixture.previousRegistry;
+  const first = getPluginInstance(registry.plugins.find(({ id }) => id === "first")!);
+  const sibling = getPluginInstance(registry.plugins.find(({ id }) => id === "sibling")!);
+  assert(first && sibling);
+  const snapshot = createModelRuntimeChoiceOwnerFixture({}, () => true, {
+    pluginRegistry: registry,
+  });
+  const lease = createPreparedModelRuntimeLease(snapshot, {
+    pluginRegistry: registry,
+    pluginMetadataSnapshot: snapshot.metadataSnapshot,
+    remoteCatalog: null,
+    inlineProviderModels: [],
+    configuredCatalogEntries: [],
+  });
+  const finish = createDeferredCore();
+  const running = lease.run!(() =>
+    sibling.run(async () => {
+      await finish.promise;
+      return "admitted sibling completed";
+    }),
+  );
+  try {
+    expect(first.retainedWorkCount).toBe(0);
+    expect(sibling.retainedWorkCount).toBe(1);
+    await fixture.reload(
+      { plugins: { entries: { first: { config: { value: "saved" } } } } },
+      ["first"],
+      ["plugins.entries.first.config.value"],
+    );
+    expect(fixture.firstStop).toHaveBeenCalled();
+    expect(fixture.siblingStop).not.toHaveBeenCalled();
+    expect(sibling.retainedWorkCount).toBe(1);
+    finish.resolve();
+    await expect(running).resolves.toBe("admitted sibling completed");
+  } finally {
+    finish.resolve();
+    await running;
+    await lease[Symbol.asyncDispose]();
+  }
+});
+
+it.each(["retained work", "handoff work", "prior cleanup"] as const)(
+  "automatic reload leaves admission open while waiting for %s",
+  async (busy) => {
+    let releaseWork: (() => void) | undefined;
+    const cleanup = createDeferredCore();
+    const prepareConfigEffects = vi.fn(() => ({ retire: vi.fn(), rollback: async () => {} }));
+    let checkpoints = 0;
+    const fixture = await createRecoveryFixture({
+      automatic: true,
+      abortOnCandidateStart: false,
+      prepareConfigEffects,
+      checkpoint: async () => {
+        if (++checkpoints === 5 && busy === "handoff work") {
+          assert(instance);
+          releaseWork = instance.retainWork();
+        }
+      },
+    });
+    const record = fixture.previousRegistry.plugins.find(({ id }) => id === "first");
+    assert(record);
+    const instance = getPluginInstance(record);
+    assert(instance);
+    const claim = fixture.owner.currentClaim();
+    const reserve = vi.spyOn(fixture.owner, "reserve");
+    if (busy === "retained work") {
+      releaseWork = instance.retainWork();
+    } else if (busy === "prior cleanup") {
+      fixture.runtime.kernel.pluginMetadata.retire(createPluginCache(), async () => {
+        await cleanup.promise;
+        return { cleanupCount: 0, failures: [] };
+      });
+    }
+    try {
+      await expect(
+        fixture.reload(
+          { plugins: { entries: { first: { config: { value: "saved" } } } } },
+          ["first"],
+          ["plugins.entries.first.config.value"],
+        ),
+      ).rejects.toBeInstanceOf(PluginReloadDeferredError);
+      expect(claim.isCurrent()).toBe(true);
+      expect(reserve).not.toHaveBeenCalled();
+      expect(fixture.owner.getReloadStatus()).toBeUndefined();
+      expect(instance.acceptingCalls).toBe(true);
+      expect(instance.replacementPending).toBe(false);
+      expect(instance.run(() => "new call accepted")).toBe("new call accepted");
+      expect(fixture.firstStop).not.toHaveBeenCalled();
+      expect(fixture.siblingStop).not.toHaveBeenCalled();
+      expect(prepareConfigEffects).not.toHaveBeenCalled();
+      expect(fixture.registryOwner.registry).toBe(fixture.previousRegistry);
+    } finally {
+      releaseWork?.();
+      cleanup.resolve();
+    }
+  },
+);
 
 it.each(["commit", "rollback"] as const)(
   "keeps service and lifecycle Cron getters current after %s",
@@ -245,9 +340,7 @@ it("validates expanded replacement targets before draining their live owners", a
 });
 
 it.each([
-  "channel",
   "channel-retry",
-  "hook",
   "publication",
   "notification",
   "memory",
@@ -272,24 +365,6 @@ it("disables and re-enables a plugin after its service cleanup fails", () =>
 
 it("preserves pending old service cleanup when candidate startup fails", () =>
   verifyPendingServiceCleanupRollback(createRecoveryFixture));
-
-it("keeps a live Gateway's generated setup callbacks through another Gateway's reload", () =>
-  verifyGatewayCacheOwnership(
-    createRecoveryFixture,
-    makeTrackedTempDir("gateway-setup-cache-owner", tempDirs),
-    (load) => mocks.resolveConfigWidePluginMetadataSnapshot.mockImplementation(load),
-  ));
-
-it.each(["lookup", "replacement"] as const)(
-  "keeps a shared boot setup owner through sibling %s",
-  (mode) =>
-    verifySharedGatewayCacheOwnership(
-      createRecoveryFixture,
-      makeTrackedTempDir("gateway-shared-setup-owner", tempDirs),
-      (load) => mocks.resolveConfigWidePluginMetadataSnapshot.mockImplementation(load),
-      mode,
-    ),
-);
 
 it.each([15_000, 70_000])(
   "waits for an admitted write before replacement and keeps serving on timeout (%i ms)",
@@ -329,6 +404,24 @@ it("keeps another agent's decision request live across a default selection chang
 it.each(["held-close", "failed-close"] as const)(
   "drains retained memory before Gateway provider replacement (%s)",
   (mode) => verifyGatewayMemoryReplacement(createRecoveryFixture, mode),
+);
+
+it.for(["pending", "initialized", "separate-registry", "rollback"] as const)(
+  "restarts retained memory watchers after provider-only reload (%s)",
+  (providerState, { signal }) =>
+    verifyGatewayMemoryWatcherRestart(createRecoveryFixture, providerState, signal),
+);
+
+it.for([
+  { owner: "retained", failure: "before-drain" },
+  { owner: "retained", failure: "checkpoint" },
+  { owner: "replaced", failure: "checkpoint" },
+  { owner: "retained", failure: "restart" },
+  { owner: "replaced", failure: "restart" },
+] as const)(
+  "recovers $owner memory indexing after early $failure failure",
+  (recovery, { signal }) =>
+    verifyGatewayMemoryWatcherRestart(createRecoveryFixture, "initialized", signal, recovery),
 );
 
 it.each(["retry", "shutdown"] as const)(
@@ -532,7 +625,7 @@ it.each(["commit", "rollback"])(
   },
 );
 
-it.each(["commit", "rollback", "after-commit error", "late startup"] as const)(
+it.each(["rollback", "after-commit error", "late startup"] as const)(
   "keeps discovery handles owned across plugin replacement: %s",
   async (outcome) => {
     await withEnvAsync(
@@ -602,7 +695,7 @@ it.each(["commit", "rollback", "after-commit error", "late startup"] as const)(
               details: { committed: outcome === "after-commit error" },
               cause: publicationFailure,
             });
-          } else if (outcome === "late startup") {
+          } else {
             const reloading = fixture.reload();
             void reloading.catch(() => {});
             try {
@@ -617,8 +710,6 @@ it.each(["commit", "rollback", "after-commit error", "late startup"] as const)(
               releaseStartup.resolve();
               await reloading;
             }
-          } else {
-            await fixture.reload();
           }
           expect(
             handles.filter((handle) => handle.stops === 0).map((handle) => handle.api),

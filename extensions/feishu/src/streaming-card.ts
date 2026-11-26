@@ -1,14 +1,10 @@
-/**
- * Feishu Streaming Card - Card Kit streaming API for real-time text output
- */
-
 import type { Client } from "@larksuiteoapi/node-sdk";
 import {
   asDateTimestampMs,
   resolveDateTimestampMs,
   resolveExpiresAtMsFromDurationSeconds,
 } from "openclaw/plugin-sdk/number-runtime";
-import { fetchWithSsrFGuard, type LookupFn } from "openclaw/plugin-sdk/ssrf-runtime";
+import { fetchWithSsrFGuard } from "openclaw/plugin-sdk/ssrf-runtime";
 import { sliceUtf16Safe } from "openclaw/plugin-sdk/text-utility-runtime";
 import { FEISHU_HTTP_TIMEOUT_MS } from "./client-timeout.js";
 import { getFeishuUserAgent } from "./client.js";
@@ -33,21 +29,18 @@ type CardState = {
   hasNote: boolean;
 };
 
-type FeishuStreamingFetch = typeof fetch;
-
-type FeishuStreamingDeps = {
-  /** Override fetch for tests while preserving the real SSRF guard path. */
-  fetchImpl?: FeishuStreamingFetch;
-  /** Override hostname lookup for hermetic SSRF-guard tests. */
-  lookupFn?: LookupFn;
-};
-
 type CardKitResponse = { code?: number; msg?: string };
 
 type FeishuStreamingCloseResult = {
   visibleReplySent: boolean;
   content?: string;
   messageId?: string;
+  /**
+   * False when the card rejected the final text (for example after CardKit closed
+   * streaming mode). Earlier accepted preview text may still be visible, but it is
+   * not the completed answer, so the dispatcher must deliver that answer another way.
+   */
+  finalTextAccepted?: boolean;
 };
 
 /** Provider finalization failed after a streaming card may already be visible. */
@@ -72,8 +65,10 @@ type StreamingStartOptions = {
 const STREAMING_UPDATE_THROTTLE_MS = 160;
 const STREAMING_SIGNIFICANT_DELTA_CHARS = 18;
 const FEISHU_STREAMING_TOKEN_DEFAULT_LIFETIME_SECONDS = 7200;
+// CardKit closes streaming_mode ten minutes after it was last enabled, then rejects
+// element writes with 200850 (timed out) or 300309 (closed).
+const STREAMING_CLOSED_ERROR = /\(code=(200850|300309)\)$/;
 
-// Token cache (keyed by domain + appId)
 const tokenCache = new Map<string, { token: string; expiresAt: number }>();
 
 function resolveStreamingTokenExpiresAt(value: unknown, nowMs = Date.now()): number {
@@ -128,7 +123,8 @@ async function assertSuccessfulCardKitResponse(
   auditContext: string,
   action: string,
 ): Promise<void> {
-  if (!response.ok) {
+  // CardKit reports business errors such as a closed streaming window as HTTP 400 with a code.
+  if (!response.ok && response.status !== 400) {
     cancelUnreadResponseBody(response);
     throw new Error(`${action} failed with HTTP ${response.status}`);
   }
@@ -138,7 +134,7 @@ async function assertSuccessfulCardKitResponse(
   }
 }
 
-async function getToken(creds: Credentials, deps?: FeishuStreamingDeps): Promise<string> {
+async function getToken(creds: Credentials): Promise<string> {
   const key = `${creds.domain ?? "feishu"}|${creds.appId}`;
   const cached = tokenCache.get(key);
   const rawNow = Date.now();
@@ -156,8 +152,6 @@ async function getToken(creds: Credentials, deps?: FeishuStreamingDeps): Promise
       headers: { "Content-Type": "application/json", "User-Agent": getFeishuUserAgent() },
       body: JSON.stringify({ app_id: creds.appId, app_secret: creds.appSecret }),
     },
-    fetchImpl: deps?.fetchImpl,
-    lookupFn: deps?.lookupFn,
     policy: { allowedHostnames: resolveAllowedHostnames(creds.domain) },
     auditContext: "feishu.streaming-card.token",
     timeoutMs: creds.httpTimeoutMs ?? FEISHU_HTTP_TIMEOUT_MS,
@@ -201,34 +195,6 @@ function shouldPushStreamingUpdate(previousText: string, nextText: string): bool
   );
 }
 
-/** Merges cumulative or overlapping streaming snapshots without duplicating content. */
-export function mergeStreamingText(
-  previousText: string | undefined,
-  nextText: string | undefined,
-): string {
-  const previous = typeof previousText === "string" ? previousText : "";
-  const next = typeof nextText === "string" ? nextText : "";
-  if (!next) {
-    return previous;
-  }
-  if (!previous || next === previous) {
-    return next;
-  }
-  if (next.includes(previous)) {
-    return next;
-  }
-  if (previous.includes(next)) {
-    return previous;
-  }
-  const maxOverlap = Math.min(previous.length, next.length);
-  for (let overlap = maxOverlap; overlap > 0; overlap -= 1) {
-    if (previous.slice(-overlap) === next.slice(0, overlap)) {
-      return `${previous}${next.slice(overlap)}`;
-    }
-  }
-  return `${previous}${next}`;
-}
-
 export class FeishuStreamingSession {
   private client: Client;
   private creds: Credentials;
@@ -240,20 +206,11 @@ export class FeishuStreamingSession {
   private pendingText: string | null = null;
   private flushTimer: ReturnType<typeof setTimeout> | null = null;
   private updateThrottleMs = STREAMING_UPDATE_THROTTLE_MS;
-  private fetchImpl?: FeishuStreamingFetch;
-  private lookupFn?: LookupFn;
 
-  constructor(
-    client: Client,
-    creds: Credentials,
-    log?: (msg: string) => void,
-    deps?: FeishuStreamingDeps,
-  ) {
+  constructor(client: Client, creds: Credentials, log?: (msg: string) => void) {
     this.client = client;
     this.creds = creds;
     this.log = log;
-    this.fetchImpl = deps?.fetchImpl;
-    this.lookupFn = deps?.lookupFn;
   }
 
   private async requestCardKit<T>(
@@ -270,13 +227,7 @@ export class FeishuStreamingSession {
       init: {
         method,
         headers: {
-          Authorization: `Bearer ${
-            token ??
-            (await getToken(this.creds, {
-              fetchImpl: this.fetchImpl,
-              lookupFn: this.lookupFn,
-            }))
-          }`,
+          Authorization: `Bearer ${token ?? (await getToken(this.creds))}`,
           "Content-Type":
             method === "PATCH" ? "application/json; charset=utf-8" : "application/json",
           "User-Agent": getFeishuUserAgent(),
@@ -284,8 +235,6 @@ export class FeishuStreamingSession {
         // Token renewal can await; read the current sequence only at dispatch.
         body: JSON.stringify(body()),
       },
-      fetchImpl: this.fetchImpl,
-      lookupFn: this.lookupFn,
       policy: { allowedHostnames: resolveAllowedHostnames(this.creds.domain) },
       auditContext,
       timeoutMs: this.creds.httpTimeoutMs ?? FEISHU_HTTP_TIMEOUT_MS,
@@ -400,6 +349,60 @@ export class FeishuStreamingSession {
     this.log?.(`Started streaming: cardId=${cardId}${messageId ? `, messageId=${messageId}` : ""}`);
   }
 
+  // Re-enabling streaming_mode in card settings reopens a closed window on the same card.
+  // Setting it while already on does not restart the window, so turn it off first.
+  private async putElement(
+    element: string,
+    operation: string,
+    action: string,
+    body: (sequence: number) => Record<string, unknown>,
+    token?: string,
+  ): Promise<void> {
+    const state = this.state!;
+    const put = () => {
+      state.sequence += 1;
+      return this.requestCardKit(
+        `/${state.cardId}/elements/${element}`,
+        operation,
+        "PUT",
+        () => body(state.sequence),
+        (response, auditContext) => assertSuccessfulCardKitResponse(response, auditContext, action),
+        token,
+      );
+    };
+    try {
+      await put();
+    } catch (error) {
+      if (!STREAMING_CLOSED_ERROR.test(String(error))) {
+        throw error;
+      }
+      for (const streaming_mode of [false, true]) {
+        await this.updateSettings({ streaming_mode }, "reopen", "Reopen streaming card");
+      }
+      await put();
+    }
+  }
+
+  private async updateSettings(
+    config: Record<string, unknown>,
+    operation: string,
+    action: string,
+  ): Promise<void> {
+    const state = this.state!;
+    state.sequence += 1;
+    await this.requestCardKit(
+      `/${state.cardId}/settings`,
+      operation,
+      "PATCH",
+      () => ({
+        settings: JSON.stringify({ config }),
+        sequence: state.sequence,
+        uuid: `c_${state.cardId}_${state.sequence}`,
+      }),
+      (response, auditContext) => assertSuccessfulCardKitResponse(response, auditContext, action),
+    );
+  }
+
   private async writeCardContent(
     text: string,
     replace: boolean,
@@ -408,25 +411,18 @@ export class FeishuStreamingSession {
     if (!this.state) {
       return false;
     }
-    this.state.sequence += 1;
     try {
-      await this.requestCardKit(
-        `/${this.state.cardId}/elements/content${replace ? "" : "/content"}`,
+      await this.putElement(
+        replace ? "content" : "content/content",
         replace ? "replace" : "update",
-        "PUT",
-        () => ({
+        replace ? "Replace card content" : "Update card content",
+        (sequence) => ({
           ...(replace
             ? { element: JSON.stringify({ tag: "markdown", content: text, element_id: "content" }) }
             : { content: text }),
-          sequence: this.state!.sequence,
-          uuid: `${replace ? "r" : "s"}_${this.state!.cardId}_${this.state!.sequence}`,
+          sequence,
+          uuid: `${replace ? "r" : "s"}_${this.state!.cardId}_${sequence}`,
         }),
-        (response, auditContext) =>
-          assertSuccessfulCardKitResponse(
-            response,
-            auditContext,
-            replace ? "Replace card content" : "Update card content",
-          ),
       );
       return true;
     } catch (error) {
@@ -506,24 +502,17 @@ export class FeishuStreamingSession {
     if (!this.state || !this.state.hasNote) {
       return;
     }
-    this.state.sequence += 1;
-    const path = `/${this.state.cardId}/elements/note/content`;
     // Token failures propagate; only the note request itself is best effort.
-    const token = await getToken(this.creds, {
-      fetchImpl: this.fetchImpl,
-      lookupFn: this.lookupFn,
-    });
-    await this.requestCardKit(
-      path,
+    const token = await getToken(this.creds);
+    await this.putElement(
+      "note/content",
       "note-update",
-      "PUT",
-      () => ({
+      "Update card note",
+      (sequence) => ({
         content: `<font color='grey'>${note}</font>`,
-        sequence: this.state!.sequence,
-        uuid: `n_${this.state!.cardId}_${this.state!.sequence}`,
+        sequence,
+        uuid: `n_${this.state!.cardId}_${sequence}`,
       }),
-      (response, auditContext) =>
-        assertSuccessfulCardKitResponse(response, auditContext, "Update card note"),
       token,
     ).catch((e: unknown) => this.log?.(`Note update failed: ${String(e)}`));
   }
@@ -566,25 +555,12 @@ export class FeishuStreamingSession {
 
     // A rejected final write must not advertise content that CardKit never accepted.
     const acceptedText = this.state.sentText;
-    this.state.sequence += 1;
     let closeError: unknown;
     try {
-      await this.requestCardKit(
-        `/${this.state.cardId}/settings`,
+      await this.updateSettings(
+        { streaming_mode: false, summary: { content: truncateSummary(acceptedText) } },
         "close",
-        "PATCH",
-        () => ({
-          settings: JSON.stringify({
-            config: {
-              streaming_mode: false,
-              summary: { content: truncateSummary(acceptedText) },
-            },
-          }),
-          sequence: this.state!.sequence,
-          uuid: `c_${this.state!.cardId}_${this.state!.sequence}`,
-        }),
-        (response, auditContext) =>
-          assertSuccessfulCardKitResponse(response, auditContext, "Close streaming card"),
+        "Close streaming card",
       );
     } catch (error: unknown) {
       closeError = error;
@@ -599,6 +575,7 @@ export class FeishuStreamingSession {
       visibleReplySent: visibleContentSent,
       ...(visibleContentSent ? { content: finalState.sentText } : {}),
       ...(finalState.messageId ? { messageId: finalState.messageId } : {}),
+      ...(finalWriteError === undefined ? {} : { finalTextAccepted: false }),
     };
     if (finalWriteError !== undefined || closeError !== undefined) {
       const cause =

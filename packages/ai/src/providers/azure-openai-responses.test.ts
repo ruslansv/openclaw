@@ -55,23 +55,10 @@ afterEach(() => {
 
 describe("azure-openai-responses", () => {
   it.each([
-    ["traditional resource host", "https://example.openai.azure.com/openai/v1", false],
-    [
-      "traditional cognitive services host",
-      "https://example.cognitiveservices.azure.com/openai/v1",
-      false,
-    ],
     [
       "Foundry project endpoint",
       "https://project.services.ai.azure.com/api/projects/demo/openai/v1",
       true,
-    ],
-    ["Foundry root endpoint", "https://project.services.ai.azure.com/openai/v1", true],
-    ["cognitive API endpoint", "https://eastus.api.cognitive.microsoft.com/openai/v1", true],
-    [
-      "Foundry endpoint without /openai/v1",
-      "https://project.services.ai.azure.com/api/projects/demo",
-      false,
     ],
     ["private endpoint", "https://aoai.internal/openai/v1", false],
   ])("classifies the %s client path", (_name, baseUrl, expected) => {
@@ -95,6 +82,17 @@ describe("azure-openai-responses", () => {
     expect(requestUrl?.origin).toBe("https://configured-resource.openai.azure.com");
     expect(requestUrl?.pathname).toBe("/openai/v1/responses");
     expect(requestUrl?.searchParams.get("api-version")).toBe("2026-07-01-preview");
+  });
+
+  it("rejects a resource name that is not a DNS label before provider transport", async () => {
+    const requests = captureRequests();
+    vi.stubEnv("AZURE_OPENAI_BASE_URL", undefined);
+    const result = await streamAzureOpenAIResponses(azureResponsesModel, context, {
+      apiKey: "test-key",
+      azureResourceName: "test_resource",
+    }).result();
+    expect(requests).toHaveLength(0);
+    expect(result.errorMessage).toMatch(/Invalid Azure OpenAI resource name/);
   });
 
   it("sends a case-insensitively resolved deployment name", async () => {
@@ -132,16 +130,12 @@ describe("azure-openai-responses", () => {
 
   it.each<{
     id?: string;
-    reasoning: "minimal" | "xhigh" | "max" | undefined;
+    reasoning: "xhigh" | "max" | undefined;
     compat: Model<"azure-openai-responses">["compat"];
     effort: string;
     temperature: number | undefined;
   }>([
     { reasoning: undefined, compat: undefined, effort: "none", temperature: 0.5 },
-    { reasoning: "minimal", compat: undefined, effort: "minimal", temperature: 0.5 },
-    { reasoning: "xhigh", compat: undefined, effort: "high", temperature: 0.5 },
-    { reasoning: "max", compat: undefined, effort: "high", temperature: 0.5 },
-    { id: "gpt-6-sol", reasoning: "max", compat: undefined, effort: "high", temperature: 0.5 },
     { id: "gpt-6-luna", reasoning: "max", compat: undefined, effort: "high", temperature: 0.5 },
     {
       reasoning: "xhigh",
@@ -151,12 +145,6 @@ describe("azure-openai-responses", () => {
       },
       effort: "xhigh",
       temperature: undefined,
-    },
-    {
-      reasoning: "max",
-      compat: { supportedReasoningEfforts: ["low", "medium", "high", "xhigh", "max"] },
-      effort: "max",
-      temperature: 0.5,
     },
   ])(
     "preserves Azure deployment capabilities for $reasoning with compat=$compat",

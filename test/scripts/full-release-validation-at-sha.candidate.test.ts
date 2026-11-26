@@ -1,7 +1,10 @@
+import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expectDefined } from "@openclaw/normalization-core";
+import JSZip from "jszip";
 import { describe, expect, it } from "vitest";
+import { canonicalizeJsonValue } from "../../scripts/lib/canonical-json.mjs";
 import { semanticQualificationInputs } from "../../scripts/release-qualification-admission.mjs";
 import {
   createDispatchFixture,
@@ -28,37 +31,212 @@ function readRequestRecord(fixture: ReturnType<typeof createDispatchFixture>) {
 }
 
 describe("candidate-owned full release dispatch entry point", () => {
-  it("refuses a candidate without its data-owned support floor before npm or dispatch", () => {
+  it("rejects an incompatible publication selector before qualification or registry work", () => {
+    const f = createDispatchFixture({ candidateOwned: true });
+    const result = f.run([
+      "-f",
+      "validation_purpose=publish",
+      "-f",
+      `publication_selection_json=${JSON.stringify({
+        route: "extended-stable",
+        npmDistTag: "extended-stable",
+        publishOpenclawNpm: true,
+        pluginPublishScope: "all-publishable",
+        plugins: [],
+      })}`,
+    ]);
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain(
+      "publication selection does not match the committed release version",
+    );
+    expect(dispatches(f)).toEqual([]);
+    expect(f.readCalls(f.npmCallsPath)).toEqual([]);
+    expect(f.readCalls(f.ghCallsPath).filter((args) => ghApiMethod(args) !== "GET")).toEqual([]);
+  });
+
+  it("warns about a retired publication line without replacing the publisher approval", () => {
     const f = createDispatchFixture({
       candidateOwned: true,
+      includeTargetRef: false,
       targetSource: {
-        "scripts/lib/upgrade-survivor-scenarios.json": "{}",
+        "package.json": JSON.stringify({
+          name: "openclaw",
+          version: "2026.6.37",
+          dependencies: { "@openclaw/ai": "workspace:*" },
+        }),
+        "packages/ai/package.json": JSON.stringify({
+          name: "@openclaw/ai",
+          version: "2026.6.37",
+          dependencies: {},
+        }),
+        "CHANGELOG.md": "## 2026.6.37\n\nMaintenance release for the frozen Gateway line.\n",
       },
     });
+    const result = f.run([
+      "--dry-run",
+      "-f",
+      "validation_purpose=publish",
+      "-f",
+      `publication_selection_json=${JSON.stringify({
+        route: "extended-stable",
+        npmDistTag: "extended-stable",
+        publishOpenclawNpm: true,
+        pluginPublishScope: "all-publishable",
+        plugins: [],
+      })}`,
+    ]);
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stderr).toContain("protected main 2026.8.1 allows 2026.7.PATCH, not 2026.6.37");
+    expect(result.stderr).toContain("Qualification does not authorize publication");
+    expect(dispatches(f)).toEqual([]);
+  });
+
+  it("rejects an incompatible retained publication before resuming qualification", async () => {
+    const f = createDispatchFixture({ candidateOwned: true, stopAfterAccepted: "admission" });
+    expect(f.run().status).toBe(78);
+    const pending = f.record();
+    // Recreate the internally consistent pre-Q intent accepted by the old CLI.
+    const envelope = JSON.parse(pending.request.inputs.trusted_workflow_json);
+    envelope.validationPurpose = "publish";
+    envelope.publicationSelection = {
+      publishOpenclawNpm: true,
+      pluginPublishScope: "all-publishable",
+      plugins: [],
+      route: "extended-stable",
+      npmDistTag: "extended-stable",
+    };
+    const packed = JSON.stringify(envelope);
+    pending.request.inputs.trusted_workflow_json = packed;
+    pending.request.wireInputs.trusted_workflow_json = packed;
+    pending.admission.request.inputs = semanticQualificationInputs(pending.request.wireInputs);
+    const receipt = JSON.parse(readFileSync(f.admissionReceiptPath, "utf8"));
+    receipt.request = pending.admission.request;
+    receipt.inputsDigest = `sha256:${createHash("sha256")
+      .update(JSON.stringify(canonicalizeJsonValue(receipt.request.inputs)))
+      .digest("hex")}`;
+    const zip = new JSZip();
+    zip.file("qualification-admission.json", JSON.stringify(receipt));
+    const bytes = await zip.generateAsync({ type: "nodebuffer" });
+    const metadataPath = `${f.admissionReceiptPath}.artifact.json`;
+    const metadata = JSON.parse(readFileSync(metadataPath, "utf8"));
+    metadata.digest = `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
+    metadata.size_in_bytes = bytes.length;
+    writeFileSync(`${f.admissionReceiptPath}.zip`, bytes);
+    writeFileSync(metadataPath, JSON.stringify(metadata));
+    const before = `${JSON.stringify(pending)}\n`;
+    writeFileSync(f.requestPath(), before);
+    const start = f.calls().length;
+    const resumed = f.run(["--resume-request", f.requestPath()], true);
+    expect(resumed.status).toBe(1);
+    expect(resumed.stderr).toContain(
+      "publication selection does not match the committed release version",
+    );
+    expect(dispatches(f)).toEqual([P]);
+    expect(
+      f
+        .calls()
+        .slice(start)
+        .filter((args) => ghApiMethod(args) !== "GET"),
+    ).toEqual([]);
+    expect(f.refs()).toEqual([]);
+    expect(readFileSync(f.requestPath(), "utf8")).toBe(before);
+  });
+
+  it("refuses publish qualification when the candidate changelog thanks an internal handle", () => {
+    const fixture = createDispatchFixture({
+      candidateOwned: true,
+      releaseNotes: "- Fixes: keep replies threaded. Thanks @codex.",
+    });
     try {
-      const result = f.run();
+      const result = fixture.run([
+        "--workflow-sha",
+        fixture.targetSha,
+        "-f",
+        "validation_purpose=publish",
+        "-f",
+        `publication_selection_json=${JSON.stringify({ route: "normal", npmDistTag: "beta", publishOpenclawNpm: true, pluginPublishScope: "all-publishable", plugins: [] })}`,
+      ]);
       expect(result.status).toBe(1);
-      expect(result.stderr).toContain("missing its data-owned upgrade baseline policy");
-      expect(f.readCalls(f.npmCallsPath)).toEqual([]);
+      expect(result.stderr).toContain(
+        "Forbidden changelog thanks attribution (pnpm check:changelog-attributions): CHANGELOG.md:3 uses Thanks @codex. Use verified human GitHub credits",
+      );
+      expect(
+        fixture.readCalls(fixture.ghCallsPath).filter((args) => ghApiMethod(args) !== "GET"),
+      ).toEqual([]);
+      expect(dispatches(fixture)).toEqual([]);
+    } finally {
+      fixture.cleanup();
+    }
+  });
+
+  it("refuses publish qualification when a squash left the contribution record target unreachable", () => {
+    const fixture = createDispatchFixture({
+      candidateOwned: true,
+      unreachableContributionRecord: true,
+    });
+    try {
+      const result = fixture.run([
+        "--workflow-sha",
+        fixture.targetSha,
+        "-f",
+        "validation_purpose=publish",
+        "-f",
+        `publication_selection_json=${JSON.stringify({
+          route: "normal",
+          npmDistTag: "beta",
+          publishOpenclawNpm: true,
+          pluginPublishScope: "all-publishable",
+          plugins: [],
+        })}`,
+      ]);
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain(
+        `Candidate ${fixture.targetSha} would fail the pnpm release:candidate changelog gates for v2026.8.1`,
+      );
+      expect(result.stderr).toMatch(
+        new RegExp(
+          `contribution record target [0-9a-f]{40} is not reachable from release tag ${fixture.targetSha}`,
+          "u",
+        ),
+      );
+      expect(
+        fixture.readCalls(fixture.ghCallsPath).filter((args) => ghApiMethod(args) !== "GET"),
+      ).toEqual([]);
+      expect(dispatches(fixture)).toEqual([]);
+    } finally {
+      fixture.cleanup();
+    }
+  });
+
+  it("rejects an invalid candidate signature before publication dispatch", () => {
+    const f = createDispatchFixture({
+      candidateOwned: true,
+      candidateSignature: "invalid",
+    });
+    try {
+      const result = f.run([
+        "--workflow-sha",
+        f.targetSha,
+        "-f",
+        "validation_purpose=publish",
+        "-f",
+        `publication_selection_json=${JSON.stringify({
+          route: "normal",
+          npmDistTag: "latest",
+          publishOpenclawNpm: true,
+          pluginPublishScope: "all-publishable",
+          plugins: [],
+        })}`,
+      ]);
+
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain("has an invalid commit signature");
       expect(dispatches(f)).toEqual([]);
     } finally {
       f.cleanup();
     }
   });
 
-  it("does not replace an unavailable predecessor with a future registry release", () => {
-    const f = createDispatchFixture({ candidateOwned: true });
-    try {
-      writeFileSync(f.publishedVersionsPath, JSON.stringify(["2027.1.1"]));
-      const result = f.run();
-      expect(result.status).toBe(1);
-      expect(result.stderr).toContain("no published stable OpenClaw baseline predates candidate");
-      expect(f.readCalls(f.npmCallsPath)).toEqual([npmVersionsArgs]);
-      expect(dispatches(f)).toEqual([]);
-    } finally {
-      f.cleanup();
-    }
-  });
   it.each(["main", "protected"])("rejects fresh %s publication before remote mutation", (route) => {
     const f = createDispatchFixture();
     try {
@@ -106,6 +284,86 @@ describe("candidate-owned full release dispatch entry point", () => {
       f.cleanup();
     }
   });
+  it("advances main-selected P to a verified descendant before the admission POST", () => {
+    const f = createDispatchFixture({
+      candidateOwned: true,
+      advanceMainBeforeAdmission: 3,
+      omitAdmissionWorkflowSha: true,
+    });
+    try {
+      const result = f.run();
+      expect(result.status, result.stderr).toBe(0);
+      expect(dispatches(f)).toEqual([P, Q]);
+      const advancedP = runGit(f.origin, ["rev-parse", "refs/heads/main"]);
+      expect(advancedP).not.toBe(f.workflowSha);
+      expect(result.stdout.match(/Admission P advanced with main/gu)).toHaveLength(3);
+      const retained = readRequestRecord(f);
+      expect(retained.admission.workflowSha).toBe(advancedP);
+      expect(retained.request.workflowSha).toBe(f.targetSha);
+      const envelope = JSON.parse(
+        expectDefined(f.readPayload().body.inputs.trusted_workflow_json, "dispatched envelope"),
+      );
+      expect(envelope.qualificationAdmission).toMatchObject({
+        workflowSha: advancedP,
+        workflowFullRef: "refs/heads/main",
+      });
+    } finally {
+      f.cleanup();
+    }
+  });
+
+  it("refuses to override an explicitly pinned admission workflow SHA", () => {
+    const f = createDispatchFixture({ candidateOwned: true, advanceMainBeforeAdmission: 1 });
+    try {
+      const result = f.run();
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain("Admission tooling ref moved before dispatch");
+      expect(result.stdout).not.toContain("Admission P advanced with main");
+      expect(dispatches(f)).toEqual([]);
+      expect(f.record().admission.workflowShaPolicy).toBe("pinned");
+      const retained = readFileSync(f.requestPath(), "utf8");
+      const resumed = f.run(["--resume-request", f.requestPath()], true);
+      expect(resumed.status).toBe(1);
+      expect(resumed.stderr).toContain("Admission tooling ref moved before dispatch");
+      expect(readFileSync(f.requestPath(), "utf8")).toBe(retained);
+      expect(dispatches(f)).toEqual([]);
+    } finally {
+      f.cleanup();
+    }
+  });
+
+  it("resumes a legacy retained admission record without a workflow SHA policy", () => {
+    const f = createDispatchFixture({ candidateOwned: true, stopAfterAccepted: "admission" });
+    try {
+      expect(f.run().status).toBe(78);
+      const legacy = f.record();
+      delete legacy.admission.workflowShaPolicy;
+      writeFileSync(f.requestPath(), `${JSON.stringify(legacy)}\n`);
+
+      const resumed = f.run(["--resume-request", f.requestPath()], true);
+      expect(resumed.status, resumed.stderr).toBe(0);
+      expect(dispatches(f)).toEqual([P, Q]);
+    } finally {
+      f.cleanup();
+    }
+  });
+
+  it("refuses main that keeps moving past the admission advance bound", () => {
+    const f = createDispatchFixture({
+      candidateOwned: true,
+      advanceMainBeforeAdmission: 4,
+      omitAdmissionWorkflowSha: true,
+    });
+    try {
+      const result = f.run();
+      expect(result.status, result.stderr).toBe(1);
+      expect(result.stderr).toContain("Admission tooling ref moved before dispatch");
+      expect(dispatches(f)).toEqual([]);
+    } finally {
+      f.cleanup();
+    }
+  });
+
   it("keeps divergent C=Q frozen while independent P admits and main advances", () => {
     const f = createDispatchFixture({ candidateOwned: true, advanceMainAfterAdmission: true });
     try {
@@ -265,6 +523,258 @@ describe("candidate-owned full release dispatch entry point", () => {
       const again = f.run(["--resume-request", f.requestPath()], true);
       expect(again.status, again.stderr).toBe(0);
       expect(dispatches(f)).toEqual([P, Q]);
+    } finally {
+      f.cleanup();
+    }
+  });
+
+  it("refuses publication resume when the retained candidate actor lost authority", () => {
+    const f = createDispatchFixture({
+      candidateOwned: true,
+      candidateAuthorityActor: "candidate-signer",
+      candidateAuthorityRevoked: true,
+      stopAfterAccepted: "admission",
+    });
+    try {
+      const prepared = f.run([
+        "--workflow-sha",
+        f.targetSha,
+        "-f",
+        "validation_purpose=publish",
+        "-f",
+        `publication_selection_json=${JSON.stringify({
+          route: "normal",
+          npmDistTag: "latest",
+          publishOpenclawNpm: true,
+          pluginPublishScope: "all-publishable",
+          plugins: [],
+        })}`,
+      ]);
+      expect(prepared.status, prepared.stderr).toBe(78);
+      expect(dispatches(f)).toEqual([P]);
+
+      const resumed = f.run(["--resume-request", f.requestPath()], true);
+      expect(resumed.status).toBe(1);
+      expect(resumed.stderr).toContain(
+        "Release candidate actor candidate-signer lacks maintain/admin access",
+      );
+      expect(dispatches(f)).toEqual([P]);
+      expect(f.record().refs).toEqual({ workflow: "intended" });
+      expect(f.refs()).toEqual([]);
+    } finally {
+      f.cleanup();
+    }
+  });
+
+  it.each([
+    {
+      name: "release branch moved off the candidate",
+      releaseRef: "release/2026.8.1",
+      moveContext: (fixture: ReturnType<typeof createDispatchFixture>) => {
+        runGit(fixture.origin, [
+          "update-ref",
+          `refs/heads/${fixture.releaseRef}`,
+          fixture.workflowSha,
+        ]);
+      },
+      error: "is not reachable from release branch",
+    },
+    {
+      name: "release tag reassigned",
+      releaseRef: "v2026.8.1",
+      prepareContext: (fixture: ReturnType<typeof createDispatchFixture>) => {
+        runGit(fixture.origin, [
+          "update-ref",
+          `refs/tags/${fixture.releaseRef}`,
+          fixture.targetSha,
+        ]);
+      },
+      moveContext: (fixture: ReturnType<typeof createDispatchFixture>) => {
+        runGit(fixture.origin, [
+          "update-ref",
+          `refs/tags/${fixture.releaseRef}`,
+          fixture.workflowSha,
+        ]);
+      },
+      error: "does not resolve to",
+    },
+  ])("refuses resume when the $name", ({ releaseRef, prepareContext, moveContext, error }) => {
+    const f = createDispatchFixture({
+      candidateOwned: true,
+      releaseRef,
+      stopAfterAccepted: "admission",
+    });
+    try {
+      prepareContext?.(f);
+      expect(f.run().status).toBe(78);
+      expect(dispatches(f)).toEqual([P]);
+      moveContext(f);
+
+      const resumed = f.run(["--resume-request", f.requestPath()], true);
+      expect(resumed.status, resumed.stderr).toBe(1);
+      expect(resumed.stderr).toContain(error);
+      expect(dispatches(f)).toEqual([P]);
+      expect(f.refs()).toEqual([]);
+    } finally {
+      f.cleanup();
+    }
+  });
+
+  it("resumes when the retained release branch advances to a remote-only descendant", () => {
+    const f = createDispatchFixture({ candidateOwned: true, stopAfterAccepted: "admission" });
+    try {
+      expect(f.run().status).toBe(78);
+      expect(dispatches(f)).toEqual([P]);
+      const descendant = runGit(f.origin, [
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.com",
+        "commit-tree",
+        `${f.targetSha}^{tree}`,
+        "-p",
+        f.targetSha,
+        "-m",
+        "advance release branch",
+      ]);
+      runGit(f.origin, ["update-ref", `refs/heads/${f.releaseRef}`, descendant]);
+      expect(() => runGit(f.checkout, ["cat-file", "-e", `${descendant}^{commit}`])).toThrow();
+
+      const resumed = f.run(["--resume-request", f.requestPath()], true);
+      expect(resumed.status, resumed.stderr).toBe(0);
+      expect(dispatches(f)).toEqual([P, Q]);
+      expect(f.gitCalls()).toContainEqual([
+        "fetch",
+        "--no-tags",
+        "origin",
+        `refs/heads/${f.releaseRef}`,
+      ]);
+    } finally {
+      f.cleanup();
+    }
+  });
+
+  it("refuses publication resume when the retained candidate actor lost authority", () => {
+    const f = createDispatchFixture({
+      candidateOwned: true,
+      candidateAuthorityActor: "candidate-signer",
+      candidateAuthorityRevoked: true,
+      stopAfterAccepted: "admission",
+    });
+    try {
+      const prepared = f.run([
+        "--workflow-sha",
+        f.targetSha,
+        "-f",
+        "validation_purpose=publish",
+        "-f",
+        `publication_selection_json=${JSON.stringify({
+          route: "normal",
+          npmDistTag: "latest",
+          publishOpenclawNpm: true,
+          pluginPublishScope: "all-publishable",
+          plugins: [],
+        })}`,
+      ]);
+      expect(prepared.status, prepared.stderr).toBe(78);
+      expect(dispatches(f)).toEqual([P]);
+
+      const resumed = f.run(["--resume-request", f.requestPath()], true);
+      expect(resumed.status).toBe(1);
+      expect(resumed.stderr).toContain(
+        "Release candidate actor candidate-signer lacks maintain/admin access",
+      );
+      expect(dispatches(f)).toEqual([P]);
+      expect(f.record().refs).toEqual({ workflow: "intended" });
+      expect(f.refs()).toEqual([]);
+    } finally {
+      f.cleanup();
+    }
+  });
+
+  it.each([
+    {
+      name: "release branch moved off the candidate",
+      releaseRef: "release/2026.8.1",
+      moveContext: (fixture: ReturnType<typeof createDispatchFixture>) => {
+        runGit(fixture.origin, [
+          "update-ref",
+          `refs/heads/${fixture.releaseRef}`,
+          fixture.workflowSha,
+        ]);
+      },
+      error: "is not reachable from release branch",
+    },
+    {
+      name: "release tag reassigned",
+      releaseRef: "v2026.8.1",
+      prepareContext: (fixture: ReturnType<typeof createDispatchFixture>) => {
+        runGit(fixture.origin, [
+          "update-ref",
+          `refs/tags/${fixture.releaseRef}`,
+          fixture.targetSha,
+        ]);
+      },
+      moveContext: (fixture: ReturnType<typeof createDispatchFixture>) => {
+        runGit(fixture.origin, [
+          "update-ref",
+          `refs/tags/${fixture.releaseRef}`,
+          fixture.workflowSha,
+        ]);
+      },
+      error: "does not resolve to",
+    },
+  ])("refuses resume when the $name", ({ releaseRef, prepareContext, moveContext, error }) => {
+    const f = createDispatchFixture({
+      candidateOwned: true,
+      releaseRef,
+      stopAfterAccepted: "admission",
+    });
+    try {
+      prepareContext?.(f);
+      expect(f.run().status).toBe(78);
+      expect(dispatches(f)).toEqual([P]);
+      moveContext(f);
+
+      const resumed = f.run(["--resume-request", f.requestPath()], true);
+      expect(resumed.status, resumed.stderr).toBe(1);
+      expect(resumed.stderr).toContain(error);
+      expect(dispatches(f)).toEqual([P]);
+      expect(f.refs()).toEqual([]);
+    } finally {
+      f.cleanup();
+    }
+  });
+
+  it("resumes when the retained release branch advances to a remote-only descendant", () => {
+    const f = createDispatchFixture({ candidateOwned: true, stopAfterAccepted: "admission" });
+    try {
+      expect(f.run().status).toBe(78);
+      expect(dispatches(f)).toEqual([P]);
+      const descendant = runGit(f.origin, [
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.com",
+        "commit-tree",
+        `${f.targetSha}^{tree}`,
+        "-p",
+        f.targetSha,
+        "-m",
+        "advance release branch",
+      ]);
+      runGit(f.origin, ["update-ref", `refs/heads/${f.releaseRef}`, descendant]);
+      expect(() => runGit(f.checkout, ["cat-file", "-e", `${descendant}^{commit}`])).toThrow();
+
+      const resumed = f.run(["--resume-request", f.requestPath()], true);
+      expect(resumed.status, resumed.stderr).toBe(0);
+      expect(dispatches(f)).toEqual([P, Q]);
+      expect(f.gitCalls()).toContainEqual([
+        "fetch",
+        "--no-tags",
+        "origin",
+        `refs/heads/${f.releaseRef}`,
+      ]);
     } finally {
       f.cleanup();
     }

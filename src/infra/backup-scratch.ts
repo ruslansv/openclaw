@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -6,7 +7,8 @@ import { sameFileIdentity } from "@openclaw/fs-safe/advanced";
 import { getChildLogger } from "../logging/logger.js";
 import { isMissingPathError } from "./errno.js";
 import { formatErrorMessage, hasErrnoCode } from "./errors.js";
-import { FsSafeError, root as createRoot, type Root } from "./fs-safe.js";
+import { FsSafeError, root as createRoot, walkDirectory, type Root } from "./fs-safe.js";
+import { retireSqliteDatabaseAdmissionForPath } from "./sqlite-database-admission.js";
 import { isSqliteLockError, isSqliteNativeOpenFailure } from "./sqlite-error-diagnostics.js";
 import { createPrivateSqliteTempDirectory } from "./sqlite-private-directory.js";
 import {
@@ -37,8 +39,13 @@ export async function createBackupScratchDirectory(root: string): Promise<Backup
     let boundary: Root | undefined;
     try {
       boundary = await createRoot(directory);
-      const observed = await fs.lstat(directory);
-      if (!observed.isDirectory() || !sameFileIdentity(observed, await boundary.stat("."))) {
+      const observed = await fs.lstat(directory, { bigint: true });
+      const admitted = await boundary.stat(".");
+      if (
+        !observed.isDirectory() ||
+        !admitted.exactIdentity ||
+        !sameFileIdentity(observed, admitted.exactIdentity)
+      ) {
         throw new Error("Backup scratch directory identity changed");
       }
       return { directory, boundary, release: acquireSqliteStagingToken(directory, "create") };
@@ -48,8 +55,8 @@ export async function createBackupScratchDirectory(root: string): Promise<Backup
       if (
         isSqliteLockError(error) ||
         error instanceof SqliteStagingRetiredError ||
-        isMissingPathError(error) ||
-        ((isSqliteNativeOpenFailure(error) ||
+        ((isMissingPathError(error) ||
+          isSqliteNativeOpenFailure(error) ||
           (error instanceof FsSafeError &&
             error.code === "path-mismatch" &&
             isMissingPathError(error.cause))) &&
@@ -153,6 +160,22 @@ async function removeBackupScratchPayload(boundary: Root): Promise<void> {
   }
 }
 
+// Unlinking a database does not reclaim its bytes while SQLite admission pins it.
+// The staging token closes and retires its own root control database separately.
+async function retireBackupScratchPayloadAdmissions(directory: string): Promise<void> {
+  const { entries, failedDirs } = await walkDirectory(directory, {
+    include: (entry) => entry.kind === "file",
+  });
+  if (failedDirs[0]) {
+    throw failedDirs[0].error;
+  }
+  for (const entry of entries) {
+    if (!SQLITE_STAGING_TOKEN_FILES.some((name) => name === path.relative(directory, entry.path))) {
+      retireSqliteDatabaseAdmissionForPath(entry.path);
+    }
+  }
+}
+
 async function cleanupBackupScratchDirectory(
   initialDirectory: string,
   initialBoundary: Root | undefined,
@@ -166,32 +189,39 @@ async function cleanupBackupScratchDirectory(
   let boundary = initialBoundary;
   try {
     if (boundary && !path.basename(directory).startsWith(retiredPrefix)) {
-      const expected = await boundary.stat(".");
+      const expected = (await boundary.stat(".")).exactIdentity;
+      if (!expected) {
+        throw new Error("Backup scratch directory identity unavailable");
+      }
       const parent = await createRoot(path.dirname(directory));
-      const retiredPath = await createPrivateSqliteTempDirectory(parent.rootReal, retiredPrefix);
-      const retiredName = path.basename(retiredPath);
-      const reservation = await fs.lstat(retiredPath);
-      // The committed token fenced every writer before this move into our empty reservation.
-      // The retired name survives failures after the token itself is removed.
-      await parent.move(path.basename(directory), retiredName, {
-        overwrite: true,
+      const retiredPath =
+        process.platform === "win32"
+          ? path.join(parent.rootReal, `${retiredPrefix}${crypto.randomUUID()}`)
+          : await createPrivateSqliteTempDirectory(parent.rootReal, retiredPrefix);
+      const reservation =
+        process.platform === "win32" ? undefined : await fs.lstat(retiredPath, { bigint: true });
+      // Windows cannot rename onto a directory; fs-safe's native no-replace move
+      // claims the absent name atomically. POSIX retains its owned reservation.
+      await parent.move(path.basename(directory), path.basename(retiredPath), {
+        overwrite: reservation !== undefined,
         mutationSymlinks: "reject",
         assertBeforeMutation: () => {
-          const current = fsSync.lstatSync(directory);
-          const destination = fsSync.lstatSync(retiredPath);
+          const current = fsSync.lstatSync(directory, { bigint: true });
+          const destination = reservation && fsSync.lstatSync(retiredPath, { bigint: true });
           if (
             !current.isDirectory() ||
             !sameFileIdentity(expected, current) ||
-            !destination.isDirectory() ||
-            !sameFileIdentity(reservation, destination)
+            (reservation &&
+              (!destination?.isDirectory() || !sameFileIdentity(reservation, destination)))
           ) {
             throw new Error("Backup scratch directory identity changed");
           }
         },
       });
-      directory = path.join(parent.rootReal, retiredName);
+      directory = retiredPath;
       boundary = await createRoot(directory);
-      if (!sameFileIdentity(expected, await boundary.stat("."))) {
+      const retired = await boundary.stat(".");
+      if (!retired.exactIdentity || !sameFileIdentity(expected, retired.exactIdentity)) {
         throw new Error("Retired backup scratch directory identity changed");
       }
     }
@@ -223,6 +253,7 @@ export async function finishBackupScratch(
   let retirementFailure: unknown;
   try {
     scratch.release = scratch.release.beginRetirement();
+    await retireBackupScratchPayloadAdmissions(scratch.directory);
     // The exclusive token excludes readers while payload deletion makes space
     // for SQLite's retirement page/journal without a filesystem-specific reserve.
     await removeBackupScratchPayload(scratch.boundary);
@@ -287,8 +318,11 @@ export async function maintainBackupScratch(params: {
         }
         let release: SqliteStagingToken | undefined;
         try {
-          const before = await fs.lstat(directory);
-          if (!before.isDirectory() || (process.getuid && before.uid !== process.getuid())) {
+          const before = await fs.lstat(directory, { bigint: true });
+          if (
+            !before.isDirectory() ||
+            (process.getuid && before.uid !== BigInt(process.getuid()))
+          ) {
             continue;
           }
           const token = await fs
@@ -320,11 +354,13 @@ export async function maintainBackupScratch(params: {
             release = acquireSqliteStagingToken(directory, "reclaim", { allowMissing: owned });
           }
           const boundary = await createRoot(directory);
-          const current = await fs.lstat(directory);
+          const current = await fs.lstat(directory, { bigint: true });
+          const admitted = await boundary.stat(".");
           if (
             !current.isDirectory() ||
             !sameFileIdentity(before, current) ||
-            !sameFileIdentity(before, await boundary.stat("."))
+            !admitted.exactIdentity ||
+            !sameFileIdentity(before, admitted.exactIdentity)
           ) {
             throw new Error("Scratch directory identity changed");
           }

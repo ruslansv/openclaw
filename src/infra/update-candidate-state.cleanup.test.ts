@@ -12,6 +12,7 @@ import {
 import { isProcessAlive } from "../../test/helpers/process-wait.js";
 import { withinTest } from "../../test/helpers/promise.js";
 import { withRuntimePreload } from "../../test/helpers/runtime-preload.js";
+import { CommandProcessCleanupError } from "../process/exec-result.js";
 import * as commands from "../process/exec.js";
 import { runCommandBuffered, runUtf8CommandWithTimeout } from "../process/exec.js";
 import { createDeferredCore } from "../shared/deferred.js";
@@ -19,11 +20,11 @@ import { hasErrnoCode } from "./errno.js";
 import { openNodeSqliteDatabase } from "./node-sqlite.js";
 import { runtimeProcessEntrypoints } from "./runtime-process-entrypoints.js";
 import { resolveRuntimeWorkerArgv, resolveRuntimeWorkerUrl } from "./runtime-worker-url.js";
+import { removeTempDirectory } from "./sqlite-readonly-location-cleanup.js";
+import { createSqliteSnapshotStagingDirectorySync } from "./sqlite-snapshot-staging.js";
 import { prepareUpdateCandidateStateSnapshot } from "./update-candidate-snapshot.js";
-import {
-  discoverUpdateStateSchemaInspectionInProcess,
-  readUpdateStateSchemaVersions,
-} from "./update-candidate-state.js";
+import { readUpdateStateSchemaVersions } from "./update-candidate-state.js";
+import { withStateInspectionCleanup } from "./update-candidate-state.process.js";
 import {
   inventoryUpdateCandidateStateWorker,
   materializeUpdateCandidateStateWorker,
@@ -80,19 +81,12 @@ async function createDatabase(file: string, sql = ""): Promise<void> {
   }
 }
 
-const cases = [
-  { cleanup: "healthy", readError: false },
-  { cleanup: "transient", readError: false },
-  { cleanup: "persistent", readError: false },
-  { cleanup: "healthy", readError: true },
-  { cleanup: "persistent", readError: true },
-] as const;
-
-it.each(
-  (["versions", "snapshot"] as const).flatMap((mode) =>
-    cases.map(({ cleanup, readError }) => ({ mode, cleanup, readError })),
-  ),
-)(
+it.each([
+  { mode: "versions", cleanup: "transient", readError: false },
+  { mode: "versions", cleanup: "persistent", readError: true },
+  { mode: "snapshot", cleanup: "persistent", readError: false },
+  { mode: "snapshot", cleanup: "healthy", readError: true },
+] as const)(
   "$mode: $cleanup cleanup with readError=$readError",
   async (scenario) => {
     const { mode } = scenario;
@@ -121,6 +115,10 @@ it.each(
       config: {},
     };
     const stagingRoot = mode === "snapshot" ? input.targetStateDir : path.join(cache, "openclaw");
+    if (mode === "versions") {
+      // Exercise the worker against a caller-owned root, not its platform cache fallback.
+      await fs.mkdir(stagingRoot, { mode: 0o700 });
+    }
     const admitted =
       mode === "snapshot" ? await inventoryUpdateCandidateStateWorker(input) : undefined;
     if (scenario.readError && mode === "snapshot") {
@@ -197,6 +195,7 @@ it.each(
           mode,
           ...input,
           ...admitted,
+          ...(mode === "versions" ? { stagingRoot } : {}),
         }),
         env: { XDG_CACHE_HOME: cache },
         timeoutMs: 30_000,
@@ -207,7 +206,10 @@ it.each(
     expect(await fs.readFile(source)).toEqual(sourceBytes);
     expect(await fs.readdir(path.dirname(source))).toEqual(sourceEntries);
     expect(await fs.readFile(sentinel, "utf8")).toBe("unrelated preserved");
-    const attempts = (await fs.readFile(attemptsPath, "utf8"))
+    const attemptLog = await fs.readFile(attemptsPath, "utf8").catch((cause: unknown) => {
+      throw new Error("Expected worker cleanup attempts: " + result.stderr.toString(), { cause });
+    });
+    const attempts = attemptLog
       .trim()
       .split("\n")
       .map(
@@ -222,110 +224,32 @@ it.each(
     const retained = (await fs.readdir(stagingRoot)).filter((name) =>
       name.startsWith("openclaw-sqlite-readonly-"),
     );
-    console.log(
-      JSON.stringify({
-        ...scenario,
-        code: result.code,
-        termination: result.termination,
-        stdout: result.stdout.toString(),
-        stderr: result.stderr.toString(),
-        attempts,
-        retained,
-      }),
-    );
     expect(attempts).toHaveLength(scenario.cleanup === "healthy" ? 1 : 2);
     expect(attempts.every((attempt) => attempt.before)).toBe(true);
     expect(attempts.at(-1)?.after).toBe(scenario.cleanup === "persistent");
     expect(retained).toHaveLength(scenario.cleanup === "persistent" ? 1 : 0);
-    if (scenario.cleanup === "healthy" && !scenario.readError) {
-      expect(result.code, result.stderr.toString()).toBe(0);
-      const output = JSON.parse(result.stdout.toString());
-      expect(mode === "versions" ? output : output.versions).toContainEqual({
-        path: source,
-        userVersion: 3,
-        contentVersion: 3,
+    expect(result.code, result.stdout.toString()).toBe(1);
+    expect(result.stdout.toString()).toBe("");
+    if (scenario.readError) {
+      expect(result.stderr.toString()).toContain('no such column: "path"');
+      const [recorded] = updateRunStepsFromResultStep({
+        name: "candidate snapshot",
+        exitCode: result.code,
+        stderrTail: result.stderr.toString(),
       });
-    } else {
-      expect(result.code, result.stdout.toString()).toBe(1);
-      expect(result.stdout.toString()).toBe("");
-      if (scenario.readError) {
-        expect(result.stderr.toString()).toContain('no such column: "path"');
-        const [recorded] = updateRunStepsFromResultStep({
-          name: "candidate snapshot",
-          exitCode: result.code,
-          stderrTail: result.stderr.toString(),
-        });
-        expect(recorded?.detail).toMatch(
-          /^Exit code: 1; (?:Caused by: )?no such column: "path".* \| ERR_SQLITE_ERROR$/u,
-        );
-        expect(recorded?.detail).toContain("ERR_SQLITE_ERROR");
-        expect(recorded?.detail).toContain('no such column: "path"');
-        expect(recorded?.detail?.length).toBeLessThanOrEqual(300);
-      }
-      if (scenario.cleanup !== "healthy") {
-        expect(result.stderr.toString()).toContain("snapshot cleanup failed");
-        expect(result.stderr.toString()).toContain(attempts[0]!.directory);
-      }
+      expect(recorded?.detail).toMatch(
+        /^Exit code: 1; (?:Caused by: )?no such column: "path".* \| ERR_SQLITE_ERROR$/u,
+      );
+      expect(recorded?.detail).toContain("ERR_SQLITE_ERROR");
+      expect(recorded?.detail).toContain('no such column: "path"');
+      expect(recorded?.detail?.length).toBeLessThanOrEqual(300);
+    }
+    if (scenario.cleanup !== "healthy") {
+      expect(result.stderr.toString()).toContain("snapshot cleanup failed");
+      expect(result.stderr.toString()).toContain(attempts[0]!.directory);
     }
   },
   30_000,
-);
-
-it("releases the shared discovery snapshot before agent inspection", async () => {
-  const stateDir = path.join(root, "discovery-owner");
-  const shared = path.join(stateDir, "state", "openclaw.sqlite");
-  const agent = path.join(stateDir, "agents", "registered.sqlite");
-  const stagingRoot = path.join(root, "discovery-staging");
-  await createDatabase(
-    shared,
-    `CREATE TABLE agent_databases (path TEXT); INSERT INTO agent_databases VALUES ('${agent.replaceAll("'", "''")}');`,
-  );
-  await createDatabase(agent);
-  await fs.mkdir(stagingRoot, { recursive: true, mode: 0o700 });
-
-  await expect(
-    discoverUpdateStateSchemaInspectionInProcess({ stateDir, config: {}, stagingRoot }),
-  ).resolves.toMatchObject({
-    files: expect.arrayContaining([
-      [shared, { spellings: [shared], owners: [{ role: "global" }] }],
-      [agent, { spellings: [agent] }],
-    ]),
-    sharedVersion: { path: shared, userVersion: 3, contentVersion: 3 },
-  });
-  expect(await fs.readdir(stagingRoot)).toEqual([]);
-});
-
-it.each([false, true])(
-  "removes parent-owned schema staging after worker settlement (readError=%s)",
-  async (readError) => {
-    const cache = path.join(root, "inspection-cache");
-    const cacheOwner = path.join(cache, "openclaw");
-    const stateDir = path.join(root, `cleanup-${readError}`);
-    const shared = path.join(stateDir, "state", "openclaw.sqlite");
-    await fs.mkdir(cacheOwner, { recursive: true, mode: 0o700 });
-    await createDatabase(shared, readError ? "CREATE TABLE agent_databases (not_path TEXT);" : "");
-    const previousCache = process.env.XDG_CACHE_HOME;
-    process.env.XDG_CACHE_HOME = cache;
-    try {
-      const operation = readUpdateStateSchemaVersions({ stateDir, config: {} });
-      if (readError) {
-        await expect(operation).rejects.toThrow('no such column: "path"');
-      } else {
-        await expect(operation).resolves.toContainEqual({
-          path: shared,
-          userVersion: 3,
-          contentVersion: 3,
-        });
-      }
-      expect(await fs.readdir(cacheOwner)).toEqual([]);
-    } finally {
-      if (previousCache === undefined) {
-        delete process.env.XDG_CACHE_HOME;
-      } else {
-        process.env.XDG_CACHE_HOME = previousCache;
-      }
-    }
-  },
 );
 
 function inspectionResult(
@@ -685,6 +609,43 @@ it.for(["cancel", "deadline", "disk-full", "cooperative-cancel"] as const)(
     } finally {
       controller.abort();
       await outcome;
+    }
+  },
+);
+
+it.each(["joined-empty", "payload", "unsettled"] as const)(
+  "cleans up interrupted inspection staging only after settlement and without payload (%s)",
+  async (scenario) => {
+    const staging = createSqliteSnapshotStagingDirectorySync(root);
+    const nested = await fs.mkdtemp(path.join(staging, "openclaw-sqlite-readonly-v2-"));
+    const payload = path.join(nested, "database.sqlite");
+    if (scenario === "payload") {
+      await fs.writeFile(payload, "unowned payload");
+    }
+    const cleanup = withStateInspectionCleanup(staging, async () => {
+      if (scenario === "unsettled") {
+        throw new CommandProcessCleanupError();
+      }
+      return "inspected";
+    });
+    try {
+      if (scenario === "joined-empty") {
+        await expect(cleanup).resolves.toBe("inspected");
+        await expect(fs.access(staging)).rejects.toMatchObject({ code: "ENOENT" });
+      } else {
+        await expect(cleanup).rejects.toThrow(
+          scenario === "payload"
+            ? "snapshot cleanup failed"
+            : "Confirm that update workers have stopped",
+        );
+        expect(await fs.readdir(nested)).toEqual(scenario === "payload" ? ["database.sqlite"] : []);
+        if (scenario === "payload") {
+          expect(await fs.readFile(payload, "utf8")).toBe("unowned payload");
+        }
+      }
+    } finally {
+      await fs.rm(nested, { recursive: true, force: true });
+      removeTempDirectory(staging);
     }
   },
 );

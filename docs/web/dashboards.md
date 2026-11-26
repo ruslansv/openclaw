@@ -137,7 +137,11 @@ never needs the agent.
   their saved order; widening the board restores their saved column widths.
 - **Automatic height.** HTML widgets adjust their height to fit their content.
   Resizing by handle or choosing a size preset fixes the height. Choose
-  **Auto height** from the widget menu to fit the content again.
+  **Auto height** from the widget menu to fit the content again. On touch layouts,
+  auto-height HTML widgets can grow taller so the board handles more of the
+  scrolling. Fixed-height widgets keep their saved sizes. Switching a tall Auto
+  widget to Fixed can shrink it to the standard grid limit. Very long documents
+  can still scroll inside a widget when they reach its size limit.
 - **Tabs.** A board can have several pages — say, an overview tab and a
   focused tab with one big widget. Each tab remembers its widget layout.
   Visited tabs stay loaded while the dashboard is retained, preserving local
@@ -213,6 +217,10 @@ never needs the agent.
   `set_presentation` after focusing the tab: `presentation: "expanded"` makes
   the dashboard main and focuses it; `"split"` reveals it using the current
   arrangement, bringing chat alongside when Dashboard is main.
+
+If a widget change fails, its error stays visible when the dashboard refreshes
+without any saved changes. You can retry from the widget menu. A new action or
+updated dashboard state clears the previous error.
 
 ## Show a website fullscreen
 
@@ -355,6 +363,10 @@ mode. An isolated Gateway browser context is not a sandbox backend. The existing
 administrator browser path remains available under its existing rules.
 
 ## What widgets are allowed to do
+
+Revoking session access denies new dashboard writes. A write already in progress
+when access is revoked may still finish saving its widget or layout. Reading
+private content and using a widget's tools still require current access.
 
 Custom HTML and registered-source widgets that only render need no approval —
 they appear instantly, exactly like inline chat widgets, and their network access

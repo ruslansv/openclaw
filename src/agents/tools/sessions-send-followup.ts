@@ -1,5 +1,5 @@
+import { formatErrorMessage } from "@openclaw/normalization-core/error-coercion";
 import { isRecord } from "@openclaw/normalization-core/record-coerce";
-import { formatErrorMessage } from "../../infra/errors.js";
 import { isCronRunSessionKey } from "../../sessions/session-key-utils.js";
 import { registerSessionStateWatch } from "../../sessions/session-state-events.js";
 import {
@@ -8,6 +8,7 @@ import {
 } from "../accepted-session-spawn.js";
 import { withFollowupRequest } from "../subagents/completion/session-followup-completion.js";
 import type { FollowupRequest } from "../subagents/completion/session-followup-completion.types.js";
+import { subagentRuns } from "../subagents/registry/subagent-registry-memory.js";
 import { getLatestLiveSubagentRunByChildSessionKey } from "../subagents/registry/subagent-registry-read.js";
 import type { AgentStepSession } from "./agent-step.js";
 import {
@@ -83,6 +84,7 @@ export async function dispatchSessionsSendFollowup(
     ownChild: boolean;
     nativeChild: boolean;
     watch: boolean;
+    signal?: AbortSignal;
     requesterSessionKey: string;
     requesterAgentId: string;
     requesterTurnRunId?: string;
@@ -100,11 +102,10 @@ export async function dispatchSessionsSendFollowup(
       )
     : undefined;
   const sameRequester = replyContext.requesterSessionKey === options.requesterSessionKey;
+  const isCronRequester = isCronRunSessionKey(options.requesterSessionKey);
   const requesterTurn =
-    params.allowActiveRunQueueDelivery &&
     !params.expectedSessionId &&
     options.nativeChild &&
-    !isCronRunSessionKey(options.requesterSessionKey) &&
     sameRequester &&
     (options.ownChild ||
       (completionChild?.requesterSessionKey === options.requesterSessionKey &&
@@ -116,11 +117,14 @@ export async function dispatchSessionsSendFollowup(
     throw new Error("Child followup completion requires its original requester session.");
   }
   const active = await trySessionsSendActiveRunDelivery(params, options.ownChild);
-  const completionTurn =
-    options.watch || (options.ownChild && !("ok" in active)) ? requesterTurn : undefined;
+  const registryTurn =
+    (!isCronRequester && options.watch) || (options.ownChild && !("ok" in active))
+      ? requesterTurn
+      : undefined;
+  const completionTurn = isCronRequester ? undefined : registryTurn;
   const request =
     !("ok" in active) &&
-    (completionTurn || (replyContext.replyMode === "one-way" && options.ownChild)) &&
+    (registryTurn || (replyContext.replyMode === "one-way" && options.ownChild)) &&
     sameRequester
       ? await prepareSessionsSendFollowup({
           runId: params.runId,
@@ -141,11 +145,11 @@ export async function dispatchSessionsSendFollowup(
     "ok" in active
       ? { start: active, completion: undefined }
       : await startSessionsSendFollowup(
-          completionTurn ? undefined : request,
+          registryTurn ? undefined : request,
           {
             ...params,
             ...active,
-            ...(completionTurn
+            ...(registryTurn
               ? {
                   retainAcceptance: true,
                   assertDispatchCurrent: () => {
@@ -153,6 +157,7 @@ export async function dispatchSessionsSendFollowup(
                       throw new Error("Child followup admission was closed.");
                     }
                     assertCurrent();
+                    params.assertDispatchCurrent?.();
                   },
                 }
               : {}),
@@ -160,7 +165,7 @@ export async function dispatchSessionsSendFollowup(
           replyContext,
         );
   try {
-    if (start.ok && completionTurn) {
+    if (start.ok && registryTurn) {
       const { registerSubagentRun, adoptSubagentRunForRequesterTurn } =
         await import("../subagents/registry/subagent-registry.js");
       // Acceptance already owns the input; retained custody owns recording its result obligation.
@@ -183,7 +188,7 @@ export async function dispatchSessionsSendFollowup(
               expected,
               requesterSessionKey: options.requesterSessionKey,
               requesterAgentId: options.requesterAgentId,
-              requesterTurnRunId: completionTurn,
+              requesterTurnRunId: registryTurn,
               assertCurrent: assertCompletionCurrent,
             });
           }
@@ -202,13 +207,13 @@ export async function dispatchSessionsSendFollowup(
               requesterSessionKey: options.requesterSessionKey,
               requesterDisplayKey: options.requesterSessionKey,
               requesterAgentId: options.requesterAgentId,
-              requesterTurnRunId: completionTurn,
+              requesterTurnRunId: registryTurn,
               requesterOrigin: replyContext.requesterOrigin,
               task: options.message,
               cleanup: "keep",
               spawnMode: "session",
-              expectsCompletionMessage: true,
-              completionTarget: "parent",
+              expectsCompletionMessage: Boolean(completionTurn),
+              completionTarget: completionTurn ? "parent" : undefined,
               completionRequesterSessionId: replyContext.requesterSession?.sessionId,
               completionRequesterLifecycleRevision:
                 replyContext.requesterSession?.lifecycleRevision,
@@ -219,7 +224,19 @@ export async function dispatchSessionsSendFollowup(
               acceptedRunReplay: true,
             },
           );
-          accepted = { runId: start.runId, childSessionKey, expectsCompletionMessage: true };
+          accepted = {
+            runId: start.runId,
+            childSessionKey,
+            expectsCompletionMessage: Boolean(completionTurn),
+          };
+        }
+        if (completionTurn && request?.requesterAuthority) {
+          const runId = start.targetDisposition === "steered" ? start.steeredRunId : start.runId;
+          const entry = runId ? subagentRuns.get(runId) : undefined;
+          if (!entry) {
+            throw new Error("Accepted child followup has no registry owner.");
+          }
+          request.requesterAuthority.bind({ entry, runs: subagentRuns });
         }
         return accepted;
       };
@@ -231,7 +248,7 @@ export async function dispatchSessionsSendFollowup(
     }
   } catch (error) {
     let failure = error;
-    if (start.ok && completionTurn) {
+    if (start.ok && registryTurn) {
       const runId = start.targetDisposition === "steered" ? start.steeredRunId : start.runId;
       if (runId && instance) {
         try {
@@ -270,7 +287,7 @@ export async function dispatchSessionsSendFollowup(
     };
   } finally {
     admissionOpen = false;
-    if (completionTurn) {
+    if (registryTurn) {
       request?.custody.release();
     }
   }
@@ -281,6 +298,7 @@ export async function dispatchSessionsSendFollowup(
   if (
     start.ok &&
     options.watch &&
+    !options.signal?.aborted &&
     !params.expectedSessionId &&
     replyContext.requesterSessionKey &&
     targetSessionKey &&
@@ -292,13 +310,34 @@ export async function dispatchSessionsSendFollowup(
         targetSessionKey,
         targetAgentId: params.sendParams.agentId,
       },
-      { prepareCurrent: prepareGatewayToolCallerAssertion },
+      {
+        prepareCurrent: async () => {
+          const prepared = await prepareGatewayToolCallerAssertion();
+          return {
+            ...prepared,
+            assertCurrent: () => {
+              options.signal?.throwIfAborted();
+              prepared.assertCurrent?.();
+            },
+          };
+        },
+      },
     );
   }
   return {
     start,
     completion,
     registryCompletion: Boolean(start.ok && completionTurn),
-    watchField: options.watch ? { watched } : {},
+    watchField: options.watch
+      ? {
+          watched,
+          ...(!watched && start.ok
+            ? {
+                watchError:
+                  "The send was accepted, but no proactive state watch was registered. Watches require distinct, valid agent-qualified session keys and current session authority. Use owner-scoped session_status changesSince to reconcile state.",
+              }
+            : {}),
+        }
+      : {},
   };
 }

@@ -9,10 +9,15 @@ import {
 import { configureMockSubagentRegistryPersistence } from "../../subagent-test-fixtures.test-helpers.js";
 import * as delivery from "./subagent-delivery-state.js";
 import { subagentRuns } from "./subagent-registry-memory.js";
-import { mutateSubagentRuns } from "./subagent-registry-persistence.js";
+import {
+  mutateSubagentRuns,
+  restoreSubagentRunsFromDisk,
+} from "./subagent-registry-persistence.js";
 import { getLatestSubagentRunByChildSessionKeyFromRuns } from "./subagent-registry-queries.js";
 import type { SubagentRunReadScope } from "./subagent-registry-read-snapshot.js";
+import { countPendingDescendantRuns } from "./subagent-registry-read.js";
 import {
+  loadSubagentRegistryFromSqlite,
   persistRegistryFixture,
   saveSubagentRegistryToSqlite,
 } from "./subagent-registry-state.fixture.test-support.js";
@@ -21,7 +26,6 @@ import {
   getSubagentRunsSnapshotForRead,
   withSubagentRunReadSnapshot,
 } from "./subagent-registry-state.js";
-import * as store from "./subagent-registry.store.sqlite.js";
 import type { SubagentRunRecord } from "./subagent-registry.types.js";
 
 let state: OpenClawTestState;
@@ -70,6 +74,43 @@ afterEach(async () => {
 });
 
 describe("prepared subagent publication ownership", () => {
+  it("excludes only suspended persisted descendants from completion readiness", async () => {
+    const suspended = {
+      ...run("suspended"),
+      execution: { status: "terminal" as const, endedAt: 200 },
+      delivery: { status: "suspended" as const, suspendedAt: 300 },
+    };
+    const grandchild = {
+      ...run("grandchild"),
+      childSessionKey: "agent:main:subagent:grandchild",
+      requesterSessionKey: suspended.childSessionKey,
+    };
+    saveSubagentRegistryToSqlite(new Map([[suspended.runId, suspended]]));
+    const root = suspended.requesterSessionKey;
+    const assertCurrent = () => {};
+    expect(subagentRuns.size).toBe(0);
+    expect(await countPendingDescendantRuns(root, assertCurrent)).toBe(1);
+    expect(
+      await countPendingDescendantRuns(root, assertCurrent, { excludeSettledDelivery: true }),
+    ).toBe(0);
+    persistRegistryFixture(
+      new Map<string, SubagentRunRecord>([
+        [suspended.runId, suspended],
+        [grandchild.runId, grandchild],
+      ]),
+    );
+    expect(
+      await countPendingDescendantRuns(root, assertCurrent, { excludeSettledDelivery: true }),
+    ).toBe(1);
+    expect(await countPendingDescendantRuns(root, assertCurrent)).toBe(2);
+    expect(loadSubagentRegistryFromSqlite().get(suspended.runId)).toMatchObject({
+      delivery: { status: "suspended" },
+    });
+    expect(
+      loadSubagentRegistryFromSqlite().get(suspended.runId)?.cleanupCompletedAt,
+    ).toBeUndefined();
+  });
+
   it.each(["run", "session"] as const)(
     "copies only the selected %s from 5,000 retained records",
     async (kind) => {
@@ -136,7 +177,7 @@ describe("prepared subagent publication ownership", () => {
       ]);
       saveSubagentRegistryToSqlite(committed);
       if (warm) {
-        getSubagentRunsSnapshotForRead(new Map());
+        await restoreSubagentRunsFromDisk({ runs: new Map() });
       }
       const fail = await configureMockSubagentRegistryPersistence({
         persistRegistryRows: () => {
@@ -163,8 +204,9 @@ describe("prepared subagent publication ownership", () => {
       if (preparedFirst) {
         expect(await readLatest()).toMatchObject(second);
       }
+      await restoreSubagentRunsFromDisk({ runs: new Map() });
       expect(getSubagentRunsSnapshotForRead(new Map()).size).toBe(2);
-      expect(store.loadSubagentRegistryFromSqlite().size).toBe(2);
+      expect(loadSubagentRegistryFromSqlite().size).toBe(2);
       expect(await readLatest()).toMatchObject(second);
       persistRegistryFixture(new Map(), [second.runId]);
       expect(await readLatest()).toMatchObject(first);
@@ -181,7 +223,7 @@ describe("prepared subagent publication ownership", () => {
       [retained.runId, retained],
     ]);
     saveSubagentRegistryToSqlite(original);
-    getSubagentRunsSnapshotForRead(new Map());
+    await restoreSubagentRunsFromDisk({ runs: new Map() });
     const fail = await configureMockSubagentRegistryPersistence({
       persistRegistryRows: () => {
         throw new Error("Synthetic replacement failure");
@@ -225,7 +267,7 @@ describe("prepared subagent publication ownership", () => {
     const retained = run();
     const original = new Map([[retained.runId, retained]]);
     saveSubagentRegistryToSqlite(original);
-    getSubagentRunsSnapshotForRead(new Map());
+    await restoreSubagentRunsFromDisk({ runs: new Map() });
     const fail = await configureMockSubagentRegistryPersistence({
       persistRegistryRows: () => {
         throw new Error("Synthetic database failure");

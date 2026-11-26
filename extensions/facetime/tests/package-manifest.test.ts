@@ -5,6 +5,8 @@ import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 import { useAutoCleanupTempDirTracker } from "openclaw/plugin-sdk/test-env";
 import { afterEach, describe, expect, it } from "vitest";
+import { resolveReleaseCompatibilityVersion } from "../../../release-compatibility.mjs";
+import { resolveNpmJsonEntries } from "../../../scripts/lib/npm-json-output.mts";
 import { resolveNpmRunner } from "../../../scripts/npm-runner.mts";
 
 const tempDirs = useAutoCleanupTempDirTracker(afterEach);
@@ -23,7 +25,9 @@ it("packs the complete source runtime without native binaries or test fixtures",
   });
   expect(result.error).toBeUndefined();
   expect(result.status, result.stderr).toBe(0);
-  const [packed] = JSON.parse(result.stdout) as Array<{ files: Array<{ path: string }> }>;
+  const [packed] = resolveNpmJsonEntries(JSON.parse(result.stdout)) as Array<{
+    files: Array<{ path: string }>;
+  }>;
   const files = packed!.files.map((file) => file.path);
   expect(
     files.filter((file) => /(?:\.test\.ts$|\.dylib$|^native\/|^helper\/)/u.test(file)),
@@ -54,8 +58,10 @@ describe("FaceTime plugin manifest", () => {
     const pluginManifest = JSON.parse(
       readFileSync(new URL("../openclaw.plugin.json", import.meta.url), "utf8"),
     );
-    // Release preparation bumps the package version and host contract together.
+    // Package/build metadata and the minimum install version are distinct
+    // from the release baseline used for plugin API admission.
     const hostVersion = packageManifest.version;
+    const apiVersion = resolveReleaseCompatibilityVersion(hostVersion);
     expect(hostVersion).toMatch(/^\d{4}\.\d{1,2}\.\d{1,2}(?:-beta\.\d+)?$/u);
 
     expect(packageManifest.openclaw.extensions).toEqual(["./index.ts"]);
@@ -73,15 +79,15 @@ describe("FaceTime plugin manifest", () => {
     expect(packageManifest.files).toContain("skills/facetime/SKILL.md");
     expect(packageManifest.devDependencies.openclaw).toBe("workspace:*");
     expect(packageManifest.private).toBeUndefined();
-    expect(packageManifest.peerDependencies.openclaw).toBe(`>=${hostVersion}`);
+    expect(packageManifest.peerDependencies.openclaw).toBe(`>=${apiVersion}`);
     expect(packageManifest.openclaw.install).toEqual({
       clawhubSpec: "clawhub:@openclaw/facetime",
       npmSpec: "@openclaw/facetime",
       defaultChoice: "npm",
-      minHostVersion: ">=2026.9.4",
+      minHostVersion: ">=2026.10.3",
       allowInvalidConfigRecovery: true,
     });
-    expect(packageManifest.openclaw.compat.pluginApi).toBe(`>=${hostVersion}`);
+    expect(packageManifest.openclaw.compat.pluginApi).toBe(`>=${apiVersion}`);
     expect(packageManifest.openclaw.build).toEqual({
       bundledDist: false,
       openclawVersion: hostVersion,

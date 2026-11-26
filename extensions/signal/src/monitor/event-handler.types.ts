@@ -1,5 +1,4 @@
 import type { PluginRuntime } from "openclaw/plugin-sdk/channel-core";
-import type { StatusReactionTiming } from "openclaw/plugin-sdk/channel-feedback";
 import type {
   DmPolicy,
   GroupPolicy,
@@ -36,6 +35,7 @@ export type SignalDataMessage = {
   timestamp?: number;
   message?: string | null;
   attachments?: Array<SignalAttachment>;
+  viewOnce?: boolean | null;
   mentions?: Array<SignalMention> | null;
   groupInfo?: {
     groupId?: string | null;
@@ -61,7 +61,7 @@ export type SignalReactionMessage = {
   } | null;
 };
 
-export type SignalAttachment = {
+type SignalAttachment = {
   id?: string | null;
   contentType?: string | null;
   filename?: string | null;
@@ -86,7 +86,6 @@ export type SignalNativeReplyContext = {
 export type SignalEventHandlerDeps = {
   runtime: RuntimeEnv;
   channelRuntime?: PluginRuntime["channel"];
-  statusReactionTiming?: Required<StatusReactionTiming>;
   abortSignal?: AbortSignal;
   runTrackedTask?: (task: () => Promise<void>) => void;
   cfg: OpenClawConfig;

@@ -1,4 +1,3 @@
-// Resolves image-capable model metadata and credential-bound runtime auth.
 import { resolveAgentWorkspaceDir } from "../agents/agent-scope.js";
 import { resolveModelAsync } from "../agents/embedded-agent-runner/model.js";
 import { isMinimaxVlmModel } from "../agents/minimax-vlm.js";
@@ -8,6 +7,7 @@ import {
   requireApiKey,
 } from "../agents/model-auth.js";
 import { normalizeModelRef } from "../agents/model-selection.js";
+import { runInPreparedModelRuntimeLease } from "../agents/prepared-model-runtime-generation-scope.js";
 import {
   acquireAgentRunPreparedModelRuntime,
   type PreparedModelRuntimeSnapshot,
@@ -28,19 +28,10 @@ import { prepareProviderRuntimeAuth } from "../plugins/provider-runtime.runtime.
 import { withPluginRuntimeGenerationScope } from "../plugins/runtime/generation-scope.js";
 import type { ImageDescriptionRequest } from "./types.js";
 
-type ImageRuntimeParams = {
-  cfg: ImageDescriptionRequest["cfg"];
-  agentDir: string;
-  provider: string;
-  model: string;
-  profile?: string;
-  preferredProfile?: string;
-  signal?: AbortSignal;
-  authStore?: ImageDescriptionRequest["authStore"];
-  agentId?: string;
-  workspaceDir?: string;
-  preparedModelRuntime?: ImageDescriptionRequest["preparedModelRuntime"];
-};
+type ImageRuntimeParams = Omit<
+  ImageDescriptionRequest,
+  "buffer" | "fileName" | "mime" | "prompt" | "maxTokens" | "timeoutMs"
+>;
 
 type ResolvedImageRuntimeContext = {
   cfg: ImageRuntimeParams["cfg"];
@@ -54,6 +45,7 @@ type PreparedImageRuntime = {
 };
 
 type ImageRuntimeResources = AsyncDisposable & {
+  run?: <T>(run: () => T) => T;
   assertResourcesOpen?: () => void;
 };
 
@@ -239,6 +231,7 @@ export async function resolveImageRuntime(
   const suppliedClaim = suppliedSnapshot
     ? retainPreparedModelRuntimeSnapshotResources(suppliedSnapshot)
     : undefined;
+  let runInRuntime = <T>(run: () => T): T => run();
   const preparedRuntimeLease = suppliedSnapshot
     ? {
         snapshot: suppliedSnapshot,
@@ -253,6 +246,7 @@ export async function resolveImageRuntime(
           config: params.cfg ?? {},
           ...(runtimeParams.workspaceDir ? { workspaceDir: runtimeParams.workspaceDir } : {}),
           loadRuntimePlugins: true,
+          runtimePluginPurpose: "isolated-completion",
         },
         // The request already chose a model; full inventory discovery must stay outside setup.
         {
@@ -271,9 +265,16 @@ export async function resolveImageRuntime(
             ];
           },
         },
-      );
+      ).then((lease) => {
+        runInRuntime = (run) => runInPreparedModelRuntimeLease(lease, run);
+        return lease;
+      });
   // The operation owns release before setup can leave asynchronous cleanup behind.
   onAcquired({
+    run: suppliedSnapshot
+      ? runInRuntime
+      : (run) =>
+          runInRuntime(() => withPluginRuntimeGenerationScope(preparedRuntimeLease.snapshot, run)),
     [Symbol.asyncDispose]: () => preparedRuntimeLease[Symbol.asyncDispose](),
     ...(suppliedClaim ? { assertResourcesOpen: suppliedClaim.assertOpen } : {}),
   });
@@ -302,29 +303,31 @@ export async function resolveImageRuntime(
     ...(preparedParams.workspaceDir ? { workspaceDir: preparedParams.workspaceDir } : {}),
     ...authProfileOptions,
   };
-  return await withPluginRuntimeGenerationScope(preparedRuntime, async () => {
-    const resolved = await resolveModelAsync(
-      resolvedRef.provider,
-      resolvedRef.model,
-      preparedParams.agentDir,
-      preparedParams.cfg,
-      resolveOptions,
-    );
-    // Setup may have closed during model lookup; do not start auth for a late result.
-    params.signal?.throwIfAborted();
-    const model = requireImageCapableModel({
-      model: resolved.model,
-      resolvedProvider: resolvedRef.provider,
-      resolvedModel: resolvedRef.model,
-      requestedProvider: params.provider,
-      requestedModel: params.model,
-    });
-    return await prepareResolvedImageRuntime(
-      preparedParams,
-      preparedRuntime,
-      model,
-      resolved.authStorage,
-      resolved.modelRegistry,
-    );
-  });
+  return await runInRuntime(() =>
+    withPluginRuntimeGenerationScope(preparedRuntime, async () => {
+      const resolved = await resolveModelAsync(
+        resolvedRef.provider,
+        resolvedRef.model,
+        preparedParams.agentDir,
+        preparedParams.cfg,
+        resolveOptions,
+      );
+      // Setup may have closed during model lookup; do not start auth for a late result.
+      params.signal?.throwIfAborted();
+      const model = requireImageCapableModel({
+        model: resolved.model,
+        resolvedProvider: resolvedRef.provider,
+        resolvedModel: resolvedRef.model,
+        requestedProvider: params.provider,
+        requestedModel: params.model,
+      });
+      return await prepareResolvedImageRuntime(
+        preparedParams,
+        preparedRuntime,
+        model,
+        resolved.authStorage,
+        resolved.modelRegistry,
+      );
+    }),
+  );
 }

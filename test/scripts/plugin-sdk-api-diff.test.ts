@@ -12,6 +12,7 @@ import { basename, delimiter, dirname, join, resolve } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
   expandPluginSdkApiDiffSet,
+  decodePluginSdkApiArtifact,
   selectPluginSdkApiReleaseEvidence,
   validatePluginSdkApiReleaseEvidence,
 } from "../../scripts/plugin-sdk-api-release-evidence.mjs";
@@ -28,6 +29,7 @@ import {
 import { withinTest } from "../helpers/promise.js";
 import { withRuntimePreload } from "../helpers/runtime-preload.js";
 import { useAutoCleanupTempDirTracker } from "../helpers/temp-dir.js";
+import { materializeNativeCompiler } from "./native-boundary-fixture.js";
 
 const pendingChildCompletions = new Set<Promise<unknown>>();
 const tempDirs = useAutoCleanupTempDirTracker((cleanup) =>
@@ -120,6 +122,23 @@ fixtureReceiptSocket.end();
   return `'${process.execPath.replace(/'/gu, `'\\''`)}' '${receiptPath.replace(/'/gu, `'\\''`)}'`;
 }
 
+function writeRevisionInstall(binDir: string): string {
+  // Each revision needs physical compiler inputs, not the caller's shared install.
+  materializeNativeCompiler(binDir);
+  const installer = join(binDir, "install-revision.mjs");
+  writeFileSync(
+    installer,
+    `import { cpSync, constants } from "node:fs";
+cpSync(${JSON.stringify(join(binDir, "node_modules"))}, "node_modules", {
+  recursive: true,
+  mode: constants.COPYFILE_FICLONE,
+  filter: () => true,
+});
+`,
+  );
+  return `'${process.execPath.replace(/'/gu, `'\\''`)}' '${installer.replace(/'/gu, `'\\''`)}'`;
+}
+
 async function installBeforeSettlement(
   marker: string,
   close: PromiseLike<unknown>,
@@ -181,6 +200,8 @@ describe("Plugin SDK API diff CLI", () => {
     writeFileSync(
       fakePnpm,
       `#!/bin/sh
+set -e
+${writeRevisionInstall(binDir)}
 if mkdir "$PNPM_MARKER" 2>/dev/null; then
   while [ ! -e "$PNPM_BLOCKED" ]; do sleep 0.05; done
   exit 0
@@ -322,8 +343,10 @@ if (process.argv.includes("--render-root")) {
     ]);
 
     expect(child.status, child.stderr).toBe(0);
-    expect(JSON.parse(readFileSync(jsonPath, "utf8"))).toEqual(emptyDiff);
-    expect(JSON.parse(readFileSync(evidencePath, "utf8"))).toEqual({
+    expect(decodePluginSdkApiArtifact(JSON.parse(readFileSync(jsonPath, "utf8")))).toEqual(
+      emptyDiff,
+    );
+    expect(decodePluginSdkApiArtifact(JSON.parse(readFileSync(evidencePath, "utf8")))).toEqual({
       schema: "openclaw.plugin-sdk-api-release-evidence/v1",
       status: "checked",
       baseRef: "same-commit",
@@ -524,7 +547,14 @@ if (process.argv.includes("--render-root")) {
       writeFileSync(source, "export type Fixture = uncommitted;\n");
       symlinkSync(resolve("node_modules"), join(repo, "node_modules"), "dir");
       const fakePnpm = join(binDir, "pnpm");
-      writeFileSync(fakePnpm, '#!/bin/sh\nprintf "%s\\n" "$PWD" >> "$PNPM_MARKER"\n');
+      writeFileSync(
+        fakePnpm,
+        `#!/bin/sh
+set -e
+${writeRevisionInstall(binDir)}
+printf "%s\\n" "$PWD" >> "$PNPM_MARKER"
+`,
+      );
       chmodSync(fakePnpm, 0o755);
       const worktrees = git(repo, ["worktree", "list", "--porcelain"]);
       const child = runCli(repo, runnerTemp, binDir, [
@@ -551,7 +581,9 @@ if (process.argv.includes("--render-root")) {
         ).toSorted(),
       );
       const bundle = JSON.parse(readFileSync(evidencePath, "utf8"));
-      expect(bundle.schema).toBe("openclaw.plugin-sdk-api-release-evidence-set/v2");
+      expect(decodePluginSdkApiArtifact(bundle).schema).toBe(
+        "openclaw.plugin-sdk-api-release-evidence-set/v2",
+      );
       const reports = expandPluginSdkApiDiffSet(JSON.parse(readFileSync(jsonPath, "utf8")));
       for (const [selector, ref] of Object.entries(bases)) {
         const evidence = selectPluginSdkApiReleaseEvidence({

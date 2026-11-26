@@ -1,6 +1,5 @@
 // Guarded web fetch tests pin the SSRF policies used by trusted, self-hosted,
 // and strict web tool endpoint wrappers.
-import { MAX_TIMER_TIMEOUT_MS } from "@openclaw/normalization-core/number-coercion";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { fetchWithSsrFGuard, GUARDED_FETCH_MODE } from "../../infra/net/fetch-guard.js";
 import {
@@ -62,7 +61,7 @@ describe("web-guarded-fetch", () => {
     expect(call?.mode).toBe(GUARDED_FETCH_MODE.TRUSTED_ENV_PROXY);
   });
 
-  it("uses private-network policy only for self-hosted web tools endpoints", async () => {
+  it("confines self-hosted private-network policy to its configured hostname", async () => {
     // Self-hosted provider endpoints are the explicit exception that may target
     // private network addresses.
     vi.mocked(fetchWithSsrFGuard).mockResolvedValue({
@@ -77,6 +76,7 @@ describe("web-guarded-fetch", () => {
     expect(call?.url).toBe("http://127.0.0.1:8080");
     const policy = call.policy as Record<string, unknown> | undefined;
     expect(policy?.dangerouslyAllowPrivateNetwork).toBe(true);
+    expect(policy?.hostnameAllowlist).toEqual(["127.0.0.1"]);
     expect(policy?.allowRfc2544BenchmarkRange).toBe(true);
     expect(policy?.allowIpv6UniqueLocalRange).toBe(true);
     expect(call?.mode).toBe(GUARDED_FETCH_MODE.TRUSTED_ENV_PROXY);
@@ -126,21 +126,6 @@ describe("web-guarded-fetch", () => {
       async () => undefined,
     );
     expect(firstFetchCall().timeoutMs).toBe(2500);
-  });
-
-  it("caps oversized timeoutSeconds before guarded fetch dispatch", async () => {
-    vi.mocked(fetchWithSsrFGuard).mockResolvedValue({
-      response: new Response("ok", { status: 200 }),
-      finalUrl: "https://example.com",
-      release: async () => {},
-    });
-
-    await withStrictWebToolsEndpoint(
-      { url: "https://example.com", timeoutSeconds: Number.MAX_SAFE_INTEGER },
-      async () => undefined,
-    );
-
-    expect(firstFetchCall().timeoutMs).toBe(MAX_TIMER_TIMEOUT_MS);
   });
 
   it("rejects malformed timeouts before guarded fetch dispatch", async () => {

@@ -1,11 +1,14 @@
 import fs from "node:fs";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, expect, it, vi } from "vitest";
 import { useAutoCleanupTempDirTracker } from "../../test/helpers/temp-dir.js";
+import { withOpenClawStateDatabaseReadSnapshot } from "../state/openclaw-state-db-readonly.js";
 import {
   closeOpenClawStateDatabaseAsync,
   runOpenClawStateWriteTransaction,
 } from "../state/openclaw-state-db.js";
+import { resolveOpenClawStateSqlitePath } from "../state/openclaw-state-db.paths.js";
 import * as sharedWorker from "../state/openclaw-state-worker-store.js";
 import {
   captureConfigHealthStateStore,
@@ -39,6 +42,75 @@ function fixture() {
   });
   return { deps, configPath };
 }
+
+it("reads recovery health from the admitted snapshot without overwriting a foreign commit", async () => {
+  const { deps, configPath } = fixture();
+  await closeOpenClawStateDatabaseAsync();
+  using writer = new DatabaseSync(resolveOpenClawStateSqlitePath(deps.env));
+  using observation = captureConfigHealthStateStore(deps, configPath);
+  const before = await withOpenClawStateDatabaseReadSnapshot(
+    async () => {
+      writer
+        .prepare(
+          "UPDATE config_health_entries SET last_observed_suspicious_signature = ? WHERE config_path = ?",
+        )
+        .run("foreign commit", configPath);
+      return observation.read();
+    },
+    { env: deps.env },
+  );
+  expect(before?.state.entries?.[configPath]?.lastObservedSuspiciousSignature).toBe("before");
+  if (!before) {
+    throw new Error("Expected a current recovery observation");
+  }
+  await expect(
+    observation.update({ lastObservedSuspiciousSignature: "stale recovery" }, before),
+  ).resolves.toEqual({ status: "conflict" });
+  expect(
+    readConfigHealthStateFromStore(deps).entries?.[configPath]?.lastObservedSuspiciousSignature,
+  ).toBe("foreign commit");
+});
+
+it("compares every raw health field and absence before applying an observed patch", async () => {
+  const { deps, configPath } = fixture();
+  await closeOpenClawStateDatabaseAsync();
+  using writer = new DatabaseSync(resolveOpenClawStateSqlitePath(deps.env));
+  const row = () =>
+    writer.prepare("SELECT * FROM config_health_entries WHERE config_path = ?").get(configPath);
+  for (const [column, value] of [
+    ["last_known_good_json", '{ "hash": "foreign" }'],
+    ["last_promoted_good_json", '{"hash":"promoted"}'],
+    ["last_observed_suspicious_signature", null],
+    ["updated_at_ms", 123],
+  ] as const) {
+    using observation = captureConfigHealthStateStore(deps, configPath);
+    const before = await observation.read();
+    if (!before) {
+      throw new Error("Expected a current observation");
+    }
+    writer
+      .prepare(`UPDATE config_health_entries SET ${column} = ? WHERE config_path = ?`)
+      .run(value, configPath);
+    const foreign = row();
+    await observation.update({ lastObservedSuspiciousSignature: "stale" }, before);
+    expect(row()).toEqual(foreign);
+  }
+
+  writer.prepare("DELETE FROM config_health_entries WHERE config_path = ?").run(configPath);
+  using observation = captureConfigHealthStateStore(deps, configPath);
+  const absent = await observation.read();
+  if (!absent) {
+    throw new Error("Expected a current absence observation");
+  }
+  writer
+    .prepare(
+      "INSERT INTO config_health_entries(config_path, last_observed_suspicious_signature, updated_at_ms) VALUES (?, ?, ?)",
+    )
+    .run(configPath, "concurrently created", 456);
+  const foreign = row();
+  await observation.update({ lastObservedSuspiciousSignature: "stale creation" }, absent);
+  expect(row()).toEqual(foreign);
+});
 
 it.each([false, true])(
   "publishes nested health invalidation only on outer commit (rollback: %s)",
@@ -220,7 +292,9 @@ it("keeps a confirmed health write successful when its database is then closed",
     }),
   );
   try {
-    await observation.update({ lastObservedSuspiciousSignature: "committed" }, before);
+    await expect(
+      observation.update({ lastObservedSuspiciousSignature: "committed" }, before),
+    ).resolves.toEqual({ status: "applied" });
   } finally {
     spy.mockRestore();
   }
@@ -229,4 +303,32 @@ it("keeps a confirmed health write successful when its database is then closed",
   expect(
     readConfigHealthStateFromStore(deps).entries?.[configPath]?.lastObservedSuspiciousSignature,
   ).toBe("committed");
+});
+
+it("reports an unavailable outcome without replaying a committed write whose reply was lost", async () => {
+  const { deps, configPath } = fixture();
+  using observation = captureConfigHealthStateStore(deps, configPath);
+  const before = await observation.read();
+  if (!before) {
+    throw new Error("Expected current observation");
+  }
+  const execute = sharedWorker.runOpenClawStateWorkerOperation;
+  const spy = vi.spyOn(sharedWorker, "runOpenClawStateWorkerOperation").mockImplementation(
+    new Proxy(execute, {
+      async apply(target, receiver, args) {
+        await Reflect.apply(target, receiver, args);
+        throw new Error("synthetic lost worker reply");
+      },
+    }),
+  );
+  await expect(
+    observation.updateAfterFileCommit(
+      { lastObservedSuspiciousSignature: "committed-once" },
+      before,
+    ),
+  ).resolves.toEqual({ status: "unavailable" });
+  expect(spy).toHaveBeenCalledTimes(1);
+  expect(
+    readConfigHealthStateFromStore(deps).entries?.[configPath]?.lastObservedSuspiciousSignature,
+  ).toBe("committed-once");
 });

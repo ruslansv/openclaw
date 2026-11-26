@@ -19,6 +19,7 @@ import {
 } from "../../infra/gateway-shutdown-budget.js";
 import { inspectPortUsage } from "../../infra/ports-inspect.js";
 import { DEFAULT_UPDATE_STEP_TIMEOUT_MS } from "../../infra/update-run-timeouts.js";
+import { sleep } from "../../utils/sleep.js";
 import { resolveGatewayRestartProbeContext } from "../daemon-cli/restart-health-probe.js";
 import { allListenersOwnedByRuntimePid } from "../daemon-cli/restart-port-ownership.js";
 import { resolveUpdatedGatewayRestartPort } from "./update-command-service-plan.js";
@@ -152,6 +153,28 @@ export async function withGatewayMaintenanceDrain<T>(
     assertResidentCurrent();
     return usage.status === "busy" && allListenersOwnedByRuntimePid(usage.listeners, pid);
   };
+  // Runtime recovery reruns a Gateway whose Node fails admission under another
+  // Node; the launcher stays the service's main process and its direct child
+  // serves the port and stops with the service.
+  const isServiceResident = async (pid: number | undefined) => {
+    const runtimePid = params.state.runtime?.pid;
+    if (pid === undefined || runtimePid === undefined) {
+      return false;
+    }
+    if (pid === runtimePid) {
+      return true;
+    }
+    if (!connection) {
+      return false;
+    }
+    const usage = await inspectPortUsage(connection.port, { probeHosts: ["127.0.0.1"] });
+    assertResidentCurrent();
+    return (
+      usage.status === "busy" &&
+      usage.listeners.length > 0 &&
+      usage.listeners.every((listener) => listener.pid === pid && listener.ppid === runtimePid)
+    );
+  };
   const call = async <R>(
     method: string,
     args?: unknown,
@@ -174,8 +197,8 @@ export async function withGatewayMaintenanceDrain<T>(
       localPortOverride: port,
       ignoreEnvUrlOverride: true,
       tlsFingerprint: target.tlsFingerprint,
-      // The deadline bounds deferral, not the final RPC needed to observe custody.
-      timeoutMs: 10_000,
+      // One 25-second terminal-settlement attempt has a five-second transport margin.
+      timeoutMs: method === "gateway.suspend.handoff" ? 30_000 : 10_000,
       onHelloOk: (hello) => {
         observedBootId = hello.server.bootId;
       },
@@ -200,7 +223,7 @@ export async function withGatewayMaintenanceDrain<T>(
       "status",
       { includeChannelSummary: false },
     );
-    if (typeof resident.pid === "number" && resident.pid === params.state.runtime?.pid) {
+    if (await isServiceResident(resident.pid)) {
       residentBudget = resident.shutdownBudget;
       verifiedResident = true;
     }
@@ -208,6 +231,20 @@ export async function withGatewayMaintenanceDrain<T>(
     observationFailure = { error };
   }
   assertResidentCurrent();
+  if (
+    !explicitDrain &&
+    !params.state.running &&
+    params.state.runtime?.status === "stopped" &&
+    observationFailure &&
+    connection?.target
+  ) {
+    const usage = await inspectPortUsage(connection.port, { probeHosts: ["127.0.0.1"] });
+    assertResidentCurrent();
+    if (usage.status === "free") {
+      // Rollback can revisit an already-stopped unit; retain the guarded native stop.
+      return await finish();
+    }
+  }
   // A resident whose installation was replaced underneath it refuses every
   // connection; it can neither report readiness nor accept new work, so
   // draining it is pointless and would only burn the deadline.
@@ -252,7 +289,7 @@ export async function withGatewayMaintenanceDrain<T>(
     if (explicitDrain) {
       const identity = await call<{ pid: number; processInstanceId: string }>("system.info", {});
       if (
-        identity.pid !== params.state.runtime?.pid ||
+        !(await isServiceResident(identity.pid)) ||
         typeof identity.processInstanceId !== "string" ||
         !identity.processInstanceId.trim()
       ) {
@@ -267,7 +304,7 @@ export async function withGatewayMaintenanceDrain<T>(
       try {
         if (!verifiedResident) {
           const identity = await call<{ pid: number }>("system.info", {});
-          if (identity.pid !== params.state.runtime?.pid) {
+          if (!(await isServiceResident(identity.pid))) {
             residentChanged = true;
             assertResidentCurrent();
           }
@@ -314,12 +351,12 @@ export async function withGatewayMaintenanceDrain<T>(
           lastObservation?.blockers
             .map(({ kind, count, message }) => `${kind}=${count} (${message})`)
             .join(", ") || "admitted work";
-        const roots = lastObservation
-          ? (lastObservation.blockers.find(({ kind }) => kind === "root-request")?.count ?? 0)
-          : (residentBudget?.activeWork?.rootRequests ?? "unknown");
-        const cron = lastObservation
-          ? (lastObservation.blockers.find(({ kind }) => kind === "cron-run")?.count ?? 0)
-          : (residentBudget?.activeWork?.cronRuns ?? "unknown");
+        const countWork = (kind: string, fallback: number | undefined) =>
+          lastObservation
+            ? (lastObservation.blockers.find((blocker) => blocker.kind === kind)?.count ?? 0)
+            : (fallback ?? "unknown");
+        const roots = countWork("root-request", residentBudget?.activeWork?.rootRequests);
+        const cron = countWork("cron-run", residentBudget?.activeWork?.cronRuns);
         const custodyNotice =
           custody === undefined
             ? `The resident build cannot distinguish migrations/backups from ordinary work in this observation.${observationFailure ? ` Current lifecycle observation unavailable (${coerceErrorMessage(observationFailure.error)}).` : ""}`
@@ -333,23 +370,24 @@ export async function withGatewayMaintenanceDrain<T>(
         );
         return await finish();
       }
-      await new Promise<void>((resolve) => {
-        setTimeout(
-          resolve,
-          Math.min(
-            lastObservation && lastObservation.status !== "ready"
-              ? lastObservation.retryAfterMs
-              : 1_000,
-            remaining(),
-          ),
-        );
-      });
+      await sleep(
+        Math.min(
+          lastObservation && lastObservation.status !== "ready"
+            ? lastObservation.retryAfterMs
+            : 1_000,
+          remaining(),
+        ),
+      );
     }
   } finally {
     if (suspensionId && !stopped) {
       // A successful stop ends the lease with the process. On refusal or a failed
       // stop, resume only the exact resident and token this invocation prepared.
-      await call("gateway.suspend.resume", { suspensionId }).catch(() => undefined);
+      await call("gateway.suspend.resume", { suspensionId }).catch((error: unknown) =>
+        params.warn(
+          `WARNING: Could not resume Gateway suspension ${suspensionId}: ${coerceErrorMessage(error)}; the Gateway reopens admission automatically when the lease expires (within 2 minutes).`,
+        ),
+      );
     }
   }
 }

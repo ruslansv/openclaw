@@ -8,6 +8,7 @@ import type { AgentHarness } from "./harness/types.js";
 import { findModelInCatalog } from "./model-catalog-lookup.js";
 import { modelKey, type ModelRef } from "./model-ref-shared.js";
 import { createModelCatalogIdentityKeyResolver } from "./openai-model-routes.js";
+import { PreparedModelRuntimePublicationSupersededError } from "./prepared-model-runtime.errors.js";
 import { resolveProviderModelMaterializationAuthMode } from "./provider-model-route-auth.js";
 
 // Cache process-stable modules, not the catalog/auth facts read from each request's owner.
@@ -46,7 +47,8 @@ export async function prepareModelChoice(params: {
   resolvedRef?: ModelRef;
   fallbacks?: string[];
 }): Promise<PreparedModelChoice> {
-  const { withPreparedModelCatalogOwner } = await loadPreparedModelCatalog();
+  const { withPreparedModelCatalogOwner, materializePreparedModelCatalogOwner } =
+    await loadPreparedModelCatalog();
   const { resolveModelAsync } = await loadModelResolver();
   const {
     buildModelAliasIndex,
@@ -55,7 +57,7 @@ export async function prepareModelChoice(params: {
     resolveModelRefFromString,
   } = await loadModelSelection();
   const { splitTrailingAuthProfile } = await loadModelRefProfile();
-  const { createModelCatalogDecisions, resolveCatalogDecisionRuntime } =
+  const { prepareModelCatalogDecisions, resolveCatalogDecisionRuntime } =
     await loadModelCatalogDecisions();
   const { getPreparedModelRuntimeAuthStore } = await loadPreparedRuntimeAuth();
   const { projectProviderModelRouteConfig } = await loadProviderModelRoute();
@@ -70,8 +72,9 @@ export async function prepareModelChoice(params: {
       workspaceDir: params.workspaceDir,
       readOnly: true,
     },
-    (owner) =>
-      withPluginRuntimeGenerationScope(owner, async (): Promise<PreparedModelChoice> => {
+    (capturedOwner) => {
+      let owner = capturedOwner;
+      return withPluginRuntimeGenerationScope(owner, async (): Promise<PreparedModelChoice> => {
         const defaults = resolveDefaultModelForAgent({
           cfg: owner.config,
           agentId: params.agentId,
@@ -123,7 +126,7 @@ export async function prepareModelChoice(params: {
               : undefined;
           const key = modelKey(ref.provider, ref.model);
           const decide = async (snapshot: typeof owner.modelCatalog) => {
-            const decisions = createModelCatalogDecisions({
+            const decisions = await prepareModelCatalogDecisions({
               cfg: owner.config,
               agentId: params.agentId,
               agentDir: owner.agentDir,
@@ -149,15 +152,20 @@ export async function prepareModelChoice(params: {
             const variants = decisions.snapshot.routeVariants.filter(
               (row) => modelKey(row.provider, row.id) === key,
             );
-            const host = await decisions.evaluateEntry(entry, variants);
+            const host = decisions.evaluateEntry(entry, variants);
             return { decisions, entry, auth: decisions.evaluateNative(entry, host) };
           };
           let { decisions, entry, auth } = await decide(owner.modelCatalog);
           let renewalError: unknown;
-          // A native observation can outlive its runtime client (another agent's turn may
-          // replace it). Renew it once through the owner's native load; the gate is unchanged.
+          if (auth.runtimeAuth?.source === "native" && auth.availability !== true) {
+            await owner.recheckNativeLogin?.({ force: true });
+            owner = materializePreparedModelCatalogOwner(owner);
+            ({ decisions, entry, auth } = await decide(owner.modelCatalog));
+          }
+          // Native readiness can be unknown before discovery or after its client retires.
+          // Acquire it once through the owner's native load before admitting the choice.
           if (
-            auth.availability === false &&
+            auth.availability !== true &&
             auth.runtimeAuth?.source === "native" &&
             owner.loadNativeModelCatalog
           ) {
@@ -184,7 +192,10 @@ export async function prepareModelChoice(params: {
           if (auth.routeResolution?.kind === "incompatible") {
             return { kind: "unavailable", error: auth.routeResolution.message };
           }
-          if ((profileId || auth.availabilityAuthoritative) && auth.availability === false) {
+          if (
+            (auth.runtimeAuth?.source === "native" && auth.availability !== true) ||
+            ((profileId || auth.availabilityAuthoritative) && auth.availability === false)
+          ) {
             // A failed renewal left the old observation in place; it says nothing about the account.
             return {
               kind: "unavailable",
@@ -200,6 +211,7 @@ export async function prepareModelChoice(params: {
             entry,
             evaluation: auth,
             pluginRegistry: owner.pluginRegistry,
+            resolveOpenAIProviderRoutes: decisions.resolveOpenAIProviderRoutes,
           })?.id;
           const config = auth.selectedRoute
             ? projectProviderModelRouteConfig({
@@ -217,6 +229,7 @@ export async function prepareModelChoice(params: {
               agentId: params.agentId,
               workspaceDir: owner.workspaceDir,
               preparedModelRuntime: owner,
+              assertCurrent: decisions.assertCurrent,
               modelIdSource: "selected",
               authProfileId: auth.selectedProfileId,
               authProfileMode: resolveProviderModelMaterializationAuthMode(auth.selectedAuthMode),
@@ -224,8 +237,13 @@ export async function prepareModelChoice(params: {
               allowBundledStaticCatalogFallback: true,
               deferProviderDynamicModelPreparation: params.source === "automatic",
             },
-          );
-          if (!decisions.isCurrent()) {
+          ).catch((error: unknown) => {
+            if (error instanceof PreparedModelRuntimePublicationSupersededError) {
+              return undefined;
+            }
+            throw error;
+          });
+          if (!resolution || !decisions.isCurrent()) {
             return {
               kind: "unavailable",
               error: "Model configuration changed during selection. Retry the request.",
@@ -284,7 +302,8 @@ export async function prepareModelChoice(params: {
         return choices.some((fallback) => fallback.kind !== "unavailable")
           ? { kind: "automatic", ref: requested }
           : choice;
-      }),
+      });
+    },
   );
 }
 
@@ -313,7 +332,7 @@ export async function preparePublishedModelRuntimeChoice(params: {
   const { getPublishedPreparedModelCatalogOwnerSnapshot, materializePreparedModelCatalogOwner } =
     await loadPreparedModelCatalog();
   const { getPreparedModelRuntimeAuthStore } = await loadPreparedRuntimeAuth();
-  const { createModelCatalogDecisions } = await loadModelCatalogDecisions();
+  const { prepareModelCatalogDecisions } = await loadModelCatalogDecisions();
   const published = getPublishedPreparedModelCatalogOwnerSnapshot({
     config: params.cfg,
     agentId: params.agentId,
@@ -328,7 +347,7 @@ export async function preparePublishedModelRuntimeChoice(params: {
   if (!authStore) {
     return { kind: "unavailable", message: unavailable };
   }
-  const decisions = createModelCatalogDecisions({
+  const decisions = await prepareModelCatalogDecisions({
     cfg: owner.config,
     agentId: owner.agentId ?? params.agentId,
     agentDir: owner.agentDir,
@@ -361,16 +380,12 @@ export async function preparePublishedModelRuntimeChoice(params: {
     const materializationRuntime =
       params.runtimeId ??
       (params.preferredRuntimeId &&
-      (await decisions.runtimeChoices(requestedEntry, [requestedEntry]))?.includes(
-        params.preferredRuntimeId,
-      )
+      decisions
+        .runtimeChoices(requestedEntry, [requestedEntry])
+        ?.includes(params.preferredRuntimeId)
         ? params.preferredRuntimeId
         : undefined);
-    const selectedAuth = await decisions.evaluateEntry(
-      requestedEntry,
-      undefined,
-      materializationRuntime,
-    );
+    const selectedAuth = decisions.evaluateEntry(requestedEntry, undefined, materializationRuntime);
     const authProfileMode = resolveProviderModelMaterializationAuthMode(
       selectedAuth.selectedAuthMode,
     );
@@ -388,6 +403,7 @@ export async function preparePublishedModelRuntimeChoice(params: {
         preparedModelRuntime: owner,
         agentRuntimeId: materializationRuntime,
         allowBundledStaticCatalogFallback: true,
+        assertCurrent: decisions.assertCurrent,
         // Discovery must retain the prepared account instead of rereading live auth stores.
         authProfileMode,
         ...(selectedAuth.selectedProfileId
@@ -405,7 +421,7 @@ export async function preparePublishedModelRuntimeChoice(params: {
   const variants = decisions.snapshot.routeVariants.filter(
     (row) => identityKey(row) === selectedIdentity,
   );
-  const choices = await decisions.runtimeChoices(entry, variants.length ? variants : [entry]);
+  const choices = decisions.runtimeChoices(entry, variants.length ? variants : [entry]);
   const runtimeId =
     params.runtimeId ??
     (params.preferredRuntimeId && choices?.includes(params.preferredRuntimeId)
@@ -414,11 +430,7 @@ export async function preparePublishedModelRuntimeChoice(params: {
   if (!runtimeId || !choices?.includes(runtimeId)) {
     return { kind: "unavailable", message: unavailable };
   }
-  const host = await decisions.evaluateEntry(
-    entry,
-    variants.length ? variants : [entry],
-    runtimeId,
-  );
+  const host = decisions.evaluateEntry(entry, variants.length ? variants : [entry], runtimeId);
   const validate = () =>
     decisions.isCurrent() && decisions.evaluateNative(entry, host, runtimeId).availability === true
       ? undefined

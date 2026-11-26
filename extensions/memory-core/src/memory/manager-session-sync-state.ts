@@ -1,10 +1,12 @@
+import type {
+  SessionEntrySummary,
+  SessionFileState,
+  SessionTranscriptCorpusEntry,
+} from "openclaw/plugin-sdk/memory-core-host-engine-sessions";
 import {
   isCronRunSessionKey,
   isDreamingNarrativeSessionStoreKey,
-  type SessionFileEntry,
-  type SessionFileState,
-  type SessionTranscriptCorpusEntry,
-} from "openclaw/plugin-sdk/memory-core-host-engine-sessions";
+} from "openclaw/plugin-sdk/session-key-runtime";
 import type { MemorySourceFileStateRow } from "./manager-source-state.js";
 
 export type MemorySessionStartupFileState = SessionFileState;
@@ -14,7 +16,7 @@ export function isMemorySessionIndexable(
     SessionTranscriptCorpusEntry,
     "generatedByDreamingNarrative" | "generatedByCronRun" | "sessionKind"
   > &
-    Partial<Pick<SessionFileEntry, "lineProvenance">>,
+    Partial<Pick<SessionEntrySummary, "lineOriginClasses">>,
   archivedSessionKey?: string,
 ): boolean {
   return !(
@@ -26,9 +28,9 @@ export function isMemorySessionIndexable(
       (isDreamingNarrativeSessionStoreKey(archivedSessionKey) ||
         isCronRunSessionKey(archivedSessionKey) ||
         archivedSessionKey.endsWith(":heartbeat"))) ||
-    (entry.lineProvenance !== undefined &&
-      entry.lineProvenance.length > 0 &&
-      entry.lineProvenance.every((line) => line.originClass === "system"))
+    (entry.lineOriginClasses !== undefined &&
+      entry.lineOriginClasses.length > 0 &&
+      entry.lineOriginClasses.every((originClass) => originClass === "system"))
   );
 }
 
@@ -72,12 +74,7 @@ export function resolveMemorySessionSyncPlan(params: {
   targetSessionFiles: Set<string> | null;
   existingRows?: MemorySourceFileStateRow[] | null;
   sessionPathForFile: (file: string) => string;
-}): {
-  activePaths: Set<string> | null;
-  existingRows: MemorySourceFileStateRow[] | null;
-  existingHashes: Map<string, string> | null;
-  indexAll: boolean;
-} {
+}) {
   const activePaths = params.targetSessionFiles
     ? null
     : new Set(params.files.map((file) => params.sessionPathForFile(file)));

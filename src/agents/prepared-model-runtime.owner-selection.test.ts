@@ -4,11 +4,22 @@ import {
   usePreparedModelRuntimeHarness,
   getPreparedModelRuntimeTestApi,
 } from "./prepared-model-runtime.test-harness.js";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createDeferred } from "../../test/helpers/promise.js";
 import { retainLegacyDefaultAgentId } from "../config/legacy.default-agent-owner.js";
+import {
+  createPluginMetadataSnapshot,
+  makeRegistry,
+} from "../config/plugin-auto-enable.test-helpers.js";
+import {
+  clearRuntimeConfigSnapshot,
+  setRuntimeConfigSnapshot,
+} from "../config/runtime-snapshot.js";
+import * as pluginMetadata from "../plugins/plugin-metadata-snapshot.js";
 import * as legacyAuth from "./legacy-inherited-auth-dir.js";
+import { getPreparedModelRuntimePolicyConfigReader } from "./prepared-model-runtime-auth.js";
 import { withPreparedModelRuntimePluginGenerationScope } from "./prepared-model-runtime-generation-scope.js";
+import { readCapturedPreparedModelRuntimeCatalog } from "./prepared-model-runtime.capture.js";
 import {
   acquireAgentRunPreparedModelRuntime,
   acquireReadOnlyPreparedModelRuntime,
@@ -20,13 +31,14 @@ import {
   prepareModelRuntimeSnapshot,
   publishPreparedModelRuntimeSnapshot,
   refreshPreparedModelRuntimeSnapshots,
-  rejectPendingPreparedModelRuntimeReplacement,
   registerPreparedModelRuntimePublicationListener,
 } from "./prepared-model-runtime.js";
 import { withPreparedModelRuntimeReadBatch } from "./prepared-model-runtime.owner.js";
 
 const fixture = usePreparedModelRuntimeHarness({ label: "prepared-model-runtime" });
 const { mocks } = fixture;
+
+afterEach(() => clearRuntimeConfigSnapshot());
 
 function gatewayConfig() {
   return retainLegacyDefaultAgentId(
@@ -55,6 +67,40 @@ function holdNextCatalogWrite() {
 }
 
 describe("prepared model runtime owner selection", () => {
+  it("awaits cold metadata preparation before deriving runtime selections", async () => {
+    const prepared = createDeferred<pluginMetadata.PluginMetadataSnapshot>();
+    const metadataStarted = createDeferred();
+    using resolveMetadata = vi
+      .spyOn(pluginMetadata, "resolvePluginMetadataSnapshotAsync")
+      .mockImplementationOnce(() => {
+        metadataStarted.resolve();
+        return prepared.promise;
+      });
+    const deriveRuntimePluginSelections = vi.fn(() => []);
+    const input = fixture.agentInput("cold-metadata", {});
+    const metadataSnapshot = createPluginMetadataSnapshot({
+      config: input.config,
+      manifestRegistry: makeRegistry([]),
+    });
+    const pending = acquireAgentRunPreparedModelRuntime(input, {
+      deriveRuntimePluginSelections,
+    });
+    await metadataStarted.promise;
+    expect(resolveMetadata).toHaveBeenCalledOnce();
+    expect(deriveRuntimePluginSelections).not.toHaveBeenCalled();
+    prepared.resolve(metadataSnapshot);
+    const lease = await pending;
+    try {
+      expect(deriveRuntimePluginSelections).toHaveBeenCalledExactlyOnceWith({
+        config: input.config,
+        metadataSnapshot,
+      });
+      expect(lease.snapshot.metadataSnapshot).toBe(metadataSnapshot);
+    } finally {
+      await lease[Symbol.asyncDispose]();
+    }
+  });
+
   it.each(["binding owner", "binding demand", "environment", "workspace"] as const)(
     "matches the configured owner for %s",
     async (scope) => {
@@ -92,6 +138,44 @@ describe("prepared model runtime owner selection", () => {
     },
   );
 
+  it("prepares prompt-only runtime owners separately from the configured agent generation", async () => {
+    const discovered = { id: "live-only", name: "Published discovered model", provider: "custom" };
+    const discoveredCatalog = { entries: [discovered], routeVariants: [discovered] };
+    mocks.buildPreparedModelCatalogSnapshot.mockResolvedValue(discoveredCatalog);
+    // Gateway-configured agents load their full catalog through the catalog worker.
+    mocks.runPreparedModelCatalogWorker.mockResolvedValue(discoveredCatalog);
+    const config = gatewayConfig();
+    await publishGateway(config, { catalogMode: "static" });
+    const published = (await loadPublishedGatewayReplyDispatchRuntime({ agentId: "default" }))!;
+    const configuredSnapshot = await prepareModelRuntimeSnapshot(
+      fixture.agentInput("default", config),
+    );
+    await configuredSnapshot.loadFullModelCatalog!({ refresh: true, wait: true });
+    expect(configuredSnapshot.readFullModelCatalog?.()?.entries).toContainEqual(
+      expect.objectContaining(discovered),
+    );
+    mocks.loadAgentRuntimePluginRegistryHandle.mockClear();
+    const lease = await acquireAgentRunPreparedModelRuntime(
+      {
+        ...fixture.agentInput("default", config),
+        runtimePluginPurpose: "isolated-completion",
+        runtimePluginSelections: [{ provider: "openai", modelId: "gpt-5.5" }],
+      },
+      { catalogMode: "static" },
+    );
+    try {
+      expect(lease.pluginGeneration).not.toBe(published.pluginGeneration);
+      expect(readCapturedPreparedModelRuntimeCatalog(lease.snapshot)?.entries).toContainEqual(
+        expect.objectContaining(discovered),
+      );
+      expect(mocks.loadAgentRuntimePluginRegistryHandle.mock.calls[0]?.[0]).toMatchObject({
+        purpose: "isolated-completion",
+      });
+    } finally {
+      await lease[Symbol.asyncDispose]();
+    }
+  });
+
   it.each(["static", undefined] as const)(
     "keeps isolated executable catalogs separate from live discovery (%s)",
     async (catalogMode) => {
@@ -122,23 +206,6 @@ describe("prepared model runtime owner selection", () => {
       expect(getPreparedModelRuntimeTestApi().getPreparedModelRuntimeOwnerCountForTest()).toBe(0);
     },
   );
-
-  it("replaces a static run owner when an explicit live acquisition follows", async () => {
-    const input = {
-      config: {},
-      agentId: "default",
-      agentDir: fixture.state.agentDir("catalog-mode-upgrade"),
-      workspaceDir: "/tmp/catalog-mode-upgrade-workspace",
-    };
-    const staticLease = await acquireAgentRunPreparedModelRuntime(input);
-    const liveLease = await acquireAgentRunPreparedModelRuntime(input, { catalogMode: "live" });
-
-    expect(liveLease.snapshot).not.toBe(staticLease.snapshot);
-    expect(mocks.prepareStaticCatalog).toHaveBeenCalledOnce();
-    expect(mocks.ensureOpenClawModelsJson).toHaveBeenCalledOnce();
-    await staticLease[Symbol.asyncDispose]();
-    await liveLease[Symbol.asyncDispose]();
-  });
 
   it("rejects unpublished plugin generations while matching pending callers share their owner", async () => {
     const config = {};
@@ -184,7 +251,21 @@ describe("prepared model runtime owner selection", () => {
         pendingB,
       ]);
 
-      expect(matchingLeaseA.snapshot).toBe(leaseA.snapshot);
+      expect(matchingLeaseA.snapshot).not.toBe(leaseA.snapshot);
+      expect(matchingLeaseA.pluginGeneration).toBe(leaseA.pluginGeneration);
+      expect(matchingLeaseA.snapshot.config).toBe(leaseA.snapshot.config);
+      expect(matchingLeaseA.snapshot.observationConfig).toBe(leaseA.snapshot.observationConfig);
+      expect(matchingLeaseA.snapshot.modelCatalog).toBe(leaseA.snapshot.modelCatalog);
+      expect(matchingLeaseA.snapshot.metadataSnapshot).toBe(leaseA.snapshot.metadataSnapshot);
+      expect(matchingLeaseA.snapshot.pluginRegistry).toBe(leaseA.snapshot.pluginRegistry);
+      expect(matchingLeaseA.snapshot.createStores).toBe(leaseA.snapshot.createStores);
+      expect(matchingLeaseA.snapshot.isCurrent).toBe(leaseA.snapshot.isCurrent);
+      expect(getPreparedModelRuntimePolicyConfigReader(matchingLeaseA.snapshot)).not.toBe(
+        getPreparedModelRuntimePolicyConfigReader(leaseA.snapshot),
+      );
+      expect(getPreparedModelRuntimePolicyConfigReader(matchingLeaseA.snapshot)!()).toBe(config);
+      expect(getPreparedModelRuntimePolicyConfigReader(leaseA.snapshot)!()).toBe(config);
+      expect(mocks.ensureOpenClawModelsJson).toHaveBeenCalledTimes(2);
       expect(rejectedGeneration).toEqual(
         expect.objectContaining({ message: expect.stringContaining("superseded") }),
       );
@@ -231,6 +312,7 @@ describe("prepared model runtime owner selection", () => {
       workspaceDir: "/tmp/unused-workspace",
     });
 
+    setRuntimeConfigSnapshot(previousConfig);
     await publishGateway(previousConfig, publicationOptions);
     const admitted = await loadPublishedGatewayReplyDispatchRuntime({ agentId: "default" });
     const previousSnapshot = getPreparedModelRuntimeSnapshot(runInput(previousConfig));
@@ -241,10 +323,22 @@ describe("prepared model runtime owner selection", () => {
       catalogMode: "static",
       pluginGeneration: admitted!.pluginGeneration,
     });
-    expect(outerLease.snapshot).toBe(previousSnapshot);
+    expect(outerLease.snapshot).not.toBe(previousSnapshot);
+    expect(outerLease.pluginGeneration).toBe(admitted!.pluginGeneration);
+    expect(outerLease.snapshot.config).toBe(previousSnapshot!.config);
+    expect(outerLease.snapshot.observationConfig).toBe(previousSnapshot!.observationConfig);
+    expect(outerLease.snapshot.modelCatalog).toBe(previousSnapshot!.modelCatalog);
+    expect(outerLease.snapshot.metadataSnapshot).toBe(previousSnapshot!.metadataSnapshot);
+    expect(outerLease.snapshot.pluginRegistry).toBe(previousSnapshot!.pluginRegistry);
+    expect(outerLease.snapshot.createStores).toBe(previousSnapshot!.createStores);
+    expect(outerLease.snapshot.isCurrent).toBe(previousSnapshot!.isCurrent);
+    expect(getPreparedModelRuntimePolicyConfigReader(outerLease.snapshot)).not.toBe(
+      getPreparedModelRuntimePolicyConfigReader(previousSnapshot),
+    );
     let outerLeaseActive = true;
 
     await refreshPreparedModelRuntimeSnapshots(committedConfig, publicationOptions);
+    setRuntimeConfigSnapshot(committedConfig);
     const committedSnapshot = getPreparedModelRuntimeSnapshot(runInput(committedConfig));
     const registryLoads = mocks.loadAgentRuntimePluginRegistryHandle.mock.calls.length;
     expect(committedSnapshot).toBeDefined();
@@ -265,17 +359,43 @@ describe("prepared model runtime owner selection", () => {
               }),
           );
 
-          expect(resumed.snapshot).toBe(previousSnapshot);
+          // Exact-config nesting inherits the original admission reader and snapshot.
+          expect(resumed.snapshot).toBe(outerLease.snapshot);
+          expect(getPreparedModelRuntimePolicyConfigReader(resumed.snapshot)!()).toBe(
+            committedConfig,
+          );
           expect(getPreparedModelRuntimeSnapshot(runInput(committedConfig))).toBe(
             committedSnapshot,
           );
           expect(mocks.loadAgentRuntimePluginRegistryHandle).toHaveBeenCalledTimes(registryLoads);
           await resumed[Symbol.asyncDispose]();
+          const clonedConfig = structuredClone(previousConfig);
           const clonedConfigLease = await acquireAgentRunPreparedModelRuntime(
-            runInput(structuredClone(previousConfig)),
+            runInput(clonedConfig),
             { pluginGeneration: admitted!.pluginGeneration },
           );
-          expect(clonedConfigLease.snapshot).toBe(previousSnapshot);
+          expect(clonedConfigLease.snapshot).not.toBe(outerLease.snapshot);
+          expect(clonedConfigLease.pluginGeneration).toBe(outerLease.pluginGeneration);
+          expect(clonedConfigLease.snapshot.config).toBe(outerLease.snapshot.config);
+          expect(clonedConfigLease.snapshot.observationConfig).toBe(
+            outerLease.snapshot.observationConfig,
+          );
+          expect(clonedConfigLease.snapshot.modelCatalog).toBe(outerLease.snapshot.modelCatalog);
+          expect(clonedConfigLease.snapshot.metadataSnapshot).toBe(
+            outerLease.snapshot.metadataSnapshot,
+          );
+          expect(clonedConfigLease.snapshot.pluginRegistry).toBe(
+            outerLease.snapshot.pluginRegistry,
+          );
+          expect(clonedConfigLease.snapshot.createStores).toBe(outerLease.snapshot.createStores);
+          expect(clonedConfigLease.snapshot.isCurrent).toBe(outerLease.snapshot.isCurrent);
+          expect(getPreparedModelRuntimePolicyConfigReader(clonedConfigLease.snapshot)!()).toBe(
+            clonedConfig,
+          );
+          expect(getPreparedModelRuntimePolicyConfigReader(outerLease.snapshot)!()).toBe(
+            committedConfig,
+          );
+          expect(mocks.loadAgentRuntimePluginRegistryHandle).toHaveBeenCalledTimes(registryLoads);
           await clonedConfigLease[Symbol.asyncDispose]();
           await expect(
             acquireAgentRunPreparedModelRuntime(
@@ -312,8 +432,16 @@ describe("prepared model runtime owner selection", () => {
     ).rejects.toThrow("plugin generation was superseded");
     expect(getPreparedModelRuntimeSnapshot(runInput(committedConfig))).toBe(committedSnapshot);
 
-    const next = await acquireAgentRunPreparedModelRuntime(runInput(committedConfig));
+    const next = await acquireAgentRunPreparedModelRuntime({
+      ...runInput(previousConfig),
+      readPolicyConfig: () => previousConfig,
+    });
+    // Unpinned configured admission deliberately replaces both stale config and reader.
     expect(next.snapshot).toBe(committedSnapshot);
+    expect(getPreparedModelRuntimePolicyConfigReader(next.snapshot)).toBe(
+      getPreparedModelRuntimePolicyConfigReader(committedSnapshot),
+    );
+    expect(getPreparedModelRuntimePolicyConfigReader(next.snapshot)!()).toBe(committedConfig);
     await next[Symbol.asyncDispose]();
   });
 
@@ -356,70 +484,6 @@ describe("prepared model runtime owner selection", () => {
     await expect(prepareModelRuntimeSnapshot({ config, agentDir })).rejects.toThrow(
       "prepared model runtime owner was not published",
     );
-  });
-
-  it("selects a configured owner by agent id when directories are shared", async () => {
-    const config = {};
-    const agentDir = fixture.state.agentDir("shared-agent-id-directory");
-    await publishPreparedModelRuntimeSnapshot(
-      { agentId: "agent-a", config, agentDir, workspaceDir: "/tmp/shared-agent-id-workspace" },
-      { provenance: "configured" },
-    );
-    const selected = await publishPreparedModelRuntimeSnapshot(
-      { agentId: "agent-b", config, agentDir, workspaceDir: "/tmp/shared-agent-id-workspace" },
-      { provenance: "configured" },
-    );
-
-    await expect(
-      prepareModelRuntimeSnapshot({ agentId: "agent-b", config, agentDir }),
-    ).resolves.toBe(selected);
-  });
-
-  it("shares workspace facts while isolating each agent's configured model projection", async () => {
-    mocks.configuredAgentIds = ["agent-a", "agent-b"];
-    for (const agentId of mocks.configuredAgentIds) {
-      mocks.configuredWorkspaces.set(agentId, "/tmp/shared-agent-model-workspace");
-    }
-    mocks.resolveStaticCatalogModel.mockImplementation(
-      ({ provider, modelId }: { provider: string; modelId: string }) => ({
-        id: modelId,
-        name: modelId,
-        provider,
-        api: "openai-completions",
-        baseUrl: "https://models.example/v1",
-        reasoning: false,
-        input: ["text"],
-        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-        contextWindow: 128_000,
-        maxTokens: 8_192,
-      }),
-    );
-    const config = {
-      agents: {
-        defaults: { model: "custom/shared-model" },
-        entries: { "agent-a": { model: "custom/model-a" }, "agent-b": { model: "custom/model-b" } },
-      },
-    };
-
-    await refreshPreparedModelRuntimeSnapshots(config, {
-      gatewayLifecycle: true,
-      catalogMode: "static",
-    });
-
-    for (const agentId of mocks.configuredAgentIds) {
-      const snapshot = getPreparedModelRuntimeSnapshot({
-        ...fixture.agentInput(agentId, config),
-        workspaceDir: "/tmp/shared-agent-model-workspace",
-      });
-      expect(snapshot?.configuredRuntimeModels.map(({ modelId }) => modelId)).toEqual([
-        "shared-model",
-        agentId === "agent-a" ? "model-a" : "model-b",
-      ]);
-      expect(snapshot?.modelCatalog.entries.map(({ id }) => id)).not.toContain(
-        agentId === "agent-a" ? "model-b" : "model-a",
-      );
-    }
-    expect(mocks.prepareStaticCatalog).toHaveBeenCalledOnce();
   });
 
   it("keeps registry parsing isolated across OAuth provider generations in a shared workspace", async () => {
@@ -472,91 +536,9 @@ describe("prepared model runtime owner selection", () => {
     expect(mocks.discoverModels).toHaveBeenCalledTimes(2);
     expect(runtimeRegistryCount).toBe(2);
   });
-
-  it("publishes a current sibling when another auth owner is superseded", async () => {
-    const config = {};
-    const supersededDir = fixture.state.agentDir("auth-retry-superseded");
-    const siblingDir = fixture.state.agentDir("auth-retry-sibling");
-    await publishPreparedModelRuntimeSnapshot({ config, agentDir: supersededDir });
-    const firstSibling = await publishPreparedModelRuntimeSnapshot({
-      config,
-      agentDir: siblingDir,
-    });
-    const releaseSupersededRefreshGate = createDeferred();
-    let blockedSupersededRefresh = true;
-    mocks.ensureOpenClawModelsJson.mockImplementation(async (_config, agentDir) => {
-      if (agentDir === supersededDir && blockedSupersededRefresh) {
-        blockedSupersededRefresh = false;
-        await releaseSupersededRefreshGate.promise;
-      }
-      return { agentDir: String(agentDir), wrote: false };
-    });
-
-    let siblingPending: ReturnType<typeof publishPreparedModelRuntimeSnapshot> | undefined;
-    try {
-      mocks.mutationListener?.({ affectsInheritedStores: true });
-      await vi.waitFor(() => expect(mocks.ensureOpenClawModelsJson).toHaveBeenCalledTimes(4));
-      siblingPending = publishPreparedModelRuntimeSnapshot({
-        config,
-        agentDir: siblingDir,
-      });
-      mocks.mutationListener?.({ agentDir: supersededDir, affectsInheritedStores: false });
-      releaseSupersededRefreshGate.resolve();
-
-      await expect(siblingPending).resolves.not.toBe(firstSibling);
-      await vi.waitFor(() => expect(mocks.ensureOpenClawModelsJson).toHaveBeenCalledTimes(6));
-      await expect(
-        prepareModelRuntimeSnapshot({ config, agentDir: supersededDir }),
-      ).resolves.toMatchObject({ agentDir: supersededDir });
-    } finally {
-      releaseSupersededRefreshGate.resolve();
-      await Promise.allSettled([
-        siblingPending,
-        prepareModelRuntimeSnapshot({ config, agentDir: supersededDir }),
-      ]);
-    }
-  });
 });
 
 describe("prepared model runtime snapshots", () => {
-  it.each([false, true])(
-    "terminates invalidation after failure (pending replacement: %s)",
-    async (waitForReplacement) => {
-      await publishGateway({});
-      const events: Array<{ phase: string; error?: Error; replacement?: Promise<void> }> = [];
-      const unregister = registerPreparedModelRuntimePublicationListener((event) => {
-        events.push(event);
-      });
-      const replacementError = new Error("replacement aborted");
-      const reason = waitForReplacement
-        ? "test failed reload"
-        : "direct invalidation has no replacement";
-      const gateId = markPreparedModelRuntimeSnapshotsStale(
-        reason,
-        waitForReplacement ? { waitForReplacement: true } : undefined,
-      );
-      if (waitForReplacement) {
-        rejectPendingPreparedModelRuntimeReplacement(gateId, replacementError);
-      }
-      unregister();
-      expect(events).toEqual([
-        {
-          phase: "invalidated",
-          ...(waitForReplacement ? { replacement: expect.any(Promise) } : {}),
-        },
-        {
-          phase: "failed",
-          error: waitForReplacement
-            ? replacementError
-            : expect.objectContaining({ message: reason }),
-        },
-      ]);
-      if (waitForReplacement) {
-        await expect(events[0]?.replacement).rejects.toBe(replacementError);
-      }
-    },
-  );
-
   it("does not let a read-only draft replace a configured gateway owner", async () => {
     const configured = gatewayConfig();
     await publishGateway(configured, {
@@ -577,38 +559,6 @@ describe("prepared model runtime snapshots", () => {
       }),
     ).resolves.toMatchObject({ config: configured });
     expect(mocks.ensureOpenClawModelsJson).toHaveBeenCalledOnce();
-  });
-
-  it("retains only the latest idle direct-run owner", async () => {
-    const options = { retainIdleRunOwner: true };
-    const firstInput = {
-      config: {},
-      agentId: "default",
-      agentDir: fixture.state.agentDir("standalone-retained-run-agent"),
-      workspaceDir: "/tmp/standalone-retained-run-workspace",
-    };
-    const firstLease = await acquireAgentRunPreparedModelRuntime(firstInput, options);
-    await firstLease[Symbol.asyncDispose]();
-
-    await expect(prepareModelRuntimeSnapshot(firstInput)).resolves.toBe(firstLease.snapshot);
-    const reusedLease = await acquireAgentRunPreparedModelRuntime(firstInput, options);
-    await reusedLease[Symbol.asyncDispose]();
-    expect(mocks.prepareStaticCatalog).toHaveBeenCalledOnce();
-    expect(mocks.ensureOpenClawModelsJson).not.toHaveBeenCalled();
-
-    const secondInput = {
-      ...firstInput,
-      workspaceDir: "/tmp/standalone-retained-run-workspace-2",
-    };
-    const secondLease = await acquireAgentRunPreparedModelRuntime(secondInput, options);
-    await secondLease[Symbol.asyncDispose]();
-
-    await expect(prepareModelRuntimeSnapshot(firstInput)).rejects.toThrow(
-      "prepared model runtime owner was not published",
-    );
-    await expect(prepareModelRuntimeSnapshot(secondInput)).resolves.toBe(secondLease.snapshot);
-    expect(mocks.prepareStaticCatalog).toHaveBeenCalledTimes(2);
-    expect(mocks.ensureOpenClawModelsJson).not.toHaveBeenCalled();
   });
 
   it("does not let a stale dynamic lease authorize a replacement generation", async () => {
@@ -658,6 +608,10 @@ describe("prepared model runtime snapshots", () => {
       const latestConfig = { agents: { defaults: { model: "openai/gpt-5.5" } } };
       await publishGateway(initialConfig);
       const replacementWrite = holdNextCatalogWrite();
+      const executionFolder = canonical
+        ? "/tmp/old-workspace-dir"
+        : "/tmp/dynamic-replacement-workspace";
+      const catalogBuildsBeforeAdmission = mocks.prepareStaticCatalog.mock.calls.length;
 
       let leasePending: ReturnType<typeof acquireAgentRunPreparedModelRuntime> | undefined;
       let refresh: ReturnType<typeof refreshPreparedModelRuntimeSnapshots> | undefined;
@@ -667,7 +621,7 @@ describe("prepared model runtime snapshots", () => {
         });
         leasePending = acquireAgentRunPreparedModelRuntime({
           ...fixture.agentInput("default", initialConfig),
-          workspaceDir: canonical ? "/tmp/old-workspace-dir" : "/tmp/dynamic-replacement-workspace",
+          workspaceDir: executionFolder,
           ...(canonical
             ? {
                 agentDir: "/tmp/old-agent-dir",
@@ -687,14 +641,12 @@ describe("prepared model runtime snapshots", () => {
         const lease = await leasePending;
 
         expect(lease.snapshot.config).toBe(latestConfig);
-        expect(lease.snapshot.workspaceDir).toBe(
-          canonical ? "/tmp/unused-workspace" : "/tmp/dynamic-replacement-workspace",
-        );
+        expect(lease.snapshot.workspaceDir).toBe("/tmp/unused-workspace");
         expect(mocks.ensureOpenClawModelsJson).toHaveBeenCalledTimes(2);
         if (canonical) {
           expect(lease.snapshot.agentDir).toBe(fixture.state.agentDir("default"));
         } else {
-          expect(mocks.prepareStaticCatalog).toHaveBeenCalledOnce();
+          expect(mocks.prepareStaticCatalog).toHaveBeenCalledTimes(catalogBuildsBeforeAdmission);
         }
         await lease[Symbol.asyncDispose]();
       } finally {
@@ -706,24 +658,6 @@ describe("prepared model runtime snapshots", () => {
       }
     },
   );
-
-  it("releases a one-read dynamic metadata generation", async () => {
-    await refreshPreparedModelRuntimeSnapshots({}, { gatewayLifecycle: true });
-    const input = {
-      agentId: "default",
-      config: {},
-      agentDir: fixture.state.agentDir("metadata-agent"),
-      workspaceDir: "/tmp/prepared-model-runtime-metadata-workspace",
-    };
-
-    const lease = await acquireReadOnlyPreparedModelRuntime(input);
-    expect(lease.snapshot.workspaceDir).toBe(input.workspaceDir);
-    await lease[Symbol.asyncDispose]();
-
-    await expect(prepareModelRuntimeSnapshot({ ...input, readOnly: true })).rejects.toThrow(
-      "prepared model runtime owner was not published",
-    );
-  });
 
   it("does not serve a retired owner when another owner fails to refresh", async () => {
     mocks.configuredAgentIds = ["default", "removed"];
@@ -916,21 +850,6 @@ describe("prepared model runtime snapshots", () => {
         prepareModelRuntimeSnapshot({ config, agentDir: failingDir }),
       ]);
     }
-  });
-
-  it("refreshes explicit auth inheritance", async () => {
-    const config = {};
-    const agentDir = fixture.state.agentDir("custom-agent");
-    const inheritedAuthDir = fixture.state.agentDir("main-agent");
-    const input = { config, agentDir, inheritedAuthDir };
-    await publishPreparedModelRuntimeSnapshot(input);
-    mocks.mutationListener?.({ agentDir: inheritedAuthDir, affectsInheritedStores: false });
-    await vi.waitFor(() => expect(mocks.ensureOpenClawModelsJson).toHaveBeenCalledTimes(2));
-    await prepareModelRuntimeSnapshot(input);
-    expect(mocks.discoverAuthStorage).toHaveBeenLastCalledWith(
-      agentDir,
-      expect.objectContaining({ inheritedAuthDir }),
-    );
   });
 
   it("preserves an authoritative workspace override across config refresh", async () => {

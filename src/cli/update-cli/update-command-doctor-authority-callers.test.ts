@@ -3,6 +3,7 @@ import os from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as doctorMaintenance from "../../commands/doctor-maintenance.js";
+import { createDoctorMaintenanceFixture } from "../../commands/doctor-maintenance.test-support.js";
 import { readConfigFileSnapshot } from "../../config/config.js";
 import { recordDeferredPluginMigrations } from "../../infra/deferred-plugin-migrations.js";
 import { acquireGatewayStateOwner } from "../../infra/gateway-state-owner.js";
@@ -17,6 +18,7 @@ import * as requesterAuthority from "../../infra/update-requester-authority.js";
 import {
   adoptUpdateRun,
   createUpdateRun,
+  finishUpdateRun,
   getUpdateRun,
   recordUpdateRunStep,
 } from "../../infra/update-run-ledger.js";
@@ -27,6 +29,9 @@ import {
   openOpenClawStateDatabase,
 } from "../../state/openclaw-state-db.js";
 import { removePreparedWorkerOwnershipColumns } from "../../state/openclaw-state-schema-v17.test-support.js";
+import { linkUserChannelIdentity } from "../../state/user-channel-identities.js";
+import { setUserProfileRole } from "../../state/user-profile-writes.worker.js";
+import { ensureProfileForEmail } from "../../state/user-profiles.js";
 import {
   createOpenClawTestState,
   type OpenClawTestState,
@@ -102,6 +107,7 @@ import * as executorOwner from "./update-command-executor.js";
 import { completePostCorePluginUpdate } from "./update-command-fresh-doctor.js";
 import * as postCore from "./update-command-post-core.js";
 import { resumePostCoreUpdate } from "./update-command-resume.js";
+import { withUpdateEnv } from "./update-command-service-env.js";
 
 const pluginUpdate: PostCorePluginUpdateResult = {
   status: "ok",
@@ -175,19 +181,6 @@ function createResumingRun(params: Omit<Parameters<typeof createUpdateRun>[0], "
   return run;
 }
 
-function createMaintenance(finish: () => Promise<void> = async () => {}) {
-  return {
-    signal: new AbortController().signal,
-    run: <T>(operation: () => T) => operation(),
-    repairSqliteNoCow: async () => {},
-    enableSqliteReclamation: async () => {},
-    cleanupRetainedRuntimes: async () => {},
-    releaseState: vi.fn(async () => {}),
-    finish: vi.fn(finish),
-    release: vi.fn(async () => {}),
-  };
-}
-
 function firstRefusal() {
   const error = new Error("original authority refusal");
   let armed = false;
@@ -207,6 +200,91 @@ function firstRefusal() {
 }
 
 describe("unproved Doctor authority callers", () => {
+  it.each(["configured-owner", "profile", "profile-revoked"] as const)(
+    "releases its real maintenance owner before resumed %s policy reads",
+    async (source) => {
+      await state.writeConfig({
+        plugins: { enabled: false },
+        commands: { ownerAllowFrom: source === "configured-owner" ? ["owner"] : [] },
+        gateway: {
+          mode: "local",
+          roles: {
+            default: "member",
+            definitions: {
+              admin: { scopes: ["operator.admin"], agents: "*", sessions: { others: "write" } },
+              member: { scopes: ["operator.read"], agents: [], sessions: { others: "none" } },
+            },
+          },
+        },
+      });
+      const control = state.path("control");
+      await fs.mkdir(control);
+      vi.spyOn(tempRoot, "resolvePreferredOpenClawTmpDir").mockReturnValue(control);
+      const profile = ensureProfileForEmail("owner@example.test");
+      setUserProfileRole(profile.id, "admin");
+      const identity = { channelId: "telegram", senderId: "owner", accountId: "default" };
+      linkUserChannelIdentity(profile.id, identity);
+      const requester = {
+        channel: identity.channelId,
+        senderId: identity.senderId,
+        accountId: identity.accountId,
+        authorizationSource: source === "configured-owner" ? source : `profile:${profile.id}`,
+      };
+      const authority = await requesterAuthority.createManagedUpdateRequesterAuthority(requester);
+      expect(authority.isCurrent()).toBe(true);
+      const run = createUpdateRun({ trigger: "chat", origin: { requester } });
+      await closeOpenClawStateDatabaseAsync();
+      const resultPath = state.statePath("scoped-result.json");
+      vi.stubEnv("OPENCLAW_UPDATE_POST_CORE_RESULT_PATH", resultPath);
+      await state.writeJson("handoff.json", { completionOwner: "parent" });
+      if (source === "profile-revoked") {
+        const begin = doctorMaintenance.beginDoctorMaintenance;
+        vi.spyOn(doctorMaintenance, "beginDoctorMaintenance").mockImplementation(async (params) => {
+          const owned = await begin(params);
+          const release = owned!.releaseState;
+          vi.spyOn(owned!, "releaseState").mockImplementation(async () => {
+            await release();
+            setUserProfileRole(profile.id, "member");
+          });
+          return owned;
+        });
+      }
+      const resumed = executorOwner.withUpdateCommandExecutor(run.runId, async (owner) => {
+        const executorFence = await owner.enter(state.root);
+        await resumePostCoreUpdate({
+          root: state.root,
+          channel: "stable",
+          opts: {
+            json: true,
+            yes: true,
+            run: {
+              runId: run.runId,
+              env: state.env,
+              executorFence,
+              requesterAuthority: authority,
+            },
+          },
+          timeoutMs: 5_000,
+        });
+      });
+      if (source === "profile-revoked") {
+        await expect(resumed).rejects.toBeInstanceOf(
+          requesterAuthority.UpdateRequesterRevokedError,
+        );
+        expect(mocks.plugins).not.toHaveBeenCalled();
+        expect(authority.isCurrent()).toBe(false);
+        expect(JSON.parse(await fs.readFile(resultPath, "utf8"))).toMatchObject({
+          status: "failed",
+          error: "requester-revoked",
+        });
+      } else {
+        await resumed;
+        expect(JSON.parse(await fs.readFile(resultPath, "utf8"))).toMatchObject({ status: "ok" });
+        expect(mocks.plugins).toHaveBeenCalledOnce();
+        expect(authority.isCurrent()).toBe(true);
+      }
+    },
+  );
   it.each([false, true])(
     "rechecks legacy requester authority after executor settlement (revoked=%s)",
     async (revoked) => {
@@ -368,7 +446,7 @@ describe("unproved Doctor authority callers", () => {
           ? { kind: "data-at-risk", reason: "incomplete-migration" }
           : { kind: "deferred", reason: "coordinator-contention" },
       );
-      const maintenance = createMaintenance();
+      const maintenance = createDoctorMaintenanceFixture();
       vi.spyOn(doctorMaintenance, "beginDoctorMaintenance").mockImplementation(async () => {
         if (boundary === "parent-admission" || unsafe) {
           throw refusal;
@@ -444,7 +522,14 @@ describe("unproved Doctor authority callers", () => {
     expect(defaultRuntime.writeJson).toHaveBeenCalledWith(
       expect.objectContaining({
         runId: run.runId,
-        steps: [expect.objectContaining({ doctorLintFindings: [] })],
+        steps: [
+          expect.objectContaining({
+            name: "post-plugin doctor",
+            exitCode: 0,
+            deferredInspectionCheckIds: null,
+          }),
+          expect.objectContaining({ doctorLintFindings: [] }),
+        ],
       }),
     );
     expect(defaultRuntime.exit).toHaveBeenCalledExactlyOnceWith(0);
@@ -470,9 +555,11 @@ describe("unproved Doctor authority callers", () => {
       vi.spyOn(os, "tmpdir").mockReturnValue(state.path("phase-artifacts"));
       let restored = false;
       const maintenance = vi.spyOn(doctorMaintenance, "beginDoctorMaintenance").mockResolvedValue(
-        createMaintenance(async () => {
-          await Promise.resolve();
-          restored = true;
+        createDoctorMaintenanceFixture({
+          finish: vi.fn(async () => {
+            await Promise.resolve();
+            restored = true;
+          }),
         }),
       );
       let phasePath: string | undefined;
@@ -546,6 +633,55 @@ describe("unproved Doctor authority callers", () => {
     },
   );
 
+  it.each([
+    { owner: "parent", selected: "deferred", ambient: "missing" },
+    { owner: "parent", selected: "deferred", ambient: "foreign" },
+    { owner: "parent", selected: "clear", ambient: "foreign" },
+    { owner: "parent", selected: "terminal", ambient: "foreign" },
+    { owner: "standalone", selected: "deferred", ambient: "missing" },
+  ] as const)(
+    "completes only the selected retirement ($owner, $selected, ambient=$ambient)",
+    async ({ owner, selected, ambient }) => {
+      const env = { ...process.env };
+      const run = createUpdateRun({ trigger: "cli" }, { env });
+      const deferred = { step: "finalize:doctor:model-retirement", status: "skipped" as const };
+      if (selected !== "clear") {
+        recordUpdateRunStep(run.runId, deferred, { env });
+      }
+      if (selected === "terminal") {
+        finishUpdateRun(run.runId, { status: "succeeded" }, { env });
+      }
+      const unrelated = createUpdateRun({ trigger: "cli" }, { env });
+      recordUpdateRunStep(unrelated.runId, deferred, { env });
+      vi.stubEnv("OPENCLAW_UPDATE_RUN_ID", ambient === "foreign" ? unrelated.runId : undefined);
+      vi.stubEnv(UPDATE_POST_INSTALL_DOCTOR_RESULT_PATH_ENV, undefined);
+
+      await completePostCorePluginUpdate({
+        root: state.root,
+        ...(owner === "parent"
+          ? {
+              opts: { run: { runId: run.runId, env, executorFence: firstRefusal() } },
+              // A caller's admitted run takes precedence over the standalone hint too.
+              runId: unrelated.runId,
+            }
+          : { runId: run.runId }),
+        pluginUpdate,
+        yes: true,
+        json: true,
+        timeoutMs: 5_000,
+      });
+
+      const repairs = mocks.runExec.mock.calls.filter(([, args]) => args.includes("--repair"));
+      expect(repairs).toHaveLength(selected === "deferred" ? 1 : 0);
+      if (repairs.length) {
+        expect(repairs[0]?.[2].env.OPENCLAW_UPDATE_RUN_ID).toBe(run.runId);
+      }
+      expect(getUpdateRun(unrelated.runId, { env })?.steps).toContainEqual(
+        expect.objectContaining(deferred),
+      );
+    },
+  );
+
   it.each(["live", "first-refusal"] as const)(
     "forwards original authority through resumed production and parent completion: %s",
     async (boundary) => {
@@ -555,7 +691,6 @@ describe("unproved Doctor authority callers", () => {
         step: "finalize:doctor:model-retirement",
         status: "skipped",
       });
-      vi.stubEnv("OPENCLAW_UPDATE_RUN_ID", run.runId);
       // The modern child publishes plugin work without starting Doctor. Exercise
       // deferred retirement through the real parent that consumes that result.
       vi.stubEnv("OPENCLAW_UPDATE_POST_CORE_RESULT_PATH", state.statePath("post-core-result.json"));
@@ -572,7 +707,10 @@ describe("unproved Doctor authority callers", () => {
       const handoff = vi
         .spyOn(postCore, "continuePostCoreUpdateInFreshProcess")
         .mockImplementationOnce(async (params) => {
-          await resumePostCoreUpdate(params);
+          // The transport correlates its child; the admitted parent keeps its run in opts.
+          await withUpdateEnv({ OPENCLAW_UPDATE_RUN_ID: run.runId }, () =>
+            resumePostCoreUpdate(params),
+          );
           expect(dispatched).toEqual([]);
           expect(defaultRuntime.exit).not.toHaveBeenCalled();
           const published = publication.mock.lastCall?.[1];

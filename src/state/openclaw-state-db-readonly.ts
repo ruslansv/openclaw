@@ -1,22 +1,37 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { lstatSync } from "node:fs";
 import path from "node:path";
+import { isMainThread } from "node:worker_threads";
 import { isPromiseLike } from "@openclaw/normalization-core/promise-like";
+import { sleepWithAbort } from "@openclaw/retry";
+import { acquireWithWait } from "../infra/acquire-with-wait.js";
 import { hasErrnoCode } from "../infra/errno.js";
+import { StateDatabaseAdmissionPendingError } from "../infra/gateway-state-owner-record.js";
+import { resolveImmutableSqliteFileUri } from "../infra/node-sqlite.js";
+import { readSqliteDatabaseCleanClose } from "../infra/sqlite-database-admission.js";
 import { SqliteCoordinatorError } from "../infra/sqlite-lifecycle-errors.js";
+import { hasVerifiedLiveSqliteOwner } from "../infra/sqlite-live-owner.js";
 import {
   retainSnapshotTempDirectory,
   retainSnapshotWork,
+  deferSqliteSnapshotCleanupAfterRead,
   SqliteSnapshotCleanupError,
 } from "../infra/sqlite-readonly-location-cleanup.js";
 import { prepareSqliteReadOnlyLocationSyncInProcess } from "../infra/sqlite-readonly-location.js";
-import type { PreparedSqliteReadOnlyLocation } from "../infra/sqlite-readonly-location.types.js";
+import type { AsyncPreparedSqliteReadOnlyLocation } from "../infra/sqlite-readonly-location.types.js";
 import {
   prepareSqliteReadOnlyLocation,
   prepareSqliteReadOnlyLocationSync,
 } from "../infra/sqlite-snapshot-source.js";
+import { assertExistingDatabaseIdentity } from "../infra/sqlite-worker-identity.js";
+import { isUpdateRehearsalPrivateDatabase } from "../infra/update-rehearsal-paths.js";
 import { getAsyncWorkSignal } from "../shared/async-work-scope.js";
 import { resolveGlobalSingleton } from "../shared/global-singleton.js";
+import {
+  artifactPreservingReads,
+  isArtifactPreservingStateRead,
+  withArtifactPreservingStateReads,
+} from "./artifact-preserving-state-reads.js";
 import {
   captureOpenClawStateDatabaseReadAdmission,
   openClawStateDatabaseCache,
@@ -26,6 +41,7 @@ import type {
   OpenClawStateDatabaseOptions,
   OpenClawStateSchemaReadAdmission,
 } from "./openclaw-state-db-contract.js";
+import { assertStateFileSnapshotAllowed, isStatePostgres } from "./openclaw-state-db-engine.js";
 import {
   assertStateReadSchema,
   openOpenClawStateReadOnlyLocation,
@@ -37,11 +53,9 @@ import {
   type ReusedOpenClawStateReadOnlyDatabase,
 } from "./openclaw-state-db-readonly-reuse.js";
 import { isExistingOpenClawStateSchema } from "./openclaw-state-db-schema-policy.js";
+import { existingPathOrUndefined, resolveDatabasePath } from "./openclaw-state-db.paths.js";
 import {
-  existingPathOrUndefined,
-  resolveOpenClawStateSqlitePath,
-} from "./openclaw-state-db.paths.js";
-import {
+  getAdmittedMaintenanceLiveReadScope,
   getOpenClawDatabaseMaintenanceScope,
   maintenanceOwnerMayCopySourcesInProcess,
 } from "./openclaw-state-maintenance-context.js";
@@ -66,10 +80,10 @@ import type {
 } from "./openclaw-state-read.types.js";
 import { captureOpenClawStateReadWorkerContext } from "./openclaw-state-worker-context.js";
 
-const artifactPreservingReads = resolveGlobalSingleton(
-  Symbol.for("openclaw.artifactPreservingStateReads"),
-  () => new AsyncLocalStorage<boolean>(),
-);
+export {
+  isArtifactPreservingStateRead,
+  withArtifactPreservingStateReads,
+} from "./artifact-preserving-state-reads.js";
 
 const disposableStateReads = resolveGlobalSingleton(
   Symbol.for("openclaw.disposableStateReads"),
@@ -80,23 +94,37 @@ const stateSnapshotReads = resolveGlobalSingleton(
   Symbol.for("openclaw.stateSnapshotReads"),
   () =>
     new AsyncLocalStorage<
-      RetainedReadScope & { location: string; cleanupRoot?: string; env: NodeJS.ProcessEnv }
+      RetainedReadScope & {
+        location: string;
+        cleanupRoot?: string;
+        env: NodeJS.ProcessEnv;
+        cleanClose?: boolean;
+        assertCurrent?: () => void;
+      }
     >(),
 );
 
-/** Opaque identity for derived facts scoped to these owned private database bytes. */
+/** Stable source selection for reads within the enclosing snapshot scope. */
 export function getActiveOpenClawStateDatabaseReadSnapshot(
   options: OpenClawStateDatabaseOptions = {},
-): object | undefined {
+): Readonly<{ location: string; cleanClose?: boolean }> | undefined {
   const current = stateSnapshotReads.getStore();
-  return current?.path === resolveReadOnlyPath(options) ? current : undefined;
+  if (current?.path !== resolveReadOnlyPath(options)) {
+    return undefined;
+  }
+  current?.assertCurrent?.();
+  return current;
 }
 
-/** Resolve a composite read from one online snapshot without redirecting live writers. */
+/** Resolve a composite read from private bytes or Doctor's admitted native source. */
 export async function withOpenClawStateDatabaseReadSnapshot<T>(
   operation: () => Promise<T>,
-  options: OpenClawStateDatabaseOptions = {},
+  options: OpenClawStateDatabaseOptions & {
+    admissionTimeoutMs?: number;
+    reuseCleanClose?: boolean;
+  } = {},
 ): Promise<T> {
+  assertStateFileSnapshotAllowed();
   const pathname = resolveReadOnlyPath(options);
   const current = stateSnapshotReads.getStore();
   if ((current?.active && current.path === pathname) || !existingPathOrUndefined(pathname)) {
@@ -105,15 +133,49 @@ export async function withOpenClawStateDatabaseReadSnapshot<T>(
   const env = options.env ?? process.env;
   const callerSignal = getAsyncWorkSignal();
   const controller = new AbortController();
+  const admissionSignal = callerSignal
+    ? AbortSignal.any([callerSignal, controller.signal])
+    : controller.signal;
+  const assertHostAdmission = () =>
+    openClawStateDatabaseCache.assertOpenClawStateDatabaseFreshOpenAllowedAtPath(pathname, env);
   let closeSnapshotWork: ((reason: unknown) => void) | undefined;
   const run = async () => {
     let admission: ReturnType<typeof captureOpenClawStateDatabaseReadAdmission>;
-    let prepared: PreparedSqliteReadOnlyLocation;
+    let prepared: AsyncPreparedSqliteReadOnlyLocation;
+    let cleanClose: boolean;
+    let assertMaintenanceSource: (() => void) | undefined;
     try {
-      openClawStateDatabaseCache.assertOpenClawStateDatabaseFreshOpenAllowedAtPath(pathname, env);
-      admission = captureOpenClawStateDatabaseReadAdmission(pathname);
-      controller.signal.throwIfAborted();
-      if (
+      // Wait only before capturing private bytes; callbacks and cleanup must never replay.
+      admission = await acquireWithWait({
+        acquire: () => {
+          admissionSignal.throwIfAborted();
+          assertHostAdmission();
+          return captureOpenClawStateDatabaseReadAdmission(pathname);
+        },
+        shouldRetry: (error) =>
+          error instanceof StateDatabaseAdmissionPendingError && error.databasePath === pathname,
+        deadlineMs: performance.now() + (options.admissionTimeoutMs ?? 0),
+        pollIntervalMs: 250,
+        sleep: (ms) => sleepWithAbort(ms, admissionSignal),
+      });
+      admissionSignal.throwIfAborted();
+      const maintenance = getAdmittedMaintenanceLiveReadScope(pathname);
+      if (maintenance) {
+        const identity = admission.identity;
+        assertMaintenanceSource = () => {
+          if (!getAdmittedMaintenanceLiveReadScope(pathname)) {
+            throw new Error("Shared-state read lost its Doctor maintenance scope");
+          }
+          maintenance.assertReadAdmission();
+          admission.assertCurrent();
+          assertExistingDatabaseIdentity(pathname, identity.key, identity.birthtime);
+        };
+      }
+      cleanClose =
+        !maintenance && options.reuseCleanClose === true && readSqliteDatabaseCleanClose(pathname);
+      if (maintenance || cleanClose) {
+        prepared = { location: pathname, cleanupAsync: async () => true };
+      } else if (
         isArtifactPreservingStateRead() &&
         maintenanceOwnerMayCopySourcesInProcess(getOpenClawDatabaseMaintenanceScope(), pathname) &&
         !openClawStateDatabaseCache.isOpenClawStateDatabaseOpen(pathname)
@@ -131,9 +193,11 @@ export async function withOpenClawStateDatabaseReadSnapshot<T>(
         { cause: error },
       );
     }
-    const releaseSource = retainSnapshotTempDirectory(
-      prepared.cleanupRoot ?? path.dirname(prepared.location),
-    );
+    const releaseSource =
+      prepared.location === pathname
+        ? () => {}
+        : retainSnapshotTempDirectory(prepared.cleanupRoot ?? path.dirname(prepared.location));
+    let readSucceeded = false;
     const snapshot = Object.assign(
       createRetainedReadScope(pathname, admission.identity, async () => {
         releaseSource();
@@ -143,6 +207,9 @@ export async function withOpenClawStateDatabaseReadSnapshot<T>(
             return;
           }
         } catch (error) {
+          if (readSucceeded && deferSqliteSnapshotCleanupAfterRead(error, prepared.cleanupRoot)) {
+            return;
+          }
           cause = error;
         }
         throw new SqliteSnapshotCleanupError(
@@ -150,7 +217,13 @@ export async function withOpenClawStateDatabaseReadSnapshot<T>(
           { cause },
         );
       }),
-      { location: prepared.location, cleanupRoot: prepared.cleanupRoot, env },
+      {
+        location: prepared.location,
+        cleanupRoot: prepared.cleanupRoot,
+        env,
+        cleanClose,
+        assertCurrent: assertMaintenanceSource,
+      },
     );
     const lifecycle = stateSnapshotReads.run(snapshot, () => bindRetainedReadScope(snapshot));
     closeSnapshotWork = lifecycle.abort;
@@ -162,9 +235,11 @@ export async function withOpenClawStateDatabaseReadSnapshot<T>(
     try {
       return await lifecycle.run(async () => {
         controller.signal.throwIfAborted();
-        openClawStateDatabaseCache.assertOpenClawStateDatabaseFreshOpenAllowedAtPath(pathname, env);
-        admission.assertCurrent();
-        return await operation();
+        assertHostAdmission();
+        (assertMaintenanceSource ?? admission.assertCurrent)();
+        const result = await operation();
+        readSucceeded = true;
+        return result;
       });
     } finally {
       callerSignal?.removeEventListener("abort", closeFromCaller);
@@ -192,19 +267,16 @@ export async function withDisposableOpenClawStateReads<T>(
 }
 
 function requiresArtifactPreservingSnapshot(pathname: string): boolean {
-  return (
-    isArtifactPreservingStateRead() &&
-    !disposableStateReads.getStore()?.some((scope) => scope.active && scope.path === pathname)
-  );
-}
-
-/** Admission scopes every nested reader without changing normal live-read semantics. */
-export function withArtifactPreservingStateReads<T>(operation: () => T): T {
-  return artifactPreservingReads.run(true, operation);
-}
-
-export function isArtifactPreservingStateRead(): boolean {
-  return artifactPreservingReads.getStore() === true;
+  const required =
+    isArtifactPreservingStateRead("shared", pathname) &&
+    !isUpdateRehearsalPrivateDatabase(pathname, process.env) &&
+    !disposableStateReads.getStore()?.some((scope) => scope.active && scope.path === pathname) &&
+    !hasVerifiedLiveSqliteOwner(pathname) &&
+    !getAdmittedMaintenanceLiveReadScope(pathname);
+  if (required) {
+    assertStateFileSnapshotAllowed();
+  }
+  return required;
 }
 
 type ScopedRead = ReturnType<typeof openOpenClawStateReadOnlyLocation>;
@@ -225,6 +297,10 @@ export function withSynchronousArtifactPreservingStateSnapshot<T>(
     const pathname = resolveReadOnlyPath(options.current);
     const inherited = synchronousReadSnapshots.current;
     const inheritedAuthority = synchronousReadSnapshots.currentAuthorityPath;
+    if (inherited && inheritedAuthority === pathname) {
+      // A composite assertion already selected fresh bytes for this database.
+      return operation();
+    }
     return stateSnapshotReads.exit(() => {
       synchronousReadSnapshots.current = undefined;
       synchronousReadSnapshots.currentAuthorityPath = pathname;
@@ -255,9 +331,7 @@ export function withSynchronousArtifactPreservingStateSnapshot<T>(
 }
 
 function resolveReadOnlyPath(options: OpenClawStateDatabaseOptions): string {
-  const pathname = path.resolve(
-    options.path ?? resolveOpenClawStateSqlitePath(options.env ?? process.env),
-  );
+  const pathname = resolveDatabasePath(options);
   assertRetainedReadScopeAdmission(pathname, [
     stateSnapshotReads.getStore(),
     ...(disposableStateReads.getStore() ?? []),
@@ -277,10 +351,32 @@ function withOpenClawStateDatabaseReadOnlyIfOpen<T>(
       pathname,
       snapshot.env,
     );
+    if (snapshot.assertCurrent) {
+      snapshot.assertCurrent();
+      const maintained = withMaintenanceOpenClawStateDatabaseReadOnly(operation, pathname);
+      if (!maintained.reused) {
+        throw new Error("Shared-state read lost its admitted maintenance source");
+      }
+      return maintained;
+    }
     return {
       reused: true,
-      value: withOpenClawStateReadOnlyLocation(operation, pathname, snapshot.location),
+      value: withOpenClawStateReadOnlyLocation(
+        operation,
+        pathname,
+        snapshot.cleanClose ? resolveImmutableSqliteFileUri(snapshot.location) : snapshot.location,
+      ),
     };
+  }
+  if (
+    isArtifactPreservingStateRead("agent", pathname) &&
+    (requiresArtifactPreservingSnapshot(pathname) ||
+      isUpdateRehearsalPrivateDatabase(pathname, process.env))
+  ) {
+    return { reused: false };
+  }
+  if (isStatePostgres() && !currentAuthority) {
+    return { reused: false };
   }
   return withCachedOpenClawStateDatabaseReadOnly(
     operation,
@@ -296,19 +392,22 @@ function withFreshOpenClawStateDatabaseReadOnly<T>(
 ): T {
   const env = options.env ?? process.env;
   openClawStateDatabaseCache.assertOpenClawStateDatabaseFreshOpenAllowedAtPath(pathname, env);
-  if (synchronousReadSnapshots.currentAuthorityPath === pathname) {
+  if (
+    !synchronousReadSnapshots.current?.has(pathname) &&
+    (synchronousReadSnapshots.currentAuthorityPath === pathname ||
+      isArtifactPreservingStateRead("shared", pathname))
+  ) {
     const maintained = withMaintenanceOpenClawStateDatabaseReadOnly(operation, pathname);
     if (maintained.reused) {
       return maintained.value;
     }
   }
-  // Even read-only SQLite opens can create a missing WAL. The existing worker
-  // snapshots committed WAL pages without touching source sidecars or caller-held locks.
-  // One consistent snapshot per synchronous scope avoids mixed reads and duplicate copies.
-  // Concurrent commits become visible in the next scope; this reader closes at scope end.
+  // Offline readers must not create sidecars. Once a scope has selected private
+  // bytes, keep that source even if a live owner appears during the scope.
   const readers = synchronousReadSnapshots.current;
-  if (readers && requiresArtifactPreservingSnapshot(pathname)) {
-    let opened = readers.get(pathname);
+  let opened = readers?.get(pathname);
+  const preserve = opened !== undefined || requiresArtifactPreservingSnapshot(pathname);
+  if (readers && preserve) {
     if (!opened) {
       opened = openOpenClawStateReadOnlyLocation(
         pathname,
@@ -323,10 +422,17 @@ function withFreshOpenClawStateDatabaseReadOnly<T>(
     }
     return result;
   }
-  const prepared = requiresArtifactPreservingSnapshot(pathname)
-    ? prepareSqliteReadOnlyLocationSync(pathname)
-    : undefined;
-  return withOpenClawStateReadOnlyLocation(operation, pathname, prepared ?? pathname);
+  const prepared = preserve ? prepareSqliteReadOnlyLocationSync(pathname) : undefined;
+  // Maintenance must release readers before replacing store files.
+  return withOpenClawStateReadOnlyLocation(
+    operation,
+    pathname,
+    prepared ?? pathname,
+    undefined,
+    undefined,
+    undefined,
+    !isMainThread && !getOpenClawDatabaseMaintenanceScope(),
+  );
 }
 
 /** Read shared state without joining writers; admission inherits artifact preservation. */
@@ -394,43 +500,31 @@ export function withExistingOpenClawStateDatabaseReadOnly<T>(
     : withFreshOpenClawStateDatabaseReadOnly(operation, options, existingPath);
 }
 
-/** Fixed reads observe committed state unless their owner explicitly selected a snapshot. */
-export function executeExistingOpenClawStateRead(
-  options: OpenClawStateDatabaseOptions,
-  command: OpenClawStateReadCommand,
-  readOptions: OpenClawStateReadOptions = {},
-): Promise<OpenClawStateReadReply | undefined> {
-  const completion = startExistingOpenClawStateRead(options, command, readOptions);
-  return completion.kind === "retained" ? completion.operation.result : completion.result;
+type StateReadReply<Type extends OpenClawStateReadCommand["type"]> = Extract<
+  OpenClawStateReadReply,
+  { ok: true }
+> & { type: Type };
+
+function isStateReadReply<Type extends OpenClawStateReadCommand["type"]>(
+  reply: OpenClawStateReadReply,
+  type: Type,
+): reply is StateReadReply<Type> {
+  return reply.ok && reply.type === type;
 }
 
-/** Native cached backups remain awaited-only; fresh and inherited readers retain real progress. */
-function startExistingOpenClawStateRead(
+/** Fixed reads observe committed state unless their owner explicitly selected a snapshot. */
+export function executeExistingOpenClawStateRead<Command extends OpenClawStateReadCommand>(
   options: OpenClawStateDatabaseOptions,
-  command: OpenClawStateReadCommand,
-  {
-    context,
-    current,
-    live,
-    mapError,
-    signal,
-    preferIndependentWarmRead,
-  }: OpenClawStateReadOptions = {},
-): OpenClawStateReadCompletion {
+  command: Command,
+  readOptions: OpenClawStateReadOptions = {},
+): Promise<StateReadReply<Command["type"]> | undefined> {
+  const type = command.type;
+  const { context, current, live, mapError } = readOptions;
   const receipt: OpenClawStateReadReceipt = { phase: "before-read" };
+  let completion: OpenClawStateReadCompletion;
   try {
     context?.admission.assertCurrent();
-    const execute = () =>
-      startRetainedOpenClawStateRead(
-        options,
-        command,
-        receipt,
-        mapError,
-        context,
-        signal,
-        current || live,
-        preferIndependentWarmRead,
-      );
+    const execute = () => startRetainedOpenClawStateRead(options, command, receipt, readOptions);
     // Active writer observations use the retained worker connection, not a new
     // artifact-preserving copy. Admission and canonical close still own it.
     const read = live
@@ -438,25 +532,41 @@ function startExistingOpenClawStateRead(
       : current
         ? () => stateSnapshotReads.exit(execute)
         : execute;
-    return context?.runInCapturedSchemaScope ? context.runInCapturedSchemaScope(read) : read();
+    completion = context?.runInCapturedSchemaScope
+      ? context.runInCapturedSchemaScope(read)
+      : read();
   } catch (error) {
     throw mapError ? mapError(error, receipt.phase) : error;
   }
+  const result = completion.kind === "retained" ? completion.operation.result : completion.result;
+  return result.then((reply) => {
+    if (!reply || isStateReadReply(reply, type)) {
+      return reply;
+    }
+    throw new Error(`Unexpected shared-state read reply for ${type}`);
+  });
 }
 
 function startRetainedOpenClawStateRead(
   options: OpenClawStateDatabaseOptions,
   command: OpenClawStateReadCommand,
   receipt: OpenClawStateReadReceipt,
-  mapError: OpenClawStateReadOptions["mapError"],
-  capturedContext?: OpenClawStateReadOptions["context"],
-  signal?: AbortSignal,
-  currentRead = false,
-  preferIndependentWarmRead?: true,
+  {
+    context: capturedContext,
+    signal,
+    current,
+    live,
+    mapError,
+    preferIndependentWarmRead,
+    snapshotPreparation,
+    onChunk,
+    onChunkAsync,
+  }: OpenClawStateReadOptions,
 ): OpenClawStateReadCompletion {
+  const currentRead = current || live;
   const pathname = resolveReadOnlyPath(options);
-  const current = stateSnapshotReads.getStore();
-  const snapshot = current?.active && current.path === pathname ? current : undefined;
+  const inherited = stateSnapshotReads.getStore();
+  const snapshot = inherited?.active && inherited.path === pathname ? inherited : undefined;
   const scopes: RetainedReadScope[] = [
     ...(snapshot ? [snapshot] : []),
     ...(disposableStateReads.getStore() ?? []).filter(
@@ -486,6 +596,9 @@ function startRetainedOpenClawStateRead(
       context,
       preserveArtifacts,
       preferIndependentWarmRead,
+      snapshotPreparation,
+      onChunk,
+      onChunkAsync,
       controller,
       signal: readSignal,
       receipt,
@@ -533,6 +646,7 @@ export function withExistingOpenClawStateDatabaseArtifactPreservingReadOnly<T>(
   options: OpenClawStateDatabaseOptions = {},
   openStateSchemaReadAdmission?: OpenClawStateSchemaReadAdmission,
 ): T | undefined {
+  assertStateFileSnapshotAllowed();
   if (openStateSchemaReadAdmission) {
     return withExistingOpenClawStateDatabaseCurrentReadOnly(
       operation,
@@ -570,12 +684,17 @@ export function withExistingOpenClawStateDatabaseCurrentReadOnly<T>(
       pathname,
       options.env ?? process.env,
     );
+    const directRead =
+      (isStatePostgres() || options.allowNativeRead) &&
+      !isArtifactPreservingStateRead() &&
+      !openStateSchemaReadAdmission;
+    if (!directRead) {
+      assertStateFileSnapshotAllowed();
+    }
     return withOpenClawStateReadOnlyLocation(
       operation,
       pathname,
-      options.allowNativeRead && !isArtifactPreservingStateRead() && !openStateSchemaReadAdmission
-        ? pathname
-        : prepareSqliteReadOnlyLocationSync(pathname),
+      directRead ? pathname : prepareSqliteReadOnlyLocationSync(pathname),
       openStateSchemaReadAdmission,
     );
   });
@@ -586,6 +705,7 @@ export function withExistingOpenClawStateDatabaseArtifactPreservingReadOnlyAsync
   operation: (database: OpenClawStateReadOnlyDatabase) => T,
   options: OpenClawStateDatabaseOptions = {},
 ): Promise<T | undefined> {
+  assertStateFileSnapshotAllowed();
   return withArtifactPreservingStateReads(async () => {
     const pathname = resolveReadOnlyPath(options);
     const reused = withOpenClawStateDatabaseReadOnlyIfOpen(operation, pathname);
@@ -597,6 +717,10 @@ export function withExistingOpenClawStateDatabaseArtifactPreservingReadOnlyAsync
     }
     const env = options.env ?? process.env;
     openClawStateDatabaseCache.assertOpenClawStateDatabaseFreshOpenAllowedAtPath(pathname, env);
+    const maintained = withMaintenanceOpenClawStateDatabaseReadOnly(operation, pathname);
+    if (maintained.reused) {
+      return maintained.value;
+    }
     if (!requiresArtifactPreservingSnapshot(pathname)) {
       return withOpenClawStateReadOnlyLocation(operation, pathname, pathname);
     }

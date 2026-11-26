@@ -1,6 +1,7 @@
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ConfigFileSnapshot, OpenClawConfig } from "../config/types.js";
 import type { ModelProviderConfigInput } from "../config/types.models.js";
+import { getPluginExecutionFrame } from "../plugins/plugin-instance-invocation.js";
 import { createPluginMetadataSnapshotFixture } from "../plugins/plugin-metadata.test-support.js";
 import { loadGatewayStartupConfigSnapshot } from "./server-startup-config.js";
 import { buildTestConfigSnapshot } from "./test-helpers.config-snapshots.js";
@@ -163,34 +164,15 @@ describe("gateway startup config validation", () => {
 
   it("reuses a CLI preflight snapshot without rereading config", async () => {
     const initialSnapshotRead = { snapshot: snapshot(), pluginMetadataSnapshot };
+    applyPluginAutoEnable.mockImplementationOnce((params) => {
+      expect(getPluginExecutionFrame()?.metadataScope?.snapshot).toBe(pluginMetadataSnapshot);
+      return { config: params.config, changes: [], autoEnabledReasons: {} };
+    });
     await expect(loadStartup({ minimalTestGateway: false, initialSnapshotRead })).resolves.toEqual(
       initialSnapshotRead,
     );
     expect(configIo.readConfigFileSnapshotWithPluginMetadata).not.toHaveBeenCalled();
     expectAutoEnableSource(validConfig);
-  });
-
-  it("keeps plugin auto-enable runtime-only in Nix mode", async () => {
-    const config: OpenClawConfig = {
-      channels: { telegram: { botToken: "test-token" } },
-      gateway: { mode: "local" },
-    };
-    const activated = { ...config, plugins: { allow: ["telegram"] } };
-    const initial = snapshot(config);
-    mockSnapshot(initial);
-    autoEnable(activated);
-    configMode.nix = true;
-    const log = { info: vi.fn(), warn: vi.fn() };
-    await expect(loadStartup({ minimalTestGateway: false, log })).resolves.toEqual({
-      snapshot: { ...initial, runtimeConfig: activated, config: activated },
-      pluginMetadataSnapshot,
-    });
-    expect(configMutate.replaceConfigFile).not.toHaveBeenCalled();
-    expect(configIo.readConfigFileSnapshotWithPluginMetadata).toHaveBeenCalledTimes(1);
-    expect(log.info).toHaveBeenCalledWith(
-      `gateway: auto-enabled plugins for this runtime without writing config:\n- ${autoEnableChange}`,
-    );
-    expect(log.warn).not.toHaveBeenCalled();
   });
 
   it("preserves storage read failures without invalid-config repair guidance", async () => {

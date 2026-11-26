@@ -37,13 +37,17 @@ const time = "2026-08-28T12:00:00.000Z";
 export function candidatePublicationFixture(
   options: {
     candidateSha?: string;
+    transportRef?: string;
     runId?: string;
     purpose?: "publish" | "main-qualification" | "diagnostic";
+    protectedTag?: boolean;
   } = {},
 ) {
   const fixture = trustedMainNpmFixture();
   const q = options.candidateSha ?? defaultQ;
-  const branch = options.candidateSha ? "release-ci/" + q.slice(0, 12) + "-123" : defaultBranch;
+  const branch =
+    options.transportRef ??
+    (options.candidateSha ? "release-ci/" + q.slice(0, 12) + "-123" : defaultBranch);
   const legacyRunId = fixture.runId;
   const runId = options.runId ?? legacyRunId;
   const workflowSource = readFileSync(".github/workflows/full-release-validation.yml", "utf8");
@@ -78,9 +82,10 @@ export function candidatePublicationFixture(
       laneInputs,
     ),
   });
-  const admission = admissionFixture(true, {
+  const admission = admissionFixture(options.protectedTag ?? true, {
     inputs,
     candidateSha: q,
+    transportRef: branch,
     candidateVersion: "2026.8.28-beta.1",
     policy: JSON.parse(readFileSync("scripts/lib/release-qualification-coverage.json", "utf8")),
     workflowSource,
@@ -217,7 +222,6 @@ export function candidatePublicationFixture(
     targetSha: q,
     workflowFullRef: tooling.fullRef,
     workflowRef: branch,
-    publicationArtifacts: { npmPreflight: {}, docker: {} },
   });
   delete manifest.candidateBinding;
   delete manifest.evidenceReuse;
@@ -311,6 +315,15 @@ export function candidatePublicationFixture(
   };
   const client = {
     ...fixture.client,
+    verifyRetainedPublicationArtifacts() {
+      throw new Error("Fresh candidate fixture does not reuse publication artifacts");
+    },
+    downloadArtifactArchive() {
+      throw new Error("Fresh candidate fixture does not download reused artifacts");
+    },
+    getRunArtifacts() {
+      throw new Error("Fresh candidate fixture does not enumerate reused artifacts");
+    },
     validateChildReuse() {
       throw new Error("Fresh candidate fixture does not contain reused children");
     },
@@ -413,7 +426,6 @@ export function candidatePublicationFixture(
       runAttempt: "1",
     },
   };
-  manifest.publicationArtifacts.npmPreflight = npmQualified;
   const npmJob = {
     id: 780,
     run_id: Number(runId),
@@ -476,11 +488,14 @@ export function candidatePublicationFixture(
     })),
   };
   const dockerBytes = JSON.stringify(docker, null, 2) + "\n";
-  manifest.publicationArtifacts.docker = {
-    preparedRunId: runId,
-    preparedRunAttempt: "1",
-    preparedArtifactName: artifactName,
-    preparedManifestSha256: hash(dockerBytes),
+  const publicationArtifacts = {
+    npmPreflight: npmQualified,
+    docker: {
+      preparedRunId: runId,
+      preparedRunAttempt: "1",
+      preparedArtifactName: artifactName,
+      preparedManifestSha256: hash(dockerBytes),
+    },
   };
   const dockerJob = {
     id: 800,
@@ -534,7 +549,7 @@ export function candidatePublicationFixture(
     admission,
     source,
     plan,
-    manifest,
+    manifest: Object.assign(manifest, { publicationArtifacts }),
     parent,
     client,
     fixture,

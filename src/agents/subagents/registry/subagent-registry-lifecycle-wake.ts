@@ -1,11 +1,22 @@
 import { isDeepStrictEqual } from "node:util";
-import { runWithoutOwnedSessionTranscriptWrites } from "../../../config/sessions/transcript-write-context.js";
+import { WorkerTaskError } from "@openclaw/worker-runtime";
+import { captureSessionEntryCurrentCheckAsyncInternal } from "../../../config/sessions/session-entry-current-check.js";
+import { runWithoutOwnedSessionTranscriptWrites } from "../../../config/sessions/transcript-write-context-owner.js";
 import { hasSqliteWorkerOutcomeUnknown } from "../../../infra/sqlite-worker-contract.js";
+import { captureSystemEventStoreCurrentCheck } from "../../../infra/system-event-ownership.js";
 import { isGatewayRestartDrainError } from "../../../process/gateway-work-admission.js";
+import { recordGatewaySessionRunFailure } from "../../../sessions/session-run-error.js";
+import { AgentDatabaseAdmissionError } from "../../../state/agent-database-admission.js";
 import { captureOpenClawStateWorkerContext } from "../../../state/openclaw-state-worker-context.js";
 import type { OpenClawStateWorkerContext } from "../../../state/openclaw-state-worker-context.types.js";
 import { resolveSubagentRequesterAgentId } from "../../subagent-requester-owner.js";
 import type { SubagentAnnounceDeliveryResult } from "../announce/subagent-announce-dispatch.js";
+import { SubagentAnnouncePreparationConflictError } from "../announce/subagent-announce-result.js";
+import {
+  deferRequesterSettleWakePreparation,
+  readSharedBatchState,
+} from "../announce/subagent-announce.requester-settle-state.js";
+import { getFollowupForCohort } from "../completion/session-followup-completion.js";
 import { revokeRequesterCronAuthorityBatch } from "../requester-cron-authority.js";
 import { revokeRequesterFinalAttachment } from "../requester-final-attachment.js";
 import { isCompletedRequesterDeliveryBlocked } from "./subagent-delivery-state.js";
@@ -33,17 +44,101 @@ import {
   shouldReportRequesterSettleWakeFailure,
 } from "./subagent-registry-requester-wake-commit.js";
 import {
+  assertRequesterWakeCommitCurrent,
   commitRequesterSettleWakeMutation,
   isCurrentRequesterSettleWakeBatch,
 } from "./subagent-registry-requester-wake-mutation.js";
 import type { SubagentRunRecord } from "./subagent-registry.types.js";
-import { captureRequesterSettleRunIdentity } from "./subagent-requester-settle-identity.js";
+import {
+  buildRequesterSettleWakeIdentity,
+  captureRequesterSettleRunIdentity,
+  hasSameRequesterWakeCohort,
+  selectFrozenRequesterSettlePartition,
+} from "./subagent-requester-settle-identity.js";
 import {
   currentSubagentRunOrObserved,
   getSubagentRunRuntimeKey,
   isSameSubagentRunOwner,
 } from "./subagent-run-generation.js";
-import { hasSubagentRunEnded } from "./subagent-run-liveness.js";
+import {
+  hasSubagentRunEnded,
+  isEndedSubagentMessageWait,
+  isRequesterSettleMemberReady,
+} from "./subagent-run-liveness.js";
+
+async function prepareParentDeliveryFailureReport(
+  context: SubagentLifecycleWakeContext,
+  entries: readonly SubagentRunRecord[],
+  stateContext: OpenClawStateWorkerContext,
+  pending: PendingRequesterSettleWakeCommit,
+  outcome: SubagentAnnounceDeliveryResult,
+) {
+  const requester = entries.find((entry) => entry.completionTarget === "parent");
+  const wake = requester?.requesterSettleWake;
+  if (
+    !requester ||
+    !wake ||
+    wake.pauseNotice ||
+    requester.pauseReason === "sessions_yield" ||
+    requester.suppressCompletionDelivery ||
+    requester.killReconciliation?.suppressTaskDelivery ||
+    !requester.completionRequesterSessionId ||
+    !requester.requesterStorePath
+  ) {
+    return undefined;
+  }
+  const agentId = resolveSubagentRequesterAgentId(context.options.getRuntimeConfig(), requester);
+  if (!agentId) {
+    return undefined;
+  }
+  const sessionKey = requester.requesterSessionKey;
+  const storePath = requester.requesterStorePath;
+  const sessionId = requester.completionRequesterSessionId;
+  const lifecycleRevision = requester.completionRequesterLifecycleRevision;
+  const isStoreCurrent = captureSystemEventStoreCurrentCheck(sessionKey, agentId);
+  const assertCurrent = () => {
+    assertRequesterWakeCommitCurrent(context, entries, stateContext, pending);
+    if (!isStoreCurrent(storePath)) {
+      throw new Error("Requester failure report lost its session store");
+    }
+  };
+  assertCurrent();
+  const target = { agentId, storePath, sessionKey, sessionId };
+  const prepared = await captureSessionEntryCurrentCheckAsyncInternal({
+    ...target,
+    fields: ["activeWriterRunId", "archivedAt"],
+  });
+  if (
+    prepared.entry?.sessionId !== sessionId ||
+    prepared.entry.lifecycleRevision !== lifecycleRevision ||
+    prepared.entry.activeWriterRunId !== undefined ||
+    prepared.entry.archivedAt !== undefined
+  ) {
+    prepared.release();
+    return undefined;
+  }
+  const { runId } = buildRequesterSettleWakeIdentity({
+    requesterSessionKey: sessionKey,
+    requesterAgentId: agentId,
+    batchRunIds: wake.partitionRunIds ?? wake.batchRunIds ?? entries.map((entry) => entry.runId),
+    rearmGeneration: wake.rearmGeneration,
+  });
+  return {
+    release: prepared.release,
+    write: () =>
+      recordGatewaySessionRunFailure({
+        target: { ...target, expectedLifecycleRevision: lifecycleRevision },
+        // This is a transcript report identity, not a current session writer claim.
+        runId: runId + ":parent-delivery-failure",
+        error: outcome.error ?? "Child completion could not reach this session.",
+        assertCommitAllowed: () => {
+          assertCurrent();
+          prepared.source();
+        },
+        sessionEntryCurrent: prepared.entryCurrent,
+      }),
+  };
+}
 
 const completeRequesterSettleWakeBatch = async (
   context: SubagentLifecycleWakeContext,
@@ -54,16 +149,43 @@ const completeRequesterSettleWakeBatch = async (
   outcome?: SubagentAnnounceDeliveryResult,
 ): Promise<boolean> => {
   const params = context.options;
-  if (
-    !(await commitRequesterSettleWakeMutation(
+  const warnReportFailure = (error: unknown) => {
+    params.warn("requester settle wake failure report could not be recorded", {
+      error: buildSafeLifecycleErrorMeta(error),
+    });
+  };
+  const report =
+    outcome?.delivered === false &&
+    outcome.disposition === "permanent_failure" &&
+    !outcome.storeReplaced
+      ? await prepareParentDeliveryFailureReport(
+          context,
+          entries,
+          stateContext,
+          pending,
+          outcome,
+        ).catch((error: unknown) => {
+          warnReportFailure(error);
+          return undefined;
+        })
+      : undefined;
+  try {
+    const committed = await commitRequesterSettleWakeMutation(
       context,
       entries,
       outcome ? { kind: "settle", outcome } : { kind: "complete" },
       stateContext,
       pending,
-    ))
-  ) {
-    return false;
+    );
+    if (!committed) {
+      return false;
+    }
+    // A failed transcript append must not replay transport or the durable child outcome.
+    if (report) {
+      await report.write().catch(warnReportFailure);
+    }
+  } finally {
+    report?.release();
   }
   assertSubagentRegistryWriteSourceCurrent(stateContext);
   // The durable receipt survives caller retirement; release only its remaining owned rows.
@@ -94,7 +216,12 @@ function releaseRequesterSettleWakeBatch(
   const params = context.options;
   const entries = observedEntries.map((entry) => currentSubagentRunOrObserved(params.runs, entry));
   const requesterSessionKeys = new Set(entries.map((entry) => entry.requesterSessionKey));
-  revokeRequesterCronAuthorityBatch(entries, rearmGeneration);
+  const partition = observedEntries[0]?.requesterSettleWake;
+  const partial = partition?.partitionRunIds !== undefined;
+  if (partial) {
+    getFollowupForCohort(observedEntries)?.settlePartition(observedEntries, rearmGeneration);
+  }
+  revokeRequesterCronAuthorityBatch(entries, rearmGeneration, partial);
   const retiredEntries: SubagentRunRecord[] = [];
   for (const entry of entries) {
     const { runId } = entry;
@@ -127,6 +254,16 @@ function releaseRequesterSettleWakeBatch(
   }
   for (const [runId, entry] of params.runs) {
     if (entry.requesterSettleWake && requesterSessionKeys.has(entry.requesterSessionKey)) {
+      const key = getSubagentRunRuntimeKey(entry);
+      if (
+        partition?.partitionRunIds &&
+        hasSameRequesterWakeCohort(entry, partition) &&
+        isDeepStrictEqual(entry.requesterSettleWake.batchRunIds, partition.batchRunIds) &&
+        isRequesterSettleMemberReady(entry) &&
+        context.scheduledRequesterSettleWakeRuns.has(key)
+      ) {
+        context.pendingRequesterSettleWakeRearms.add(key);
+      }
       scheduleRequesterSettleWake(context, runId, entry, stateContext);
     }
   }
@@ -162,6 +299,7 @@ export async function cancelRequesterSettleWake(
           current.execution.status !== "terminal" ||
           current.pauseReason === "sessions_yield" ||
           current.requesterSettleWake?.rearmGeneration !== wake.rearmGeneration ||
+          !isDeepStrictEqual(current.requesterSettleWake?.partitionRunIds, wake.partitionRunIds) ||
           !isDeepStrictEqual(current.requesterSettleWake?.batchRunIds, wake.batchRunIds)
         ) {
           throw new SubagentRegistryMutationRejectedError(
@@ -182,7 +320,12 @@ export async function cancelRequesterSettleWake(
             context.options.getRuntimeConfig(),
             published,
           );
-          if (requesterAgentId && wake.requesterYieldBatch && wake.rearmGeneration !== undefined) {
+          if (
+            requesterAgentId &&
+            !wake.partitionRunIds &&
+            wake.requesterYieldBatch &&
+            wake.rearmGeneration !== undefined
+          ) {
             revokeRequesterFinalAttachment({
               requesterAgentId,
               requesterSessionKey: published.requesterSessionKey,
@@ -264,11 +407,7 @@ function scheduleRequesterSettleWakeRetry(
 ): void {
   const pending = getPendingWakeCommit(context, entry);
   const nextAttemptAt = pending?.nextAttemptAt ?? entry.requesterSettleWake?.nextAttemptAt;
-  if (
-    pending?.initialTransfer?.blocked ||
-    nextAttemptAt === undefined ||
-    nextAttemptAt <= Date.now()
-  ) {
+  if (nextAttemptAt === undefined || nextAttemptAt <= Date.now()) {
     return;
   }
   const rearmGeneration = pending?.generation ?? entry.requesterSettleWake?.rearmGeneration;
@@ -309,15 +448,17 @@ export function scheduleRequesterSettleWake(
     return;
   }
   let entry = publishedAtAdmission ?? observedEntry;
-  if (context.cancelledRequesterSettleWakeRuns.has(getSubagentRunRuntimeKey(entry))) {
+  const runtimeKey = getSubagentRunRuntimeKey(entry);
+  if (context.cancelledRequesterSettleWakeRuns.has(runtimeKey)) {
     return;
   }
   const pendingAtAdmission = getPendingWakeCommit(context, entry);
   const admittedWake = entry.requesterSettleWake;
+  const pauseNotice = entry.pauseReason === "sessions_yield" && admittedWake?.pauseNotice;
   const requesterSessionKey = entry.requesterSessionKey?.trim();
   if (
-    pendingAtAdmission?.initialTransfer?.blocked ||
     (!admittedWake && !pendingAtAdmission) ||
+    (!pendingAtAdmission && !pauseNotice && isEndedSubagentMessageWait(entry)) ||
     entry.collect ||
     (!pendingAtAdmission &&
       isCompletedRequesterDeliveryBlocked(entry) &&
@@ -328,7 +469,7 @@ export function scheduleRequesterSettleWake(
     (!pendingAtAdmission?.initialTransfer &&
       entry.requesterTurnRunId &&
       entry.expectsCompletionMessage === true) ||
-    context.scheduledRequesterSettleWakeRuns.has(getSubagentRunRuntimeKey(entry))
+    context.scheduledRequesterSettleWakeRuns.has(runtimeKey)
   ) {
     return;
   }
@@ -346,7 +487,7 @@ export function scheduleRequesterSettleWake(
       assertSubagentRegistryWriteSourceCurrent(stateContext);
       entry = currentSubagentRunOrObserved(params.runs, entry);
       return (
-        !context.cancelledRequesterSettleWakeRuns.has(getSubagentRunRuntimeKey(entry)) &&
+        !context.cancelledRequesterSettleWakeRuns.has(runtimeKey) &&
         isDeepStrictEqual(captureRequesterSettleRunIdentity(entry), admittedIdentity) &&
         hasRequesterWakeOwner(context, entry)
       );
@@ -364,15 +505,23 @@ export function scheduleRequesterSettleWake(
     scheduleRequesterSettleWakeRetry(context, runId, entry, stateContext);
     return;
   }
-  let admittedBatch = (
-    entry.pauseReason === "sessions_yield" && admittedWake?.pauseNotice
-      ? [runId]
-      : (admittedWake?.batchRunIds ?? [runId])
-  ).flatMap((id) => {
-    const member = params.runs.get(id);
-    return member ? [member] : [];
-  });
-  context.scheduledRequesterSettleWakeRuns.add(getSubagentRunRuntimeKey(entry));
+  const partition = pauseNotice
+    ? undefined
+    : selectFrozenRequesterSettlePartition(
+        entry,
+        (id) => params.runs.get(id),
+        (entries, anchor) => subagentRuns.selectCompletionAuthorityBatch(entries, anchor),
+      );
+  if (
+    !pendingAtAdmission &&
+    isRequesterSettleMemberReady(entry) &&
+    partition &&
+    !partition.ready.includes(entry)
+  ) {
+    return;
+  }
+  let admittedBatch = partition?.ready.length ? partition.ready : [entry];
+  context.scheduledRequesterSettleWakeRuns.add(runtimeKey);
   runWithoutOwnedSessionTranscriptWrites(() => {
     void context
       .runRequesterSettleWake(
@@ -393,10 +542,10 @@ export function scheduleRequesterSettleWake(
                 getPendingWakeCommit(context, entry) === undefined
               ) {
                 pending.needsWakeContinuation = false;
-                context.pendingRequesterSettleWakeRearms.add(getSubagentRunRuntimeKey(entry));
+                context.pendingRequesterSettleWakeRearms.add(runtimeKey);
               }
               if (pending.initialTransfer?.completed) {
-                context.pendingRequesterSettleWakeRearms.add(getSubagentRunRuntimeKey(entry));
+                context.pendingRequesterSettleWakeRearms.add(runtimeKey);
               }
               return;
             }
@@ -459,7 +608,6 @@ export function scheduleRequesterSettleWake(
                     retainReplay ||
                     episode.committedWake !== undefined ||
                     hasSqliteWorkerOutcomeUnknown(error),
-                  false,
                   stateContext,
                 );
                 if (!published && isCurrent()) {
@@ -472,6 +620,10 @@ export function scheduleRequesterSettleWake(
                   batch,
                   rearmGeneration,
                   async (members, episode) => {
+                    // A no-outcome decision needs its whole batch; let the next sweep reselect it.
+                    if (!outcome && !episode.committedWake && members.length !== batch.length) {
+                      return true;
+                    }
                     if (
                       Boolean(admittedWake?.pauseNotice) !==
                       Boolean(entry.requesterSettleWake?.pauseNotice)
@@ -492,7 +644,6 @@ export function scheduleRequesterSettleWake(
                     return committed;
                   },
                   true,
-                  outcome === undefined,
                   stateContext,
                 ),
             });
@@ -500,8 +651,16 @@ export function scheduleRequesterSettleWake(
             if (isGatewayRestartDrainError(error)) {
               return;
             }
+            const retryPreparation =
+              (error instanceof AgentDatabaseAdmissionError &&
+                error.refusal.code === "agent-database-inspection-pending") ||
+              error instanceof SubagentAnnouncePreparationConflictError ||
+              (error instanceof WorkerTaskError && error.code === "overloaded");
             const safeError = buildSafeLifecycleErrorMeta(error);
-            if (shouldReportRequesterSettleWakeFailure(context, entry, safeError)) {
+            if (
+              !retryPreparation &&
+              shouldReportRequesterSettleWakeFailure(context, entry, safeError)
+            ) {
               params.warn("requester settle wake failed", {
                 error: safeError,
                 runId: maskLifecycleIdentifier(runId, "run"),
@@ -509,35 +668,51 @@ export function scheduleRequesterSettleWake(
               });
             }
             const current = params.runs.get(runId);
+            const currentWake = current?.requesterSettleWake;
             if (
               getPendingWakeCommit(context, entry) ||
+              !currentWake ||
               !admittedWake ||
               !isSameSubagentRunOwner(current, entry) ||
-              current?.requesterSettleWake?.rearmGeneration !== admittedWake.rearmGeneration ||
+              !hasSameRequesterWakeCohort(current, admittedWake) ||
               !isSourceCurrent()
             ) {
               return;
             }
+            // Deferred preparation is not a delivery attempt. Keep the same cohort,
+            // replay identity, and counters; the existing durable timer retries it.
+            const retryState =
+              retryPreparation ||
+              (Boolean(partition?.pending.length) && !currentWake.partitionRunIds)
+                ? deferRequesterSettleWakePreparation(readSharedBatchState(admittedBatch))
+                : undefined;
             try {
               await commitRequesterWake(
                 context,
                 admittedBatch,
                 admittedWake.rearmGeneration,
                 (members, episode) =>
-                  completeRequesterSettleWakeBatch(
-                    context,
-                    members,
-                    stateContext,
-                    episode,
-                    admittedWake.rearmGeneration,
-                    {
-                      delivered: false,
-                      path: "none",
-                      error: safeError.message,
-                    },
-                  ),
+                  retryState
+                    ? commitRequesterSettleWakeMutation(
+                        context,
+                        members,
+                        { kind: "transition", state: retryState },
+                        stateContext,
+                        episode,
+                      )
+                    : completeRequesterSettleWakeBatch(
+                        context,
+                        members,
+                        stateContext,
+                        episode,
+                        admittedWake.rearmGeneration,
+                        {
+                          delivered: false,
+                          path: "none",
+                          error: safeError.message,
+                        },
+                      ),
                 true,
-                false,
                 stateContext,
               );
             } catch (settleError) {
@@ -561,9 +736,7 @@ export function scheduleRequesterSettleWake(
       .finally(() => {
         entry = currentSubagentRunOrObserved(params.runs, entry);
         context.unmarkRequesterSettleWakeRunScheduled(entry);
-        const wasRearmedWhileRunning = context.pendingRequesterSettleWakeRearms.delete(
-          getSubagentRunRuntimeKey(entry),
-        );
+        const wasRearmedWhileRunning = context.pendingRequesterSettleWakeRearms.delete(runtimeKey);
         if (hasRetainedWake(context, entry)) {
           if (wasRearmedWhileRunning) {
             scheduleRequesterSettleWake(context, runId, entry, stateContext);

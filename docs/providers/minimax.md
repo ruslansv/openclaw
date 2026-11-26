@@ -19,19 +19,20 @@ Referral link for MiniMax Coding Plan (10% off): [MiniMax Coding Plan](https://p
 
 ## Built-in catalog
 
-| Model                    | Type             | Description                              |
-| ------------------------ | ---------------- | ---------------------------------------- |
-| `MiniMax-M3`             | Chat (reasoning) | Default hosted reasoning model           |
-| `MiniMax-M2.7`           | Chat (reasoning) | Previous hosted reasoning model          |
-| `MiniMax-M2.7-highspeed` | Chat (reasoning) | Faster M2.7 reasoning tier               |
-| `MiniMax-VL-01`          | Vision           | Image understanding model                |
-| `image-01`               | Image generation | Text-to-image and image-to-image editing |
-| `music-2.6`              | Music generation | Default music model                      |
-| `MiniMax-Hailuo-2.3`     | Video generation | Text-to-video and image-to-video flows   |
+| Model                        | Type             | Description                               |
+| ---------------------------- | ---------------- | ----------------------------------------- |
+| `MiniMax-M3`                 | Chat (reasoning) | Default hosted reasoning model            |
+| `MiniMax-M3.1-Flash-Preview` | Chat (reasoning) | Token Plan preview with adjustable effort |
+| `MiniMax-VL-01`              | Vision           | Image understanding model                 |
+| `image-01`                   | Image generation | Text-to-image and image-to-image editing  |
+| `music-2.6`                  | Music generation | Default music model                       |
+| `MiniMax-Hailuo-2.3`         | Video generation | Text-to-video and image-to-video flows    |
 
 Model refs follow the auth path: `minimax/<model>` for API-key setups, `minimax-portal/<model>` for OAuth setups.
 
-MiniMax M3 is a preferred [Code Mode](/tools/code-mode) model on both API-key and OAuth routes. With no global Code Mode setting, the automatic tier can engage it; explicit agent or model settings still take precedence.
+`MiniMax-M3.1-Flash-Preview` supports text and image input with a 1,000,000-token context window. MiniMax currently offers it only through Token Plan and MiniMax Code; availability depends on your account. Its bundled cost fields are zero because MiniMax has not published per-token pricing for the preview, not because the service is free. `MiniMax-M3` remains the default model.
+
+MiniMax M3 and M3.1 Flash Preview are preferred [Code Mode](/tools/code-mode) models on both API-key and OAuth routes. With no global Code Mode setting, the automatic tier can engage it; explicit agent or model settings still take precedence.
 
 ## Getting started
 
@@ -77,6 +78,8 @@ MiniMax M3 is a preferred [Code Mode](/tools/code-mode) model on both API-key an
     <Note>
     OAuth setups use the `minimax-portal` provider id. Model refs follow the form `minimax-portal/MiniMax-M3`.
     </Note>
+
+    OpenClaw refreshes expired OAuth access tokens at the regional MiniMax account endpoint that issued them. It refuses the refresh, and asks you to run `openclaw models auth login --provider minimax-portal` again, when the saved sign-in predates refresh support (it does not record its region) or when `models.providers.minimax-portal.baseUrl` now points to the other region.
 
   </Tab>
 
@@ -140,24 +143,6 @@ MiniMax M3 is a preferred [Code Mode](/tools/code-mode) model on both API-key an
                 compat: { codeMode: "preferred" },
                 cost: { input: 0.6, output: 2.4, cacheRead: 0.12, cacheWrite: 0 },
                 contextWindow: 1000000,
-                maxTokens: 131072,
-              },
-              {
-                id: "MiniMax-M2.7",
-                name: "MiniMax M2.7",
-                reasoning: true,
-                input: ["text"],
-                cost: { input: 0.3, output: 1.2, cacheRead: 0.06, cacheWrite: 0.375 },
-                contextWindow: 204800,
-                maxTokens: 131072,
-              },
-              {
-                id: "MiniMax-M2.7-highspeed",
-                name: "MiniMax M2.7 Highspeed",
-                reasoning: true,
-                input: ["text"],
-                cost: { input: 0.6, output: 2.4, cacheRead: 0.06, cacheWrite: 0.375 },
-                contextWindow: 204800,
                 maxTokens: 131072,
               },
             ],
@@ -302,10 +287,10 @@ The MiniMax plugin registers image understanding separately from the text catalo
 
 | Provider ID      | Default image model | PDF text extraction |
 | ---------------- | ------------------- | ------------------- |
-| `minimax`        | `MiniMax-VL-01`     | `MiniMax-M2.7`      |
-| `minimax-portal` | `MiniMax-VL-01`     | `MiniMax-M2.7`      |
+| `minimax`        | `MiniMax-VL-01`     | `MiniMax-M3`        |
+| `minimax-portal` | `MiniMax-VL-01`     | `MiniMax-M3`        |
 
-That is why automatic media routing can use MiniMax image understanding even when the bundled text-provider catalog also includes M3 image-capable chat refs. PDF understanding uses `MiniMax-M2.7` for text extraction only; MiniMax does not register a PDF-to-image conversion path.
+That is why automatic media routing can use MiniMax image understanding even when the bundled text-provider catalog also includes M3 image-capable chat refs. PDF understanding uses `MiniMax-M3` for text extraction only; MiniMax does not register a PDF-to-image conversion path.
 
 ### Web search
 
@@ -343,13 +328,16 @@ See [MiniMax Search](/tools/minimax-search) for full web search configuration an
   <Accordion title="Thinking defaults">
     On `api: "anthropic-messages"`, OpenClaw injects `thinking: { type: "disabled" }` for MiniMax M2.x models unless an earlier wrapper already set the `thinking` field in the payload. This prevents M2.x's streaming endpoint from emitting `reasoning_content` in OpenAI-style delta chunks, which would leak internal reasoning into visible output.
 
-    MiniMax-M3 (and M3.x) is exempt: M3 returns an empty `content` array with `stop_reason: "end_turn"` when thinking is disabled, so OpenClaw removes the implicit disabled default for M3 and, when a thinking level is set, forces `thinking: { type: "adaptive" }` instead.
+    MiniMax-M3 is exempt: M3 returns an empty `content` array with `stop_reason: "end_turn"` when thinking is disabled, so OpenClaw removes the implicit disabled default for M3 and, when a thinking level is set, forces `thinking: { type: "adaptive" }` instead.
+
+    `MiniMax-M3.1-Flash-Preview` requires adaptive thinking. OpenClaw sends the selected level as `output_config.effort`; `/think low` through `/think max` select its five supported efforts. The default is `max`, and `off` is not offered because MiniMax rejects disabled thinking with HTTP 400. See [MiniMax's Anthropic API contract](https://platform.minimax.io/docs/api-reference/text-anthropic-api).
 
     Available thinking levels per model family:
 
     | Model family   | Levels                                   | Default    |
     | -------------- | ----------------------------------------- | ---------- |
     | `MiniMax-M3`   | `off`, `adaptive`                        | `adaptive` |
+    | `MiniMax-M3.1-Flash-Preview` | `low`, `medium`, `high`, `xhigh`, `max` | `max` |
     | `MiniMax-M2.x` | `off`, `minimal`, `low`, `medium`, `high` | `off`      |
 
   </Accordion>
@@ -359,7 +347,7 @@ See [MiniMax Search](/tools/minimax-search) for full web search configuration an
   </Accordion>
 
   <Accordion title="Fallback example">
-    **Best for:** keep your strongest latest-generation model as primary, fail over to MiniMax M2.7. Example below uses Opus as a concrete primary; swap to your preferred latest-gen primary model.
+    **Best for:** keep your strongest latest-generation model as primary, fail over to MiniMax M3. Example below uses Opus as a concrete primary; swap to your preferred latest-gen primary model.
 
     ```json5
     {
@@ -368,11 +356,11 @@ See [MiniMax Search](/tools/minimax-search) for full web search configuration an
         defaults: {
           models: {
             "anthropic/claude-opus-4-6": { alias: "primary" },
-            "minimax/MiniMax-M2.7": { alias: "minimax" },
+            "minimax/MiniMax-M3": { alias: "minimax" },
           },
           model: {
             primary: "anthropic/claude-opus-4-6",
-            fallbacks: ["minimax/MiniMax-M2.7"],
+            fallbacks: ["minimax/MiniMax-M3"],
           },
         },
       },
@@ -393,8 +381,8 @@ See [MiniMax Search](/tools/minimax-search) for full web search configuration an
 
 ## Notes
 
-- Default chat model: `MiniMax-M3`. Alternate chat models: `MiniMax-M2.7`, `MiniMax-M2.7-highspeed`
-- Onboarding and direct API-key setup write model definitions for M3 and both M2.7 variants
+- Default chat model: `MiniMax-M3`. Alternate chat model: `MiniMax-M3.1-Flash-Preview`. MiniMax retired the M2 generation (M2 through M2.7); requests to those ids return 404, and OpenClaw no longer lists them even though MiniMax's model list still does.
+- Onboarding and direct API-key setup write model definitions for M3
 - Image understanding uses the plugin-owned `MiniMax-VL-01` media provider
 - Update pricing values in `models.json` if you need exact cost tracking
 - Use `openclaw models list` to confirm the current provider id, then switch with `openclaw models set minimax/MiniMax-M3` or `openclaw models set minimax-portal/MiniMax-M3`
@@ -415,8 +403,8 @@ See [Model providers](/concepts/model-providers) for provider rules.
 
     Make sure the model id is **case-sensitive**:
 
-    - API-key path: `minimax/MiniMax-M3`, `minimax/MiniMax-M2.7`, or `minimax/MiniMax-M2.7-highspeed`
-    - OAuth path: `minimax-portal/MiniMax-M3`, `minimax-portal/MiniMax-M2.7`, or `minimax-portal/MiniMax-M2.7-highspeed`
+    - API-key path: `minimax/MiniMax-M3` or `minimax/MiniMax-M3.1-Flash`
+    - OAuth path: `minimax-portal/MiniMax-M3` or `minimax-portal/MiniMax-M3.1-Flash`
 
     Then recheck with:
 

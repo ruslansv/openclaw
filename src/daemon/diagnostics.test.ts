@@ -1,3 +1,4 @@
+import { execFileSync, spawnSync } from "node:child_process";
 // Daemon diagnostics tests cover service diagnostic collection and formatting.
 import fs from "node:fs";
 import fsPromises from "node:fs/promises";
@@ -39,10 +40,10 @@ describe("readLastGatewayErrorLine", () => {
     fs.mkdirSync(stateLogs.logDir, { recursive: true });
     fs.mkdirSync(launchdLogs.logDir, { recursive: true });
     fs.writeFileSync(stateLogs.stderrPath, "failed to bind gateway socket stale\n", "utf8");
-    fs.writeFileSync(launchdLogs.stdoutPath, "gateway stdout current\n", "utf8");
+    fs.writeFileSync(launchdLogs.stdoutPath, "Gateway failed to start: current failure\n", "utf8");
 
     await expect(readLastGatewayErrorLine(env, { platform: "darwin" })).resolves.toBe(
-      "gateway stdout current",
+      "Gateway failed to start: current failure",
     );
   });
 
@@ -80,9 +81,7 @@ describe("readLastGatewayErrorLine", () => {
       "utf8",
     );
 
-    await expect(readLastGatewayErrorLine(env, { platform: "linux" })).resolves.toBe(
-      "gateway stdout current",
-    );
+    await expect(readLastGatewayErrorLine(env, { platform: "linux" })).resolves.toBeNull();
   });
 
   it("ignores a matching partial line at the bounded tail boundary", async () => {
@@ -98,9 +97,7 @@ describe("readLastGatewayErrorLine", () => {
       "utf8",
     );
 
-    await expect(readLastGatewayErrorLine(env, { platform: "linux" })).resolves.toBe(
-      "gateway stdout current",
-    );
+    await expect(readLastGatewayErrorLine(env, { platform: "linux" })).resolves.toBeNull();
   });
 
   it("fills short positional reads before decoding the tail", async () => {
@@ -142,18 +139,49 @@ describe("readLastGatewayErrorLine", () => {
       "parse/handle error: Error: ENOSPC: no space left on device, write",
     );
   });
-
-  it("does not return a generic log tail when a pattern match is required", async () => {
-    const stateDir = makeTempStateDir();
-    const homeDir = makeTempStateDir();
-    const env = { HOME: homeDir, OPENCLAW_STATE_DIR: stateDir };
-    const stateLogs = resolveGatewayLogPaths(env);
-    fs.mkdirSync(stateLogs.logDir, { recursive: true });
-    fs.writeFileSync(stateLogs.stdoutPath, "gateway stdout current\n", "utf8");
-    fs.writeFileSync(stateLogs.stderrPath, "routine gateway stderr\n", "utf8");
-
-    await expect(
-      readLastGatewayErrorLine(env, { platform: "linux", requirePatternMatch: true }),
-    ).resolves.toBeNull();
-  });
 });
+
+const FIFO = Symbol("writerless FIFO");
+const blocked = "gateway start blocked";
+const bindError = "failed to bind gateway socket";
+for (const [name, stdout, stderr, expected] of [
+  ["stdout FIFO", FIFO, bindError, bindError],
+  ["stderr FIFO", blocked, FIFO, blocked],
+] as const) {
+  it.skipIf(process.platform === "win32" && (stdout === FIFO || stderr === FIFO))(name, () => {
+    const root = makeTempStateDir();
+    const env = { HOME: root, OPENCLAW_STATE_DIR: path.join(root, "state") };
+    const paths = resolveGatewayLogPaths(env);
+    fs.mkdirSync(paths.logDir, { recursive: true });
+    for (const key of ["stdoutPath", "stderrPath"] as const) {
+      const value = key === "stdoutPath" ? stdout : stderr;
+      if (value === FIFO) {
+        execFileSync("mkfifo", [paths[key]]);
+      } else if (value !== undefined) {
+        fs.writeFileSync(paths[key], value);
+      }
+    }
+    // Bound native FIFO opens outside the test worker, including on a regressed reader.
+    const probe = spawnSync(
+      process.execPath,
+      [
+        `--import=${new URL("../../scripts/tsx.mjs", import.meta.url).href}`,
+        "--input-type=module",
+        "-e",
+        `
+        import { readLastGatewayErrorLine } from ${JSON.stringify(new URL("./diagnostics.ts", import.meta.url).href)};
+        console.log(JSON.stringify(await readLastGatewayErrorLine(${JSON.stringify(env)}, { platform: "linux" })));
+      `,
+      ],
+      { encoding: "utf8", timeout: 5_000 },
+    );
+    expect([probe.error, probe.status]).toEqual([undefined, 0]);
+    expect(JSON.parse(probe.stdout)).toEqual(expected);
+    expect(probe.stdout).not.toContain("synthetic-private-host");
+    for (const key of ["stdoutPath", "stderrPath"] as const) {
+      if ((key === "stdoutPath" ? stdout : stderr) === FIFO) {
+        expect(fs.lstatSync(paths[key]).isFIFO()).toBe(true);
+      }
+    }
+  });
+}

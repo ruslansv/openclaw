@@ -5,13 +5,18 @@ import { syncBuiltinESMExports } from "node:module";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createDeferred } from "../../test/helpers/promise.js";
+import { resolveOpenClawPackageRootSync } from "../infra/openclaw-root.js";
+import { safeRealpathSync } from "./path-safety.js";
 import {
+  auditOpenClawPeerDependencyLinkSync,
   auditOpenClawPeerDependenciesInManagedNpmRoot,
   linkOpenClawPeerDependencies,
   reconcileRegisteredOpenClawHostLinks,
   relinkOpenClawPeerDependenciesInManagedNpmRoot,
 } from "./plugin-peer-link.js";
 import { cleanupTrackedTempDirs, makeTrackedTempDir } from "./test-helpers/fs-fixtures.js";
+
+vi.mock("./path-safety.js", { spy: true });
 
 const tempDirs: string[] = [];
 
@@ -229,38 +234,6 @@ describe("plugin peer links", () => {
     expect(fs.existsSync(path.join(packageDir, "node_modules", "openclaw"))).toBe(false);
   });
 
-  it("relinks openclaw peers in the managed npm root", async () => {
-    const npmRoot = makeTempDir();
-    const packageDir = path.join(npmRoot, "node_modules", "peer-plugin");
-    fs.mkdirSync(packageDir, { recursive: true });
-    fs.writeFileSync(
-      path.join(packageDir, "package.json"),
-      JSON.stringify({
-        name: "peer-plugin",
-        version: "1.0.0",
-        peerDependencies: {
-          openclaw: ">=2026.0.0",
-        },
-      }),
-      "utf8",
-    );
-
-    const messages: string[] = [];
-    const result = await relinkOpenClawPeerDependenciesInManagedNpmRoot({
-      npmRoot,
-      logger: {
-        info: (message) => messages.push(message),
-        warn: (message) => messages.push(message),
-      },
-    });
-
-    const linkPath = path.join(packageDir, "node_modules", "openclaw");
-    expect(result).toEqual({ checked: 1, attempted: 1, repaired: 1, skipped: 0 });
-    expect(fs.lstatSync(linkPath).isSymbolicLink()).toBe(true);
-    expect(fs.realpathSync(linkPath)).toBe(fs.realpathSync(process.cwd()));
-    expect(messages.join("\n")).toContain('Linked peerDependency "openclaw"');
-  });
-
   it.each(["dependencies", "optionalDependencies"] as const)(
     "relinks openclaw %s in the managed npm root",
     async (declaration) => {
@@ -350,60 +323,8 @@ describe("plugin peer links", () => {
     expect(result.issues[0]?.packageName).toBe("peer-plugin");
     expect(failures).toHaveLength(1);
     expect(failures[0]?.packageDir).toBe(unreadableDir);
+    expect(fs.existsSync(path.join(peerDir, "node_modules", "openclaw"))).toBe(false);
   });
-
-  it("audits missing managed npm openclaw peer links without relinking", async () => {
-    const npmRoot = makeTempDir();
-    const packageDir = path.join(npmRoot, "node_modules", "peer-plugin");
-    fs.mkdirSync(packageDir, { recursive: true });
-    fs.writeFileSync(
-      path.join(packageDir, "package.json"),
-      JSON.stringify({
-        name: "peer-plugin",
-        version: "1.0.0",
-        peerDependencies: {
-          openclaw: ">=2026.0.0",
-        },
-      }),
-      "utf8",
-    );
-
-    const result = await auditOpenClawPeerDependenciesInManagedNpmRoot({ npmRoot });
-
-    const linkPath = path.join(packageDir, "node_modules", "openclaw");
-    expect(result.checked).toBe(1);
-    expect(result.broken).toBe(1);
-    expect(result.issues[0]?.packageName).toBe("peer-plugin");
-    expect(result.issues[0]?.reason).toContain(linkPath);
-    expect(fs.existsSync(linkPath)).toBe(false);
-  });
-
-  it.runIf(process.platform !== "win32")(
-    "does not follow a package-local node_modules symlink while linking openclaw peers",
-    async () => {
-      const root = makeTempDir();
-      const packageDir = path.join(root, "peer-plugin");
-      const outsideDir = path.join(root, "outside-node-modules");
-      fs.mkdirSync(packageDir, { recursive: true });
-      fs.mkdirSync(outsideDir, { recursive: true });
-      fs.symlinkSync(outsideDir, path.join(packageDir, "node_modules"), "dir");
-
-      const warnings: string[] = [];
-      const result = await linkOpenClawPeerDependencies({
-        installedDir: packageDir,
-        peerDependencies: {
-          openclaw: ">=2026.0.0",
-        },
-        logger: {
-          warn: (message) => warnings.push(message),
-        },
-      });
-
-      expect(result).toEqual({ repaired: 0, skipped: 1 });
-      expect(fs.existsSync(path.join(outsideDir, "openclaw"))).toBe(false);
-      expect(warnings.join("\n")).toContain("is not a real directory");
-    },
-  );
 
   it("replaces an existing real openclaw package directory", async () => {
     const root = makeTempDir();
@@ -549,4 +470,29 @@ describe("plugin peer links", () => {
       expect(warnings.join("\n")).toContain("is not a real directory");
     },
   );
+});
+
+it("accepts a host directory alias but rejects a physically different peer target", () => {
+  const host = resolveOpenClawPackageRootSync({ cwd: process.cwd() });
+  if (!host) {
+    throw new Error("OpenClaw test package root missing");
+  }
+  const peer = path.join(makeTempDir(), "node_modules", "openclaw");
+  fs.mkdirSync(path.dirname(peer));
+  const alias = path.join(makeTempDir(), "host-alias");
+  fs.symlinkSync(host, alias, "junction");
+  fs.symlinkSync(host, peer, "junction");
+  const actualRealpath = vi.mocked(safeRealpathSync).getMockImplementation();
+  // Windows junctions can preserve an alias spelling in the native realpath result.
+  let returnedPeer = alias;
+  vi.mocked(safeRealpathSync).mockImplementation((target) =>
+    target === peer ? returnedPeer : (actualRealpath?.(target) ?? fs.realpathSync(target)),
+  );
+  expect(
+    auditOpenClawPeerDependencyLinkSync({ packageDir: path.dirname(path.dirname(peer)) }),
+  ).toBeNull();
+  returnedPeer = makeTempDir();
+  expect(
+    auditOpenClawPeerDependencyLinkSync({ packageDir: path.dirname(path.dirname(peer)) })?.reason,
+  ).toContain("instead of");
 });

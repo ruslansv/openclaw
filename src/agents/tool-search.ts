@@ -5,7 +5,12 @@ import { Type } from "typebox";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import type { HookContext } from "./agent-tools.before-tool-call.js";
 import type { AgentToolResult, AgentToolUpdateCallback } from "./runtime/index.js";
+import {
+  attachInternalToolResultContentSource,
+  copyInternalToolResultState,
+} from "./runtime/internal-hooks.js";
 import { resolveToolResultFailureKind } from "./tool-result-error.js";
+import type { ToolResultBudget } from "./tool-result-limits.js";
 import {
   applyToolCatalogCompaction,
   isDirectVisibleCatalogTool,
@@ -141,6 +146,7 @@ function compactBatchCandidate(candidate: ToolSearchCandidate): ToolSearchCandid
 function formatToolSearchBatchResponse(
   results: ToolSearchBatchGroup[],
   networkContent: boolean,
+  budget?: ToolResultBudget,
 ): AgentToolResult<{
   results: ToolSearchBatchGroup[];
   truncated?: true;
@@ -159,8 +165,10 @@ function formatToolSearchBatchResponse(
   let truncated = bounded.some((result) => result.truncated);
   const render = () => ({ results: bounded, ...(truncated ? { truncated: true as const } : {}) });
   let payload = render();
-  let { text } = renderToolSearchControlText(JSON.stringify(payload, null, 2), networkContent);
-  while (text.length > MAX_TOOL_SEARCH_BATCH_RESPONSE_CHARS) {
+  let rendered = renderToolSearchControlText(JSON.stringify(payload, null, 2), networkContent, {
+    budget,
+  });
+  while (rendered.truncated || rendered.text.length > MAX_TOOL_SEARCH_BATCH_RESPONSE_CHARS) {
     let removable: ToolSearchBatchGroup | undefined;
     for (const group of bounded) {
       if (group.candidates.length === 0) {
@@ -184,9 +192,12 @@ function formatToolSearchBatchResponse(
     removable.truncated = true;
     truncated = true;
     payload = render();
-    ({ text } = renderToolSearchControlText(JSON.stringify(payload, null, 2), networkContent));
+    rendered = renderToolSearchControlText(JSON.stringify(payload, null, 2), networkContent, {
+      budget,
+    });
   }
-  return textResult(text, payload);
+  const result = textResult(rendered.text, payload);
+  return networkContent ? attachInternalToolResultContentSource(result, "network") : result;
 }
 
 function shouldExposeControlTool(name: string, mode: ToolSearchMode): boolean {
@@ -223,7 +234,7 @@ export function createToolSearchTools(ctx: ToolSearchToolContext): AnyAgentTool[
       name: TOOL_SEARCH_RAW_TOOL_NAME,
       label: "Tool Search",
       description:
-        "Search the effective Tool Search catalog. Pass query for one search or queries for several independent searches in one call; a non-empty query joins a non-empty batch first, with its own limit. Batch results stay grouped in request order. Queries must be in English: matching is lexical against tool names and descriptions, which are written in English, so another language will usually match nothing. Pass an exact result id or name to tool_call; use tool_describe only when you need its input schema.",
+        "Search the effective Tool Search catalog. Pass query for one search or queries for several independent searches in one call; a non-empty query joins a non-empty batch first, with its own limit. Batch results stay grouped in request order. Queries must be in English: matching is lexical against tool names and descriptions, which are written in English, so another language will usually match nothing. Pass an exact result id or name to dispatch_action; use tool_describe only when you need its input schema.",
       parameters: Type.Object({
         query: Type.Optional(
           Type.Union([Type.String(), Type.Null()], {
@@ -274,7 +285,7 @@ export function createToolSearchTools(ctx: ToolSearchToolContext): AnyAgentTool[
               parentToolCallId: toolCallId,
             }),
             runtime,
-            { parentToolCallId: toolCallId },
+            { parentToolCallId: toolCallId, allowPartial: true },
           );
         }
         const results = await Promise.all(
@@ -286,7 +297,11 @@ export function createToolSearchTools(ctx: ToolSearchToolContext): AnyAgentTool[
             }),
           })),
         );
-        return formatToolSearchBatchResponse(results, runtime.hasNetworkContent(toolCallId));
+        return formatToolSearchBatchResponse(
+          results,
+          runtime.hasNetworkContent(toolCallId),
+          runtime.resultBudget,
+        );
       },
     },
     {
@@ -302,7 +317,7 @@ export function createToolSearchTools(ctx: ToolSearchToolContext): AnyAgentTool[
         formatToolSearchControlResult(
           await runtime.describe(readToolSearchId(args), { parentToolCallId: toolCallId }),
           runtime,
-          { parentToolCallId: toolCallId },
+          { parentToolCallId: toolCallId, allowPartial: true },
         ),
     },
     {
@@ -339,23 +354,27 @@ export function createToolSearchTools(ctx: ToolSearchToolContext): AnyAgentTool[
             onUpdate,
           });
           const { id, name, source } = callResult.tool;
-          // Invocation results need identity, not another copy of the discovery metadata.
-          // Keep full metadata in details for callers and the unchanged target result on both surfaces.
-          const wrappedResult = {
-            ...formatToolSearchControlResult(
-              { tool: { id, name, source }, result: callResult.result },
-              runtime,
-              { parentToolCallId: toolCallId },
-            ),
-            details: callResult,
-          };
-          const failureKind = resolveToolResultFailureKind(callResult.result);
-          if (!failureKind) {
-            return wrappedResult;
+          const { details: _details, ...modelResult } = callResult.result;
+          const images = callResult.result.content.filter((block) => block.type === "image");
+          if (images.length > 0) {
+            modelResult.content = modelResult.content.filter((block) => block.type !== "image");
           }
+          // Invocation results need identity, not another copy of the discovery metadata.
+          // Keep the full target result in details; forward its already-projected images as content.
+          // Compact: indenting would escape and re-indent target text the model already reads,
+          // spending the shared output cap on whitespace.
+          const controlResult = formatToolSearchControlResult(
+            { tool: { id, name, source }, result: modelResult },
+            runtime,
+            { parentToolCallId: toolCallId, images, compact: true },
+          );
+          const failureKind = resolveToolResultFailureKind(callResult.result);
           // Keep the model-visible `{ tool, result }` envelope stable while the
           // outer lifecycle reads its own canonical failure marker from details.
-          return { ...wrappedResult, details: { ...callResult, status: failureKind } };
+          return copyInternalToolResultState(controlResult, {
+            ...controlResult,
+            details: failureKind ? { ...callResult, status: failureKind } : callResult,
+          });
         } catch (error) {
           throw formatToolSearchControlError(error, runtime, toolCallId, signal ?? ctx.abortSignal);
         }

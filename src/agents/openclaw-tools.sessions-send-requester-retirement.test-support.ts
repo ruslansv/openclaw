@@ -8,6 +8,7 @@ import {
   createOperatorClient,
 } from "../gateway/server-plugin-in-process-dispatch.test-support.js";
 import { emitAgentEvent } from "../infra/agent-events.js";
+import { sqliteWorkerOwnerProbe as probe } from "../infra/sqlite-worker-owner-probe.test-support.js";
 import { withPluginRuntimeGatewayRequestScope } from "../plugins/runtime/gateway-request-scope.js";
 import { createDeferredCore } from "../shared/deferred.js";
 import * as stateWorker from "../state/openclaw-state-worker-store.js";
@@ -45,6 +46,33 @@ export type GatewayCall = {
   params?: Record<string, unknown>;
   onAccepted?: (payload: unknown) => void;
 };
+
+/** End through the real lifecycle and wait for the persisted terminal registry row. */
+export async function endChildRun(
+  runId: string,
+  childSessionKey: string,
+  terminalReply: { disposition: "visible"; text: string },
+) {
+  let stop = () => {};
+  const ended = new Promise<void>((resolve) => {
+    stop = subscribeSubagentRunChanges("persistence", () => {
+      if (getSubagentRunByRunId(runId)?.execution.endedAt !== undefined) {
+        resolve();
+      }
+    });
+  });
+  emitAgentEvent({
+    runId,
+    sessionKey: childSessionKey,
+    stream: "lifecycle",
+    data: { phase: "end", endedAt: Date.now(), terminalReply },
+  });
+  try {
+    await ended;
+  } finally {
+    stop();
+  }
+}
 
 /** Reuse the coordination suite's transport and state fixture for post-commit retirement. */
 export function registerSessionsSendRequesterRetirementTests({
@@ -129,6 +157,8 @@ export function registerSessionsSendRequesterRetirementTests({
         await registerSubagentRun({
           runId,
           childSessionKey,
+          childAgentId: "main",
+          sessionEntry: { sessionId: childSessionId },
           requesterSessionKey,
           requesterDisplayKey: requesterSessionKey,
           requesterAgentId: "main",
@@ -170,29 +200,20 @@ export function registerSessionsSendRequesterRetirementTests({
         requesterRetired = true;
         admission.close();
       };
-      const execute = stateWorker.runOpenClawStateWorkerOperation;
-      const retireBeforePublication = vi
-        .spyOn(stateWorker, "runOpenClawStateWorkerOperation")
-        .mockImplementation((owner, run, options) =>
-          execute(
-            owner,
-            (scope) =>
-              run({
-                execute: async (command, executeOptions) => {
-                  const result = await scope.execute(command, executeOptions);
-                  if (
-                    retirement === "before publication" &&
-                    !requesterRetired &&
-                    command.type === "subagents.persistChanges"
-                  ) {
-                    retireRequester();
-                  }
-                  return result;
-                },
-              }),
-            options,
-          ),
-        );
+      const retireBeforePublication = probe.command(
+        stateWorker,
+        async (command, executeOptions, scope) => {
+          const result = await scope.execute(command, executeOptions);
+          if (
+            retirement === "before publication" &&
+            !requesterRetired &&
+            command.type === "subagents.persistChanges"
+          ) {
+            retireRequester();
+          }
+          return result;
+        },
+      );
       const stopRetiring = subscribeSubagentRunChanges("persistence", () => {
         if (
           retirement === "after publication" &&
@@ -519,21 +540,30 @@ export function registerSessionsSendRequesterRetirementTests({
         "The first accepted result must retain its completion owner",
       ).toBeDefined();
       await drainRootWork();
-      expect(
+      const readRequesterCalls = () =>
         calls.filter(
           (call) => call.method === "agent" && call.params?.sessionKey === requesterSessionKey,
-        ),
-      ).toHaveLength(0);
+        );
+      const firstRunId = children[firstIndex]!.runId;
+      const secondRunId = children[1 - firstIndex]!.runId;
+      expect(readRequesterCalls()).toHaveLength(1);
+      expect(readRequesterCalls()[0]?.params?.message).toContain(
+        `Watched child result ${firstRunId}`,
+      );
+      expect(readRequesterCalls()[0]?.params?.message).not.toContain(
+        `Watched child result ${secondRunId}`,
+      );
       childrenPending[1 - firstIndex]!.resolve();
       // The wait receipt must publish completion before its newly admitted roots can be drained.
       await withinTest(resultsDelivered.promise, signal);
       await settleSessionWork();
-      const requesterCalls = calls.filter(
-        (call) => call.method === "agent" && call.params?.sessionKey === requesterSessionKey,
+      const requesterCalls = readRequesterCalls();
+      expect(requesterCalls).toHaveLength(2);
+      expect(requesterCalls[1]?.params?.message).toContain(`Watched child result ${secondRunId}`);
+      expect(requesterCalls[1]?.params?.message).not.toContain(
+        `Watched child result ${firstRunId}`,
       );
-      expect(requesterCalls).toHaveLength(1);
       for (const { runId } of children) {
-        expect(requesterCalls[0]?.params?.message).toContain(`Watched child result ${runId}`);
         expect(getSubagentRunByRunId(runId)?.delivery?.status).toBe("delivered");
         expect(getSubagentRunByRunId(runId)?.requesterSettleWake).toBeUndefined();
         emitAgentEvent({
@@ -543,11 +573,7 @@ export function registerSessionsSendRequesterRetirementTests({
         });
       }
       await settleSessionWork();
-      expect(
-        calls.filter(
-          (call) => call.method === "agent" && call.params?.sessionKey === requesterSessionKey,
-        ),
-      ).toHaveLength(1);
+      expect(readRequesterCalls()).toHaveLength(2);
     } finally {
       stopRetiringTool();
       admission.close();

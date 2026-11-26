@@ -49,6 +49,21 @@ type Diagnostic = {
   title?: string;
 };
 const diagnostics: Diagnostic[] = [
+  {
+    name: "managed handoff filesystem identities",
+    phase: "requested",
+    reason: "managed-service-handoff-failed",
+    fact: {
+      check: "managed-service",
+      code: "managed-service-handoff-failed",
+      message:
+        "managed handoff lease database identity changed at /home/Private Operator/tmp/managed-update-handoffs.sqlite: " +
+        "path (recorded /Users/Private Operator/tmp/managed-update-handoffs.sqlite; current /home/Private Operator/tmp/managed-update-handoffs.sqlite); " +
+        "file identity (recorded 2096:3530466; current 2096:3530467). Run openclaw update repair.",
+    },
+    includes: ["managed-service-handoff-failed"],
+    excludes: ["Private Operator", "/home/", "/Users/"],
+  },
   ...["GLIBC_2.33", "GLIBC_2.2.5", "GLIBC_2.33-private", "GLIBC_PRIVATE"].map((version) => ({
     name: `snapshot loader ${version}`,
     phase: "candidate snapshot",
@@ -86,9 +101,9 @@ const diagnostics: Diagnostic[] = [
         : { affectedKey: "gateway.port", message: "Invalid configuration field" }),
     },
     includes: [
-      "gateway.*",
+      "gateway.port",
       "Invalid configuration field",
-      ...(candidate ? ["models.providers.*"] : []),
+      ...(candidate ? ["models.providers.<id>.apiKey"] : []),
     ],
     excludes: ["[redacted-diagnostic]", "private-tenant", "private rejected value"],
   })),
@@ -124,6 +139,8 @@ const diagnostics: Diagnostic[] = [
       ["code", "private-host.example:8123"],
       ["pluginId", "10.20.30.40"],
       ["affectedKey", "mcp.servers.private-host.example"],
+      ["affectedKey", "engines.private-host.example"],
+      ["affectedKey", "engines.node.private-host.example"],
       ["errorName", "PrivateTenantError"],
     ] as const
   ).map(([field, host]) => ({
@@ -206,6 +223,32 @@ it.each(diagnostics)("publishes only bounded diagnostic facts: $name", async (en
   if (entry.title) {
     expect(prepared.title).toContain(entry.title);
   }
+});
+
+it("keeps allowlisted stderr causes alongside a classified startup fact", async () => {
+  const prepared = await report({
+    steps: [
+      step("candidate-gateway-startup", {
+        failureFacts: [
+          {
+            check: "startupz",
+            code: "candidate-startup-failed",
+            message: "plugin load failed",
+            pluginId: "discord",
+          },
+        ],
+        stderrTail:
+          "EACCES: permission denied at /private/customer/plugin on private-host.example token=synthetic-secret",
+      }),
+    ],
+  });
+  expectText(
+    prepared.body,
+    [
+      "Failed phase candidate-gateway-startup: exit 1 (EACCES; Permission denied; plugin load failed: discord)",
+    ],
+    ["/private/customer", "private-host", "synthetic-secret"],
+  );
 });
 
 it("preserves classified destination ownership and recovery without exposing usernames", async () => {
@@ -557,14 +600,19 @@ const recoveryCases: RecoveryCase[] = [
     {
       healthy: false,
       code: "private-probe-identifier",
-      expected: "recovery probe failed (gateway-probe-failed)",
+      expected: "recovery check failed (gateway-probe-failed)",
     },
   ].map(({ healthy, code, expected }): RecoveryCase => ({
     name: `observed ${expected}`,
     recordedRun: {
       runId: attemptId,
       steps: [],
-      verification: { runningVersion: "2026.9.4", versionMatch: true, readyz: true, settled: true },
+      verification: {
+        runningVersion: "2026.9.4",
+        versionMatch: true,
+        readyz: true,
+        settled: true,
+      },
     },
     result: {
       reason: "post-update-plugins",

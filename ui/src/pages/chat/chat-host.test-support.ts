@@ -1,4 +1,5 @@
-import { onTestFinished, vi } from "vitest";
+import { expect, onTestFinished, vi } from "vitest";
+import { GATEWAY_STARTUP_ADMISSION_WAIT_MS } from "../../../../packages/gateway-protocol/src/startup-unavailable.js";
 import { createRequireRecord } from "../../../../test/helpers/record.js";
 import type { ModelCatalogEntry } from "../../api/types.ts";
 import { createChatSubmissions } from "../../app/chat-submissions.ts";
@@ -48,6 +49,24 @@ export function requestCalls<Call extends ReadonlyArray<unknown>>(
   method: string,
 ): Call[] {
   return Array.from(source.mock.calls).filter(([calledMethod]) => calledMethod === method);
+}
+
+export function expectRpc(
+  request: unknown,
+  method: string,
+  payload: unknown = expect.anything(),
+): void {
+  expect(request).toHaveBeenCalledWith(
+    method,
+    payload,
+    method === "chat.send"
+      ? {
+          timeoutMs: GATEWAY_STARTUP_ADMISSION_WAIT_MS,
+          signal: expect.any(AbortSignal),
+          retainSentResultOnAbort: true,
+        }
+      : { timeoutMs: 30_000 },
+  );
 }
 
 export const requireRecord = createRequireRecord("object", "expected-label");
@@ -128,7 +147,6 @@ type TestChatHost = Omit<ChatHost, "settings"> & {
   basePath: string;
   resourceBasePath: string;
   chatAvatarUrl: string | null;
-  chatAvatarSource?: string | null;
   chatAvatarStatus?: "none" | "local" | "remote" | "data" | null;
   chatAvatarReason?: string | null;
   chatComposerFallbackByScope: Record<string, ChatComposerMemoryFallback>;
@@ -271,7 +289,6 @@ export function makeChatHost(
     resourceBasePath: "",
     hello: sessionMutationGatewayHello(),
     chatAvatarUrl: null,
-    chatAvatarSource: null,
     chatAvatarStatus: null,
     chatAvatarReason: null,
     sessionsLoading: false,
@@ -303,6 +320,8 @@ export function makeChatHost(
         chatShowToolCalls: next.chatShowToolCalls,
         chatPersistCommentary: next.chatPersistCommentary,
         chatSendShortcut: next.chatSendShortcut,
+        chatBubbleSessionKeys: next.chatBubbleSessionKeys,
+        chatBubbleDisabledSessionKeys: next.chatBubbleDisabledSessionKeys,
       });
     }),
     ...hostOverrides,

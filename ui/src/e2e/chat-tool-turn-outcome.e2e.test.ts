@@ -210,7 +210,7 @@ suite.define(() => {
         ),
       ).toEqual([]);
 
-      const modeGroup = page.locator("wa-tab-group.chat-tool-card__modes");
+      const modeGroup = page.locator(".chat-tool-card__modes");
       await modeGroup.getByRole("tablist", { name: "Tool detail view" }).waitFor();
       const tabs = modeGroup.getByRole("tab");
       await expect.poll(() => tabs.count()).toBe(2);
@@ -261,6 +261,8 @@ suite.define(() => {
         failedTool(3),
         {
           role: "assistant",
+          provider: "openai",
+          model: "gpt-4.1",
           content: [{ type: "text", text: "Recovered on the next autonomous turn." }],
           timestamp: 4,
         },

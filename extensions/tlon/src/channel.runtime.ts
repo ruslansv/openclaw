@@ -18,7 +18,13 @@ import {
   ssrfPolicyFromDangerouslyAllowPrivateNetwork,
 } from "./urbit/context.js";
 import { urbitFetch } from "./urbit/fetch.js";
-import { buildMediaStory, sendDmWithStory, sendGroupMessageWithStory } from "./urbit/send.js";
+import { redactUrbitErrorText } from "./urbit/redact.js";
+import {
+  buildMediaStory,
+  sendClubMessageWithStory,
+  sendDmWithStory,
+  sendGroupMessageWithStory,
+} from "./urbit/send.js";
 import { markdownToStory } from "./urbit/story.js";
 import { uploadImageFromUrl } from "./urbit/upload.js";
 export { tlonSetupWizard } from "./setup-surface.js";
@@ -80,7 +86,8 @@ async function createHttpPokeApi(params: {
       try {
         if (!response.ok && response.status !== 204) {
           const errorText = await readResponseTextLimited(response, 16 * 1024);
-          throw new Error(`Poke failed: ${response.status} - ${errorText}`);
+          // Ship/proxy error bodies can reflect the session cookie; mask before throwing.
+          throw new Error(`Poke failed: ${response.status} - ${redactUrbitErrorText(errorText)}`);
         }
 
         return pokeId;
@@ -133,7 +140,6 @@ async function sendTlonOutbound(params: ChannelOutboundContext, kind: "text" | "
           {
             shipUrl: account.url,
             shipName: account.ship,
-            verbose: false,
             getCode: async () => account.code,
             dangerouslyAllowPrivateNetwork: account.dangerouslyAllowPrivateNetwork ?? undefined,
             assertDirectAdapterHandoff,
@@ -161,6 +167,9 @@ async function sendTlonOutbound(params: ChannelOutboundContext, kind: "text" | "
       story,
       kind,
     });
+  }
+  if (parsed.kind === "club") {
+    return await sendClubMessageWithStory({ api, fromShip, clubId: parsed.clubId, story, kind });
   }
   return await sendGroupMessageWithStory({
     api,

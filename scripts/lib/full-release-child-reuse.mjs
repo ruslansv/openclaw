@@ -257,19 +257,17 @@ function validateSelectionIdentity(selection, request) {
 }
 
 async function validateEvidence(selection, request, deps) {
-  requireEvidence(
-    selection.workflowSha === request.workflowSha,
-    `tooling ${selection.workflowSha} differs from current parent ${request.workflowSha}; same tooling is required`,
-  );
   validateSelectionIdentity(selection, request);
   const run = await deps.github(`actions/runs/${selection.runId}`);
   validateRun(run, selection, request);
-  const lineage = await deps.github(`compare/${selection.workflowSha}...main?per_page=1`);
-  requireEvidence(
-    ["ahead", "identical"].includes(lineage?.status) &&
-      lineage.merge_base_commit?.sha === selection.workflowSha,
-    "workflow SHA is not a main ancestor",
-  );
+  if (selection.workflowSha !== request.targetSha) {
+    const lineage = await deps.github(`compare/${selection.workflowSha}...main?per_page=1`);
+    requireEvidence(
+      ["ahead", "identical"].includes(lineage?.status) &&
+        lineage.merge_base_commit?.sha === selection.workflowSha,
+      "workflow SHA is not a main ancestor or the candidate SHA",
+    );
+  }
   const artifact = await deps.github(`actions/artifacts/${String(selection.artifact.id)}`);
   requireEvidence(
     canonical(artifactIdentity(artifact, request, run, deps.now)) === canonical(selection.artifact),
@@ -444,14 +442,6 @@ export async function discoverReusableReleaseChild(request, deps = {}) {
         skip("target receipt absent");
         continue;
       }
-      // Older tooling cannot pass validation; keep it off the full-validation budget.
-      if (run.head_sha !== request.workflowSha) {
-        skip("other tooling");
-        report(
-          `run ${run.id} ${run.display_title}: rejected: tooling ${run.head_sha} differs from current parent ${request.workflowSha}; same tooling is required`,
-        );
-        continue;
-      }
       evaluated += 1;
       requireEvidence(matching.length === 1, "receipt artifact is ambiguous");
       const selection = {
@@ -470,7 +460,7 @@ export async function discoverReusableReleaseChild(request, deps = {}) {
         inputs: normalized.inputs,
       };
       const verified = await validateEvidence(selection, normalized, resolved);
-      report(`run ${run.id} ${run.display_title}: reused: verified receipt and same tooling`);
+      report(`run ${run.id} ${run.display_title}: reused: verified child receipt`);
       summary(true);
       return verified.selection;
     } catch (error) {

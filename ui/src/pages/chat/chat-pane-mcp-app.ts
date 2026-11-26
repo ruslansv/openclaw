@@ -3,7 +3,7 @@ import { MCP_APP_OPEN_EVENT, type McpAppOpenDetail } from "../../components/mcp-
 import {
   MCP_APP_RESOURCE_MENTION_EVENT,
   type McpAppResourceMentionDetail,
-} from "../../components/mcp-app-resources.ts";
+} from "../../components/mcp-app-resources.tsx";
 import {
   WIDGET_PROMPT_EVENT,
   MCP_APP_CONTEXT_EVENT,
@@ -17,13 +17,16 @@ import {
 import { t } from "../../i18n/index.ts";
 import { registerMcpAppEnglish } from "../../i18n/locales/en-mcp-app.ts";
 import { publishMcpAppContext } from "../../lib/mcp-app-context.ts";
-import { mcpAppMessageInput, sendMcpAppNewConversation } from "../../lib/mcp-app-message.ts";
+import { mcpAppMessageInput } from "../../lib/mcp-app-message.ts";
+import { resolveUiConversationIdentity } from "../../lib/sessions/session-key.ts";
 import { uploadsEnabled } from "../../lib/uploads.ts";
+import { generateUUID } from "../../lib/uuid.ts";
 import {
   releaseChatAttachmentPayloads,
   generateAttachmentId,
   registerChatAttachmentPayload,
 } from "./attachment-payload-store.ts";
+import { chatOutboxOwner } from "./chat-outbox-owner.ts";
 import type { ChatPageHost } from "./chat-state-host.ts";
 import {
   resolveChatAttachmentLimits,
@@ -31,6 +34,7 @@ import {
   chatAttachmentBatchBytes,
 } from "./components/chat-attachment-admission.ts";
 import { encodeTextAsDataUrl } from "./components/chat-attachment-text.ts";
+import type { ChatComposerScope } from "./composer-persistence.ts";
 
 registerMcpAppEnglish();
 
@@ -47,17 +51,18 @@ declare global {
   }
 }
 
-type ChatPaneMcpAppState = Pick<
-  ChatPageHost,
-  | "sessionKey"
-  | "assistantAgentId"
-  | "chatAttachments"
-  | "uploadConfig"
-  | "hello"
-  | "requestUpdate"
-  | "handleSendChat"
-  | "handleOpenSidebar"
->;
+type ChatPaneMcpAppState = ChatComposerScope &
+  Pick<
+    ChatPageHost,
+    | "sessionKey"
+    | "assistantAgentId"
+    | "chatAttachments"
+    | "uploadConfig"
+    | "hello"
+    | "requestUpdate"
+    | "handleSendChat"
+    | "handleOpenSidebar"
+  >;
 
 /** Read at delivery, not subscription time: retained panes can change presentation/connection. */
 export type ChatPaneMcpAppOwner = {
@@ -71,6 +76,7 @@ export type ChatPaneMcpAppOwner = {
 };
 
 export class ChatPaneMcpAppController {
+  private disposed = false;
   private openedLaunch?: McpAppOpenDetail;
 
   constructor(
@@ -81,6 +87,7 @@ export class ChatPaneMcpAppController {
   ) {}
 
   subscribe(): () => void {
+    this.disposed = false;
     // Listening on the containing pane keeps split-view prompts with their iframe.
     const element = this.options.element;
     const listen = <K extends keyof HTMLElementEventMap>(
@@ -99,9 +106,8 @@ export class ChatPaneMcpAppController {
       listen(WIDGET_PROMPT_EVENT, (event) => this.receiveWidgetPrompt(event)),
     ];
     return () => {
-      for (const cleanup of cleanups) {
-        cleanup();
-      }
+      this.disposed = true;
+      cleanups.forEach((cleanup) => cleanup());
     };
   }
 
@@ -118,15 +124,27 @@ export class ChatPaneMcpAppController {
       return;
     }
     this.openedLaunch = launch;
+    this.openLaunch(owner, launch);
+  }
+
+  private openLaunch(owner: ChatPaneMcpAppOwner, launch: McpAppOpenDetail, fileSuffix = ""): void {
     owner.state.handleOpenSidebar({
       kind: "mcp-app",
       title: launch.entrypoint.title,
       launch,
       fileTab: {
-        id: `mcp-app:${launch.serverName}/${launch.entrypoint.toolName}:${launch.settings ? "settings" : "app"}`,
+        id: `mcp-app:${launch.serverName}/${launch.entrypoint.toolName}:${launch.settings ? "settings" : "app"}${fileSuffix}`,
         label: launch.entrypoint.title,
       },
     });
+  }
+
+  private presentedEventOwner(event: CustomEvent<{ sessionKey: string }>) {
+    if (!(event instanceof CustomEvent) || event.defaultPrevented) {
+      return null;
+    }
+    const owner = this.options.current();
+    return owner?.presented && event.detail.sessionKey === owner.state.sessionKey ? owner : null;
   }
 
   private receiveWidgetPrompt(event: CustomEvent<WidgetPromptEventDetail>): void {
@@ -138,19 +156,11 @@ export class ChatPaneMcpAppController {
   }
 
   private receiveResourceMention(event: CustomEvent<McpAppResourceMentionDetail>): void {
-    if (!(event instanceof CustomEvent) || event.defaultPrevented) {
+    const owner = this.presentedEventOwner(event);
+    if (!owner || !uploadsEnabled(owner.state.uploadConfig)) {
       return;
     }
     const detail = event.detail;
-    const owner = this.options.current();
-    if (
-      !owner ||
-      !owner.presented ||
-      detail.sessionKey !== owner.state.sessionKey ||
-      !uploadsEnabled(owner.state.uploadConfig)
-    ) {
-      return;
-    }
     const state = owner.state;
     const { resource } = detail;
     const title = resource.title || resource.name;
@@ -182,23 +192,47 @@ export class ChatPaneMcpAppController {
   }
 
   private receiveMessage(event: CustomEvent<McpAppMessageEventDetail>): void {
-    if (!(event instanceof CustomEvent) || event.defaultPrevented) {
+    const owner = this.presentedEventOwner(event);
+    if (!owner) {
       return;
     }
     const detail = event.detail;
-    const owner = this.options.current();
-    if (!owner || !owner.presented || detail.sessionKey !== owner.state.sessionKey) {
-      return;
-    }
     const { state, context } = owner;
     event.preventDefault();
     void (async () => {
       if (detail.target === "new") {
-        return sendMcpAppNewConversation(
-          context,
-          state.assistantAgentId || owner.agentId || "",
-          detail,
+        const client = context.gateway.snapshot.client;
+        const connectionGeneration = client?.connectionGeneration;
+        const agentId = state.assistantAgentId || owner.agentId || "";
+        const selectionIntent = context.agentSelection.intentRevision;
+        const request = chatOutboxOwner(state).admissions.beginRequest(
+          state,
+          resolveUiConversationIdentity(state, state.sessionKey),
+          generateUUID(),
         );
+        try {
+          const { sendMcpAppNewConversation } =
+            await import("../../lib/mcp-app-new-conversation.ts");
+          const current = this.options.current();
+          if (
+            this.disposed ||
+            request.signal.aborted ||
+            !current ||
+            current.state !== state ||
+            current.context !== context ||
+            state.client !== client ||
+            context.gateway.snapshot.client !== client ||
+            client?.connectionGeneration !== connectionGeneration ||
+            context.agentSelection.intentRevision !== selectionIntent ||
+            state.sessionKey !== detail.sessionKey ||
+            (state.assistantAgentId || current.agentId || "") !== agentId
+          ) {
+            return false;
+          }
+          return await sendMcpAppNewConversation(context, agentId, detail, request.signal);
+        } finally {
+          request.release();
+        }
       }
       const turn = mcpAppMessageInput(detail.content, context);
       let admitted = false;
@@ -219,14 +253,11 @@ export class ChatPaneMcpAppController {
   }
 
   private receiveFile(event: CustomEvent<McpAppFileOpenEventDetail>): void {
-    if (!(event instanceof CustomEvent) || event.defaultPrevented) {
+    const owner = this.presentedEventOwner(event);
+    if (!owner) {
       return;
     }
     const detail = event.detail;
-    const owner = this.options.current();
-    if (!owner || !owner.presented || detail.sessionKey !== owner.state.sessionKey) {
-      return;
-    }
     event.preventDefault();
     owner.openFile(detail.path);
     detail.respond(true);
@@ -259,28 +290,12 @@ export class ChatPaneMcpAppController {
   }
 
   private receiveOpen(event: CustomEvent<McpAppOpenDetail>): void {
-    if (!(event instanceof CustomEvent) || event.defaultPrevented) {
-      return;
-    }
+    const owner = this.presentedEventOwner(event);
     const detail = event.detail;
-    const owner = this.options.current();
-    if (
-      !owner ||
-      !owner.presented ||
-      detail.sessionKey !== owner.state.sessionKey ||
-      detail.owner !== owner.context.gateway.snapshot.client
-    ) {
+    if (!owner || detail.owner !== owner.context.gateway.snapshot.client) {
       return;
     }
     event.preventDefault();
-    owner.state.handleOpenSidebar({
-      kind: "mcp-app",
-      title: detail.entrypoint.title,
-      launch: detail,
-      fileTab: {
-        id: `mcp-app:${detail.serverName}/${detail.entrypoint.toolName}:${detail.settings ? "settings" : "app"}:${detail.filePath ?? ""}`,
-        label: detail.entrypoint.title,
-      },
-    });
+    this.openLaunch(owner, detail, `:${detail.filePath ?? ""}`);
   }
 }

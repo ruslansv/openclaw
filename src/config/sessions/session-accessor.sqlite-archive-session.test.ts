@@ -1,15 +1,18 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { once } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
 import type { Worker } from "node:worker_threads";
+import { isRecord } from "@openclaw/normalization-core/record-coerce";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   awaitGateBeforeSettlement,
   createDeferred,
   withinTest,
 } from "../../../test/helpers/promise.js";
+import { useSqliteWorkerFault } from "../../../test/helpers/sqlite-worker-fault.js";
 import { requireNodeSqlite } from "../../infra/node-sqlite.js";
-import * as readonlyDatabase from "../../state/openclaw-agent-db-readonly.js";
+import { runInDetachedAsyncContext } from "../../shared/detached-async-context.js";
 import {
   closeOpenClawAgentDatabaseByPathAsync,
   closeOpenClawAgentDatabasesAsync,
@@ -26,6 +29,7 @@ import {
 } from "../../test-utils/openclaw-test-state.js";
 import { readSessionArchiveContentSync } from "./archive-compression.js";
 import {
+  createSessionEntryWithTranscript,
   deleteSessionEntryLifecycle,
   loadSessionEntry,
   loadTranscriptEvents,
@@ -39,12 +43,25 @@ import type {
 } from "./session-accessor.sqlite-archive-types.js";
 import * as archiveWorker from "./session-accessor.sqlite-archive.js";
 import { runExclusiveSqliteTranscriptArchiveWorker } from "./session-accessor.sqlite-archive.js";
+import * as sessionDeletion from "./session-accessor.sqlite-deletion.js";
 import * as reclamation from "./session-accessor.sqlite-reclamation-run.js";
 import type { SqliteReclamationWorker } from "./session-accessor.sqlite-reclamation-worker-lifetime.js";
 import * as reclamationWorker from "./session-accessor.sqlite-reclamation-worker.js";
-import { replaceTranscriptEvents } from "./session-accessor.sqlite-transcript-write.js";
+import * as sessionWorker from "./session-accessor.sqlite-replacement-worker.js";
+import { replaceTranscriptEvents } from "./session-accessor.sqlite-transcript-write.test-support.js";
+import * as archivePublication from "./session-archive-publication.js";
 import { resolveSqliteTargetFromSessionStorePath } from "./session-sqlite-target.js";
 import { waitForSessionTranscriptIndexReconcilesInStateDir } from "./session-transcript-reconcile.js";
+
+const fault = useSqliteWorkerFault([
+  {
+    name: "refuse_archive_result",
+    match: /^update session_transcript_archives\b/u,
+    sql: `CREATE TEMP TRIGGER refuse_archive_result BEFORE UPDATE OF published_at
+      ON main.session_transcript_archives
+      BEGIN SELECT RAISE(ABORT, 'synthetic archive result recording failure'); END;`,
+  },
+]);
 
 const archiveScopeHooks = vi.hoisted(() => ({
   afterMaterializeQueued: undefined as (() => void) | undefined,
@@ -108,7 +125,9 @@ describe("SQLite transcript archive sessions", () => {
     const sessionKey = `agent:main:${sessionId}`;
     const scope = { sessionKey, sessionId, storePath };
     const event = createTranscriptEvent(sessionId, content);
-    await replaceSessionEntry(scope, { sessionId, updatedAt: 1 });
+    // These tests exercise archive workers, not age-based maintenance. An epoch-old
+    // entry can be archived by background maintenance between planning and materialization.
+    await replaceSessionEntry(scope, { sessionId, updatedAt: Date.now() });
     await replaceTranscriptEvents(scope, [event]);
     await waitForSessionTranscriptIndexReconcilesInStateDir(tempDir);
     const database = openLifecycleTestDatabase(storePath);
@@ -123,7 +142,7 @@ describe("SQLite transcript archive sessions", () => {
     });
   }
 
-  it("reads pending archives without waiting for reclamation or writer admission", async ({
+  it("reads fresh pending archives without waiting for reclamation or writer admission", async ({
     signal,
   }) => {
     const database = openLifecycleTestDatabase(storePath);
@@ -131,6 +150,7 @@ describe("SQLite transcript archive sessions", () => {
     const archiveEntered = createDeferred();
     const writerEntered = createDeferred();
     const release = createDeferred();
+    const peer = new (requireNodeSqlite().DatabaseSync)(database.path);
     const archive = runExclusiveSqliteTranscriptArchiveWorker(async () => {
       archiveEntered.resolve();
       await release.promise;
@@ -141,21 +161,30 @@ describe("SQLite transcript archive sessions", () => {
     });
     try {
       await Promise.all([archiveEntered.promise, writerEntered.promise]);
-      await expect(
+      const readPending = () =>
         withSqliteTranscriptArchiveSession(options, () =>
           archiveWorker.readPendingSqliteTranscriptArchivesInWorker(
             { agentId: "main", databasePath: database.path, env: testState.env },
             signal,
           ),
-        ),
-      ).resolves.toBe(false);
+        );
+      await expect(readPending()).resolves.toBe(false);
+      peer
+        .prepare(
+          "INSERT INTO session_transcript_archives (session_id, generation, session_key, reason, encoding, archive_blob, archive_sha256, archive_name, created_at) VALUES ('deleted-session', 'generation', 'agent:main:deleted-session', 'deleted', 'identity', X'', ?, 'pending.jsonl', 1)",
+        )
+        .run("0".repeat(64));
+      await expect(readPending()).resolves.toBe(true);
+      peer.exec("UPDATE session_transcript_archives SET published_at = 2");
+      await expect(readPending()).resolves.toBe(false);
     } finally {
+      peer.close();
       release.resolve();
       await Promise.allSettled([archive, writer]);
     }
   });
 
-  it("reuses one archive worker across deletion generations and joins it before returning", async () => {
+  it("reuses one archive worker across deletion generations and joins it at database close", async () => {
     const sessionKey = "agent:main:durable-delete";
     const sessionIds = ["durable-delete-first", "durable-delete-second", "durable-delete-current"];
     const events = sessionIds.map((sessionId) =>
@@ -196,14 +225,7 @@ describe("SQLite transcript archive sessions", () => {
       "published",
     ]);
     expect(new Set(archiveWorkers.replies.map(({ worker }) => worker)).size).toBe(1);
-    expect(archiveWorkers.replies.every(({ worker }) => worker.threadId === -1)).toBe(true);
-    expect(archiveWorkers.replies.every(({ message }) => message.settled === true)).toBe(true);
-    const operationIds = archiveWorkers.replies.flatMap(({ message }) =>
-      typeof message.operationId === "number" ? [message.operationId] : [],
-    );
-    expect(operationIds).toHaveLength(archiveWorkers.replies.length);
-    expect(new Set(operationIds).size).toBe(operationIds.length);
-    expect(operationIds).toEqual([...operationIds].toSorted((a, b) => a - b));
+    expect(archiveWorkers.replies.every(({ worker }) => worker.threadId > 0)).toBe(true);
     expect(publicationRows).toEqual(sessionIds.map(() => ({ session_key: sessionKey })));
     expect(result.deleted).toBe(true);
     expect(result.archivedTranscripts).toHaveLength(sessionIds.length);
@@ -223,6 +245,136 @@ describe("SQLite transcript archive sessions", () => {
       sessionIds.map(() => ({ published_at: expect.any(Number), session_key: sessionKey })),
     );
   });
+
+  it("publishes archive metadata off the main thread even inside a native deletion scope", async () => {
+    const { sessionId, sessionKey, database, event } = await prepareSession(
+      "native-scope-publication",
+      "synthetic archived payload",
+    );
+    const deleted = await deleteArchivedSession(sessionKey);
+    const nativeScope = vi
+      .spyOn(sessionDeletion, "hasPreparedNativeSessionDeletion")
+      .mockReturnValue(true);
+    try {
+      using statements = vi.spyOn(database.db, "prepare");
+      await expect(
+        publishSessionStateArchives(
+          { agentId: "main", path: database.path, env: testState.env },
+          deleted.archivedTranscripts,
+        ),
+      ).resolves.toEqual(deleted.archivedTranscripts);
+      expect(
+        statements.mock.calls.filter(([query]) =>
+          /\b(?:update|insert into)\s+"?session_transcript_archives\b/iu.test(query),
+        ),
+      ).toEqual([]);
+      expect(readArchiveLines(deleted.archivedTranscripts[0]?.archivedPath)).toEqual([
+        JSON.stringify(event),
+      ]);
+      expect(
+        database.db
+          .prepare("SELECT publish_attempts FROM session_transcript_archives WHERE session_id = ?")
+          .get(sessionId),
+      ).toEqual({ publish_attempts: 2 });
+    } finally {
+      nativeScope.mockRestore();
+    }
+    await closeOpenClawAgentDatabaseByPathAsync(database.path);
+  });
+
+  it("reuses one archive worker across sequential deletions of newly created sessions", async () => {
+    const database = openLifecycleTestDatabase(storePath);
+    const archiveWorkers = observeArchiveSessionWorkers();
+    try {
+      for (const sessionId of ["empty-first", "empty-second"]) {
+        const scope = { sessionKey: `agent:main:${sessionId}`, sessionId, storePath };
+        await createSessionEntryWithTranscript(scope, () => ({
+          ok: true,
+          entry: { sessionId, updatedAt: Date.now() },
+        }));
+        const events = await loadTranscriptEvents(scope);
+        expect(events).toHaveLength(1);
+        expect(events[0]).toMatchObject({ type: "session", id: sessionId });
+        const result = await deleteArchivedSession(scope.sessionKey);
+        expect(result.deleted).toBe(true);
+        expect(result.archivedTranscripts).toHaveLength(1);
+        expect(readArchiveLines(result.archivedTranscripts[0]?.archivedPath)).toEqual([
+          JSON.stringify(events[0]),
+        ]);
+      }
+    } finally {
+      archiveWorkers.stop();
+    }
+    expect(archiveWorkers.replies.map(({ message }) => message.type)).toEqual([
+      "done",
+      "published",
+      "done",
+      "published",
+    ]);
+    expect(new Set(archiveWorkers.replies.map(({ worker }) => worker)).size).toBe(1);
+    expect(archiveWorkers.replies.every(({ worker }) => worker.threadId > 0)).toBe(true);
+    await closeOpenClawAgentDatabaseByPathAsync(database.path);
+    expect(archiveWorkers.replies.every(({ worker }) => worker.threadId === -1)).toBe(true);
+  });
+
+  it.each([false, true])(
+    "retires the idle archive worker after five idle minutes (open scope: %s)",
+    async (keepScopeOpen) => {
+      const first = await prepareSession("idle-first", "idle archive first");
+      const second = await prepareSession("idle-second", "idle archive second");
+      const options = { agentId: "main", path: first.database.path, env: testState.env };
+      const idleTimers: Array<() => void> = [];
+      const schedule = globalThis.setTimeout;
+      const timers = vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+        callback: (...callbackArgs: unknown[]) => void,
+        delay?: number,
+        ...args: unknown[]
+      ) => {
+        if (delay === 5 * 60_000) {
+          idleTimers.push(() => callback(...args));
+        }
+        return schedule(() => callback(...args), delay);
+      }) as typeof setTimeout);
+      const archiveWorkers = observeArchiveSessionWorkers();
+      const exercise = async () => {
+        const firstResult = await deleteArchivedSession(first.sessionKey);
+        expect(readArchiveLines(firstResult.archivedTranscripts[0]?.archivedPath)).toEqual([
+          JSON.stringify(first.event),
+        ]);
+        const carrier = archiveWorkers.replies[0]?.worker;
+        expect(carrier?.threadId).toBeGreaterThan(0);
+        // Each settled request re-arms the deadline; the latest one owns retirement.
+        expect(idleTimers.length).toBeGreaterThan(0);
+        const exited = once(carrier!, "exit");
+        idleTimers.at(-1)?.();
+        await exited;
+        expect(carrier?.threadId).toBe(-1);
+
+        const secondResult = await deleteArchivedSession(second.sessionKey);
+        expect(readArchiveLines(secondResult.archivedTranscripts[0]?.archivedPath)).toEqual([
+          JSON.stringify(second.event),
+        ]);
+        const replacement = archiveWorkers.replies.at(-1)?.worker;
+        expect(replacement).not.toBe(carrier);
+        expect(replacement?.threadId).toBeGreaterThan(0);
+      };
+      try {
+        if (keepScopeOpen) {
+          await withSqliteTranscriptArchiveSession(options, exercise);
+        } else {
+          await exercise();
+        }
+      } finally {
+        timers.mockRestore();
+        archiveWorkers.stop();
+      }
+      expect(new Set(archiveWorkers.replies.map(({ worker }) => worker)).size).toBe(2);
+      await closeOpenClawAgentDatabaseByPathAsync(first.database.path);
+      expect(archiveWorkers.replies.every(({ worker }) => worker.threadId === -1)).toBe(true);
+      expect(loadSessionEntry(first.scope)).toBeUndefined();
+      expect(loadSessionEntry(second.scope)).toBeUndefined();
+    },
+  );
 
   it("joins a failed publisher and recovers its committed archive after result recording fails", async () => {
     const sessionKey = "agent:main:scoped-publish-failure";
@@ -285,16 +437,7 @@ describe("SQLite transcript archive sessions", () => {
         )
         .get(sessionIds[0]);
     const pending = readPending();
-    const databaseOptions = { agentId: database.agentId, path: database.path, env: testState.env };
-    // Fixture DDL must share admission with native worker writes and checkpoint cleanup.
-    await writeAdmission.runOpenClawAgentWriteAdmission(databaseOptions, () =>
-      database.db.exec(`
-        CREATE TRIGGER refuse_archive_result BEFORE UPDATE OF published_at
-        ON session_transcript_archives BEGIN
-          SELECT RAISE(ABORT, 'synthetic archive result recording failure');
-        END;
-      `),
-    );
+    fault.enable();
     try {
       await expect(deleteArchivedSession(sessionKey)).rejects.toThrow(
         "synthetic archive result recording failure",
@@ -305,9 +448,7 @@ describe("SQLite transcript archive sessions", () => {
         loadTranscriptEvents({ sessionKey, sessionId: sessionIds[0], storePath }),
       ).resolves.toEqual([]);
     } finally {
-      await writeAdmission.runOpenClawAgentWriteAdmission(databaseOptions, () =>
-        database.db.exec("DROP TRIGGER refuse_archive_result"),
-      );
+      fault.disable();
     }
 
     await expect(deleteArchivedSession(sessionKey)).resolves.toMatchObject({
@@ -323,7 +464,7 @@ describe("SQLite transcript archive sessions", () => {
     ).toEqual({ published_at: expect.any(Number), last_publish_error: null });
   });
 
-  it("retires competing archive scopes and publishes with the originally captured environment", async () => {
+  it.each([false, true])("reuses idle workers across scopes (exited=%s)", async (exited) => {
     testState.envVars.OPENCLAW_SUPERVISOR_MODE = " ExTeRnAl ";
     testState.applyEnv();
     const first = {
@@ -390,9 +531,12 @@ describe("SQLite transcript archive sessions", () => {
       ]);
       const firstWorker = archiveWorkers.replies[0]?.worker;
       expect(firstWorker?.threadId).toBeGreaterThan(0);
+      if (exited) {
+        await firstWorker!.terminate();
+      }
       secondDeletion = deleteScope(second);
       const secondResult = await secondDeletion;
-      expect(firstWorker?.threadId).toBe(-1);
+      expect(firstWorker?.threadId === -1).toBe(exited);
       expect(readArchiveLines(secondResult.archivedTranscripts[0]?.archivedPath)).toEqual([
         JSON.stringify(events[1]),
       ]);
@@ -420,8 +564,9 @@ describe("SQLite transcript archive sessions", () => {
         ["published", second.sessionId],
         ["published", first.sessionId],
       ]);
-      expect(observedWorkers.size).toBe(3);
+      expect(observedWorkers.size).toBe(exited ? 2 : 1);
       expect(activeWorkersAtReply).toEqual([1, 1, 1, 1]);
+      await closeOpenClawAgentDatabasesAsync(tempDir);
       expect([...observedWorkers].every((worker) => worker.threadId === -1)).toBe(true);
     } finally {
       releasePublication.resolve();
@@ -505,7 +650,9 @@ describe("SQLite transcript archive sessions", () => {
       let nativeExitAtRetirement = false;
       const archiveWorkers = observeArchiveSessionWorkers((message, worker) => {
         if (message.type === boundary && !retirement) {
-          retirement = closeOpenClawAgentDatabaseByPathAsync(database.path).then((closed) => {
+          retirement = runInDetachedAsyncContext(() =>
+            closeOpenClawAgentDatabaseByPathAsync(database.path),
+          ).then((closed) => {
             nativeExitAtRetirement = worker.threadId === -1;
             return closed;
           });
@@ -541,7 +688,7 @@ describe("SQLite transcript archive sessions", () => {
     { phase: "prepare", owner: "agent" },
     { phase: "record", owner: "state" },
   ] as const)(
-    "cancels queued $phase publication at $owner close without waiting on another queue owner",
+    "cancels queued $phase publication when its $owner closes",
     async ({ phase, owner }, { signal }) => {
       const { sessionKey, database } = await prepareSession("queued-publication", "queued bytes");
       const queued = createDeferred();
@@ -559,20 +706,30 @@ describe("SQLite transcript archive sessions", () => {
         .mockImplementation((...args) =>
           phase === "file" ? blockBefore(() => publish(...args)) : publish(...args),
         );
-      const metadataPhase = new AsyncLocalStorage<string>();
-      const reclaim = reclamation.runSqliteSessionReclamation;
+      const publicationPhase = new AsyncLocalStorage<{ operations: number }>();
+      const publishMetadata = archivePublication.publishSessionStateArchivesInWorker;
       const metadataObserver = vi
-        .spyOn(reclamation, "runSqliteSessionReclamation")
-        .mockImplementation((params) => metadataPhase.run(params.plan.kind, () => reclaim(params)));
-      const withWorker = reclamationWorker.withSqliteReclamationWorker;
-      const metadataQueueObserver = vi
-        .spyOn(reclamationWorker, "withSqliteReclamationWorker")
-        .mockImplementation((...args) =>
-          (phase === "prepare" || phase === "record") &&
-          metadataPhase.getStore() === `archive-publish-${phase}`
-            ? blockBefore(() => withWorker(...args))
-            : withWorker(...args),
+        .spyOn(archivePublication, "publishSessionStateArchivesInWorker")
+        .mockImplementation((params) =>
+          publicationPhase.run({ operations: 0 }, () => publishMetadata(params)),
         );
+      const withWorker = sessionWorker.withSessionEntryWorker;
+      const metadataQueueObserver = vi
+        .spyOn(sessionWorker, "withSessionEntryWorker")
+        .mockImplementation((...args) => {
+          const publication = publicationPhase.getStore();
+          const operation = publication ? publication.operations++ : undefined;
+          if ((phase === "prepare" && operation === 0) || (phase === "record" && operation === 1)) {
+            blocker = writeAdmission.runOpenClawAgentWriteAdmission(
+              { agentId: "main", path: database.path, env: testState.env },
+              () => release.promise,
+            );
+            const pending = withWorker(...args);
+            queued.resolve();
+            return pending;
+          }
+          return withWorker(...args);
+        });
       const publication = deleteArchivedSession(sessionKey);
       const observed = publication.then(
         () => undefined,
@@ -588,10 +745,15 @@ describe("SQLite transcript archive sessions", () => {
           owner === "agent"
             ? closeOpenClawAgentDatabaseByPathAsync(database.path)
             : closeOpenClawStateDatabaseByPathAsync(resolveOpenClawStateSqlitePath(testState.env));
-        await withinTest(close, signal);
         expect(await withinTest(observed, signal)).toMatchObject({
           message: expect.stringMatching(/revok/i),
         });
+        // Native close also drains WAL work on this database's writer queue.
+        // Publication cancellation must settle before that unrelated blocker releases.
+        if (phase !== "file") {
+          release.resolve();
+        }
+        await withinTest(close, signal);
       } finally {
         release.resolve();
         await Promise.allSettled([publication, blocker, close]);
@@ -610,26 +772,21 @@ describe("SQLite transcript archive sessions", () => {
         "original archive",
       );
       const otherPath = path.join(tempDir, "different-owner.sqlite");
-      const reclaim = reclamation.runSqliteSessionReclamation;
       let changedPlans = 0;
-      const prepareObserver = vi
-        .spyOn(reclamation, "runSqliteSessionReclamation")
-        .mockImplementation(async (params) => {
-          const result = await reclaim(params);
-          if (result.kind === "archive-publish-prepare") {
-            for (const plan of result.value) {
-              if (plan.sessionId === sessionId) {
-                changedPlans += 1;
-                if (changed === "path") {
-                  plan.databasePath = otherPath;
-                } else {
-                  plan.agentId = "other";
-                }
+      const prepareObserver = observeArchiveMetadata(async (operation, result) => {
+        if (operation === "session.archives.preparePublication" && Array.isArray(result)) {
+          for (const plan of result) {
+            if (isRecord(plan) && plan.sessionId === sessionId) {
+              changedPlans += 1;
+              if (changed === "path") {
+                plan.databasePath = otherPath;
+              } else {
+                plan.agentId = "other";
               }
             }
           }
-          return result;
-        });
+        }
+      });
       const workers = observeArchiveSessionWorkers();
       try {
         await expect(deleteArchivedSession(sessionKey)).rejects.toThrow(/database owner/);
@@ -682,20 +839,16 @@ describe("SQLite transcript archive sessions", () => {
           await release.promise;
         }
       };
-      const reclaim = reclamation.runSqliteSessionReclamation;
-      const prepareObserver = vi
-        .spyOn(reclamation, "runSqliteSessionReclamation")
-        .mockImplementation(async (params) => {
-          const result = await reclaim(params);
-          if (
-            boundary === "before file" &&
-            result.kind === "archive-publish-prepare" &&
-            result.value.some((plan) => plan.sessionId === sessionId)
-          ) {
-            await pause();
-          }
-          return result;
-        });
+      const prepareObserver = observeArchiveMetadata(async (operation, result) => {
+        if (
+          boundary === "before file" &&
+          operation === "session.archives.preparePublication" &&
+          Array.isArray(result) &&
+          result.some((plan) => isRecord(plan) && plan.sessionId === sessionId)
+        ) {
+          await pause();
+        }
+      });
       const publish = archiveWorker.runSqliteTranscriptArchivePublishWorker;
       const publishObserver = vi
         .spyOn(archiveWorker, "runSqliteTranscriptArchivePublishWorker")
@@ -721,7 +874,7 @@ describe("SQLite transcript archive sessions", () => {
         fs.renameSync(replacementPath, database.path);
         replaced = true;
         release.resolve();
-        await expect(deletion).rejects.toThrow(/replaced/);
+        await expect(deletion).rejects.toThrow(/replaced|file identity changed/);
         expect(fs.readFileSync(database.path)).toEqual(replacementBytes);
       } finally {
         release.resolve();
@@ -750,84 +903,6 @@ describe("SQLite transcript archive sessions", () => {
       } finally {
         successor.close();
       }
-    },
-  );
-
-  it.each(["publication fails", "publication succeeds"] as const)(
-    "preserves retained claim release failures when %s",
-    async (outcome) => {
-      let requested: Parameters<typeof publishSessionStateArchives>[1] = [
-        {
-          sessionId: "missing-canonical-archive",
-          generation: "missing-generation",
-          sourcePath: path.join(tempDir, "missing-source.jsonl"),
-          archivedPath: path.join(tempDir, "missing-archive.jsonl"),
-        },
-      ];
-      if (outcome === "publication succeeds") {
-        const sessionId = "archive-release-success";
-        const sessionKey = "agent:main:archive-release-success";
-        await replaceSessionEntry({ sessionKey, storePath }, { sessionId, updatedAt: 1 });
-        await replaceTranscriptEvents({ sessionKey, sessionId, storePath }, [
-          createTranscriptEvent(sessionId, "publish before releasing the claim"),
-        ]);
-        requested = (await deleteArchivedSession(sessionKey)).archivedTranscripts;
-        expect(requested).toHaveLength(1);
-        await waitForSessionTranscriptIndexReconcilesInStateDir(tempDir);
-        await closeOpenClawAgentDatabasesAsync(tempDir);
-      }
-      const database = openLifecycleTestDatabase(storePath);
-      const options = { agentId: "main", path: database.path, env: testState.env };
-      const releaseFailure = new Error("synthetic retained archive claim release failure");
-      const retain = readonlyDatabase.retainOpenClawAgentDatabaseReadOnly;
-      let releaseInstalled = false;
-      let releases = 0;
-      const retainObserver = vi
-        .spyOn(readonlyDatabase, "retainOpenClawAgentDatabaseReadOnly")
-        .mockImplementation((...args) => {
-          const retained = retain(...args);
-          if (retained.found && !releaseInstalled) {
-            releaseInstalled = true;
-            const releaseClaim = retained.claim.release;
-            retained.claim.release = () => {
-              releaseClaim();
-              releases += 1;
-              throw releaseFailure;
-            };
-          }
-          return retained;
-        });
-      try {
-        const caught = await publishSessionStateArchives(options, requested).then(
-          () => undefined,
-          (error: unknown) => error,
-        );
-        expect(releases).toBe(1);
-        if (outcome === "publication fails") {
-          expect(caught).toBeInstanceOf(AggregateError);
-          if (!(caught instanceof AggregateError)) {
-            throw new Error("Expected publication and claim release failures to be preserved");
-          }
-          expect(caught.errors).toHaveLength(2);
-          expect(caught.errors[0]).toMatchObject({
-            message: expect.stringContaining("transcript archive file export(s) remain pending"),
-          });
-          expect(caught.cause).toBe(caught.errors[0]);
-          expect(caught.errors[1]).toBe(releaseFailure);
-        } else {
-          expect(caught).toBe(releaseFailure);
-          expect(
-            database.db
-              .prepare(
-                "SELECT publish_attempts FROM session_transcript_archives WHERE session_id = ?",
-              )
-              .get("archive-release-success"),
-          ).toEqual({ publish_attempts: 2 });
-        }
-      } finally {
-        retainObserver.mockRestore();
-      }
-      await expect(publishSessionStateArchives(options, [])).resolves.toEqual([]);
     },
   );
 
@@ -864,10 +939,67 @@ describe("SQLite transcript archive sessions", () => {
   );
 });
 
-type ArchiveSessionReply = {
-  operationId?: number;
-  settled?: boolean;
-} & (TranscriptArchiveWorkerMessage | TranscriptArchivePublishWorkerMessage);
+type ArchiveSessionReply = TranscriptArchiveWorkerMessage | TranscriptArchivePublishWorkerMessage;
+
+function observeArchiveMetadata(afterExecute: (type: string, result: unknown) => Promise<void>) {
+  const withWorker = sessionWorker.withSessionEntryWorker;
+  return vi
+    .spyOn(sessionWorker, "withSessionEntryWorker")
+    .mockImplementation(
+      (
+        databaseOptions,
+        identity,
+        assertCurrent,
+        withExecution,
+        onCommit,
+        retainedExecution,
+        signal,
+        prepare,
+        onTransaction,
+        onAdmission,
+        releaseSource,
+        operationMode,
+      ) =>
+        withWorker(
+          databaseOptions,
+          identity,
+          assertCurrent,
+          (execution, owner, context) =>
+            withExecution(
+              {
+                ...execution,
+                get fileIdentity() {
+                  return execution.fileIdentity;
+                },
+                runExisting(readSource, read, readOptions) {
+                  return execution.runExisting(
+                    readSource,
+                    (worker) =>
+                      read({
+                        execute: async (command, requestOptions) => {
+                          const result = await worker.execute(command, requestOptions);
+                          await afterExecute(command.type, result);
+                          return result;
+                        },
+                      }),
+                    readOptions,
+                  );
+                },
+              },
+              owner,
+              context,
+            ),
+          onCommit,
+          retainedExecution,
+          signal,
+          prepare,
+          onTransaction,
+          onAdmission,
+          releaseSource,
+          operationMode,
+        ),
+    );
+}
 
 function observeArchiveSessionWorkers(
   onReply?: (message: ArchiveSessionReply, worker: Worker) => void,

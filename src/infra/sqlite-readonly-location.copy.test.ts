@@ -1,10 +1,13 @@
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { __setFsSafeTestHooksForTest } from "@openclaw/fs-safe/test-hooks";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { useAutoCleanupTempDirTracker } from "../../test/helpers/temp-dir.js";
+import { resolveTestNodeExecPath } from "../test-utils/node-process.js";
 import { requireNodeSqlite } from "./node-sqlite.js";
+import * as sqliteCopy from "./sqlite-file-copy.js";
 import {
   inspectSqliteSchemaHeaderInProcess,
   prepareSqliteReadOnlyCopyInProcess,
@@ -12,6 +15,7 @@ import {
   prepareSqliteReadOnlyLocationSyncInProcess,
 } from "./sqlite-readonly-location.js";
 import { MAX_SNAPSHOT_ATTEMPTS } from "./sqlite-snapshot-policy.js";
+import { readDatabasePathIdentitySync } from "./sqlite-worker-identity.js";
 
 const MIB = 1024 * 1024;
 const tempDirs = useAutoCleanupTempDirTracker((cleanup) => {
@@ -175,6 +179,77 @@ describe("stable read-only snapshot copies", () => {
     expect(fs.readdirSync(fixture.stagingRoot)).toEqual([]);
     for (const { suffix, bytes } of family.filter((file) => file.suffix !== "-shm")) {
       expect(fs.readFileSync(fixture.sourcePath + suffix)).toEqual(bytes);
+    }
+  });
+
+  it("does not recopy a stable WAL family when a reader creates its wal-index", async () => {
+    const fixture = createFixture(Buffer.alloc(0));
+    fs.rmSync(fixture.sourcePath);
+    const { DatabaseSync } = requireNodeSqlite();
+    let family: Buffer[];
+    {
+      const db = new DatabaseSync(fixture.sourcePath);
+      try {
+        db.exec(`
+          PRAGMA journal_mode=WAL;
+          PRAGMA wal_autocheckpoint=0;
+          CREATE TABLE probe(value TEXT);
+          INSERT INTO probe VALUES ('retained in WAL');
+        `);
+        family = ["", "-wal"].map((suffix) => fs.readFileSync(fixture.sourcePath + suffix));
+      } finally {
+        // Closing checkpoints and removes the WAL; restore the captured bytes below.
+        db.close();
+      }
+    }
+    fs.rmSync(`${fixture.sourcePath}-shm`, { force: true });
+    for (const [index, suffix] of ["", "-wal"].entries()) {
+      fs.writeFileSync(fixture.sourcePath + suffix, family[index]!);
+    }
+    expect(fs.existsSync(`${fixture.sourcePath}-shm`)).toBe(false);
+    const copy = sqliteCopy.copySqliteFile;
+    let mainCopies = 0;
+    vi.spyOn(sqliteCopy, "copySqliteFile").mockImplementation(async (...args) => {
+      const result = await copy(...args);
+      if (args[0] === fixture.sourcePath && ++mainCopies === 1) {
+        const probe = spawnSync(
+          resolveTestNodeExecPath(),
+          [
+            "--input-type=module",
+            "-e",
+            `
+        import { DatabaseSync } from 'node:sqlite';
+        using db = new DatabaseSync(process.argv[1], { readOnly: true });
+        process.stdout.write(JSON.stringify(db.prepare('SELECT value FROM probe').all()));
+      `,
+            fixture.sourcePath,
+          ],
+          { encoding: "utf8" },
+        );
+        expect(probe.status, probe.stderr).toBe(0);
+        expect(JSON.parse(probe.stdout)).toEqual([{ value: "retained in WAL" }]);
+      }
+      return result;
+    });
+    const prepared = await prepareSqliteReadOnlyCopyInProcess(
+      fixture.sourcePath,
+      fixture.stagingRoot,
+    );
+    try {
+      const copied = new DatabaseSync(prepared.location, { readOnly: true });
+      try {
+        expect(copied.prepare("SELECT value FROM probe").all()).toEqual([
+          { value: "retained in WAL" },
+        ]);
+      } finally {
+        copied.close();
+      }
+      expect(["", "-wal"].map((suffix) => fs.readFileSync(fixture.sourcePath + suffix))).toEqual(
+        family!,
+      );
+      expect(mainCopies).toBe(1);
+    } finally {
+      prepared.cleanup();
     }
   });
 
@@ -405,6 +480,67 @@ describe("stable read-only snapshot copies", () => {
         ]);
         expect(snapshot.prepare("SELECT length(data) AS bytes FROM payload").get()).toEqual({
           bytes: MIB + 37,
+        });
+      } finally {
+        snapshot.close();
+      }
+      expect(snapshotSqliteFamily(fixture.sourcePath)).toEqual(sourceAfterWrites);
+    } finally {
+      if (prepared) {
+        expect(prepared.cleanup()).toBe(true);
+      }
+      writer.close();
+      expect(fs.readdirSync(fixture.stagingRoot)).toEqual([]);
+    }
+  });
+
+  it("captures a restarted WAL while every attempt's commit rewrites its stale tail", () => {
+    const fixture = createFixture(Buffer.alloc(0));
+    const sqlite = requireNodeSqlite();
+    const writer = new sqlite.DatabaseSync(fixture.sourcePath);
+    let prepared: ReturnType<typeof prepareSqliteReadOnlyLocationSyncInProcess> | undefined;
+    try {
+      writer.exec(`
+        PRAGMA journal_mode = WAL;
+        PRAGMA wal_autocheckpoint = 0;
+        CREATE TABLE entries (value TEXT);
+        CREATE TABLE payload (data BLOB);
+        INSERT INTO payload VALUES (zeroblob(${MIB}));
+        PRAGMA wal_checkpoint(PASSIVE);
+        INSERT INTO entries VALUES ('after-restart');
+      `);
+      // The Gateway's periodic PASSIVE checkpoint leaves this shape: a restarted
+      // generation at offset 0 followed by the previous generation's frames.
+      const walPath = `${fixture.sourcePath}-wal`;
+      const walBytes = fs.statSync(walPath).size;
+      expect(walBytes).toBeGreaterThan(MIB);
+      const insert = writer.prepare("INSERT INTO entries VALUES (?)");
+      let commits = 0;
+      let sourceAfterWrites = snapshotSqliteFamily(fixture.sourcePath);
+      afterPrivateCopy(fixture.stagingRoot, (target) => {
+        if (target.endsWith("-wal")) {
+          insert.run(`during-copy-${++commits}`);
+          sourceAfterWrites = snapshotSqliteFamily(fixture.sourcePath);
+        }
+      });
+
+      prepared = prepareSqliteReadOnlyLocationSyncInProcess(
+        fixture.sourcePath,
+        fixture.stagingRoot,
+      );
+      expect(commits).toBe(1);
+      expect(fs.statSync(walPath).size).toBe(walBytes);
+      expect(fs.statSync(`${prepared.location}-wal`).size).toBeLessThan(walBytes);
+      const snapshot = new sqlite.DatabaseSync(prepared.location, { readOnly: true });
+      try {
+        expect(snapshot.prepare("PRAGMA integrity_check").get()).toEqual({
+          integrity_check: "ok",
+        });
+        expect(snapshot.prepare("SELECT value FROM entries").all()).toEqual([
+          { value: "after-restart" },
+        ]);
+        expect(snapshot.prepare("SELECT length(data) AS bytes FROM payload").get()).toEqual({
+          bytes: MIB,
         });
       } finally {
         snapshot.close();
@@ -741,4 +877,102 @@ describe("stable read-only snapshot copies", () => {
     expect(descriptors.size).toBe(0);
     expect(fs.readdirSync(fixture.sourceRoot)).toEqual(["source.sqlite"]);
   });
+});
+
+it("copies the admitted source and rejects an identical successor at every observed main open", () => {
+  const bytes = Buffer.alloc(4099, 42);
+  const { sourcePath: source, sourceRoot, stagingRoot: staging } = createFixture(bytes);
+  const replacement = path.join(sourceRoot, "replacement.sqlite");
+  const archived = path.join(sourceRoot, "original.sqlite");
+  fs.writeFileSync(replacement, bytes);
+  const files = { source, replacement, archived, staging, bytes };
+  const identity = readDatabasePathIdentitySync(files.source);
+  expect(readDatabasePathIdentitySync(files.replacement).key).not.toBe(identity.key);
+  const canonicalSource = fs.realpathSync.native(files.source);
+  const open = fs.openSync.bind(fs);
+  const close = fs.closeSync.bind(fs);
+  let observedOpens = 0;
+  const census = vi.spyOn(fs, "openSync").mockImplementation((pathname, flags, mode) => {
+    const descriptor = open(pathname, flags, mode);
+    if (String(pathname) === canonicalSource) {
+      observedOpens += 1;
+    }
+    return descriptor;
+  });
+  let baseline: ReturnType<typeof prepareSqliteReadOnlyLocationSyncInProcess>;
+  try {
+    baseline = prepareSqliteReadOnlyLocationSyncInProcess(files.source, files.staging, identity);
+  } finally {
+    census.mockRestore();
+  }
+  try {
+    expect(fs.readFileSync(baseline.location)).toEqual(files.bytes);
+    expect(fs.readFileSync(files.source)).toEqual(files.bytes);
+    expect(readDatabasePathIdentitySync(files.source)).toEqual(identity);
+  } finally {
+    expect(baseline.cleanup()).toBe(true);
+  }
+  expect(observedOpens).toBeGreaterThanOrEqual(1);
+  expect(fs.readdirSync(files.staging)).toEqual([]);
+
+  for (let targetOpen = 1; targetOpen <= observedOpens; targetOpen += 1) {
+    const label = `main descriptor ${targetOpen} of ${observedOpens}`;
+    let sourceOpens = 0;
+    let replacementDescriptor: number | undefined;
+    let injected = false;
+    // Keep the successor installed for the real descriptor's entire lifetime;
+    // the original pathname identity is restored before overall acceptance.
+    const opening = vi.spyOn(fs, "openSync").mockImplementation((pathname, flags, mode) => {
+      if (String(pathname) === canonicalSource && ++sourceOpens === targetOpen) {
+        fs.renameSync(files.source, files.archived);
+        fs.renameSync(files.replacement, files.source);
+        injected = true;
+        replacementDescriptor = open(pathname, flags, mode);
+        return replacementDescriptor;
+      }
+      return open(pathname, flags, mode);
+    });
+    const closing = vi.spyOn(fs, "closeSync").mockImplementation((descriptor) => {
+      close(descriptor);
+      if (descriptor === replacementDescriptor) {
+        replacementDescriptor = undefined;
+        fs.renameSync(files.source, files.replacement);
+        fs.renameSync(files.archived, files.source);
+      }
+    });
+    const wait = vi.spyOn(Atomics, "wait");
+    let prepared: ReturnType<typeof prepareSqliteReadOnlyLocationSyncInProcess> | undefined;
+    let failure: unknown;
+    try {
+      try {
+        prepared = prepareSqliteReadOnlyLocationSyncInProcess(
+          files.source,
+          files.staging,
+          identity,
+        );
+      } catch (error) {
+        failure = error;
+      } finally {
+        if (prepared) {
+          expect(prepared.cleanup(), label).toBe(true);
+        }
+      }
+      expect(injected, label).toBe(true);
+      expect(failure, label).toBeInstanceOf(Error);
+      expect(failure, label).toHaveProperty(
+        "message",
+        expect.stringMatching(/file identity changed/),
+      );
+      expect(wait, label).not.toHaveBeenCalled();
+      expect(replacementDescriptor, label).toBeUndefined();
+      expect(readDatabasePathIdentitySync(files.source), label).toEqual(identity);
+      expect(fs.readFileSync(files.source), label).toEqual(files.bytes);
+      expect(fs.readFileSync(files.replacement), label).toEqual(files.bytes);
+      expect(fs.readdirSync(files.staging), label).toEqual([]);
+    } finally {
+      opening.mockRestore();
+      closing.mockRestore();
+      wait.mockRestore();
+    }
+  }
 });

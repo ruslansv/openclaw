@@ -1,12 +1,13 @@
 #!/usr/bin/env node
 // Materialize compiler and lint selections only after the check-planning job installs dependencies.
 import { appendFileSync, existsSync } from "node:fs";
-import { detectChangedLanes } from "./changed-lanes.mts";
+import { detectChangedLanes, detectChangedLanesForPaths } from "./changed-lanes.mts";
 import { isDirectRunUrl } from "./lib/direct-run.mjs";
 import { runWithFailedTrailer } from "./lib/failed-trailer.mts";
 import { isRecord } from "./lib/record-shared.mjs";
 import {
   resolveChangedCiTsgoInputs,
+  resolveCiTsgoGraphs,
   selectTsgoCoreTestStripe,
 } from "./lib/tsgo-core-test-shards.mts";
 
@@ -21,6 +22,7 @@ type CheckRow = {
 type StripeRow = {
   stripe: number;
   lint_selection_json?: string;
+  shared_central_lint_selection_json?: string;
   type_graph_names_json?: string;
   root_type_stripe?: string;
 };
@@ -30,7 +32,7 @@ export type CiCheckPlanInput = {
   changedBaseRef?: string;
   extensionLintMode?: "affected" | "full";
   preserveFullChecks?: boolean;
-  typeGraphBoundaryOwner: "" | "check-plan" | "additional-checks";
+  typeGraphBoundaryOwner: "" | "check-plan" | "additional-checks" | "changed-check";
   changedPaths: string[];
   changedCoreTestPaths: string[] | null;
   runnerProfile: string;
@@ -52,8 +54,28 @@ export async function createCiCheckPlan(input: CiCheckPlanInput) {
         })
       : null;
   const started = performance.now();
-  const typePlan =
-    !input.preserveFullChecks && (runs("prod-types") || runs("test-types"))
+  if (input.typeGraphBoundaryOwner === "changed-check" && input.preserveFullChecks) {
+    throw new Error("Changed-check compiler delegation cannot preserve unrelated full checks");
+  }
+  const changedCheck =
+    input.typeGraphBoundaryOwner === "changed-check"
+      ? (await import("./check-changed.mts")).createChangedCheckPlan(
+          detectChangedLanesForPaths({
+            paths: input.changedPaths,
+            base: input.changedBaseRef ?? "origin/main",
+            head: "HEAD",
+          }),
+          { delegateCompilers: true, base: input.changedBaseRef, head: "HEAD" },
+        )
+      : null;
+  const typePlan = changedCheck
+    ? {
+        mode: "changed-check",
+        graphs: changedCheck.delegatedTypeGraphs.length
+          ? resolveCiTsgoGraphs(changedCheck.delegatedTypeGraphs)
+          : [],
+      }
+    : !input.preserveFullChecks && (runs("prod-types") || runs("test-types"))
       ? await (
           await import("./run-tsgo-core-test-shards.mts")
         ).createChangedCiTypeCheckPlan(input.changedPaths, {
@@ -300,12 +322,54 @@ export async function createCiCheckPlan(input: CiCheckPlanInput) {
       centralLintSelection = JSON.stringify(withExtensions(central, selectedStripes));
     }
   }
+  // Full hybrid stripe 1 already has the same 16-class setup. Keep larger central
+  // owners separate, and retain a check row for the existing required gate.
+  const firstCoreLint = coreLint.find((row) => row.stripe === 1);
+  const centralLintIndex = checkRows.findIndex((row) => row.task === "lint");
+  if (
+    input.runnerProfile === "hybrid" &&
+    input.preserveFullChecks &&
+    coreLint.length === 2 &&
+    coreLint.some((row) => row.stripe === 2) &&
+    coreLint.every((row) => !row.lint_selection_json) &&
+    firstCoreLint &&
+    centralLintIndex >= 0 &&
+    centralLintSelection &&
+    checkRows.some((row) => row.task !== "lint")
+  ) {
+    const { createChangedCheckPlan } = await import("./check-changed.mts");
+    const commands = createChangedCheckPlan(detectChangedLanes(input.changedPaths), {
+      lintOnly: true,
+      lintSelection: JSON.parse(centralLintSelection),
+      lintThreads: 1,
+    }).commands;
+    const scriptsArgs = [
+      "--import",
+      "./scripts/tsx.mjs",
+      "scripts/run-oxlint-shards.mts",
+      "--only=scripts",
+      "--threads=1",
+    ];
+    if (
+      commands.length > 0 &&
+      commands.every(
+        ({ bin, args }) =>
+          (!bin && args[0] === "format:check") ||
+          (bin === "node" &&
+            args.length === scriptsArgs.length &&
+            args.every((arg, index) => arg === scriptsArgs[index])),
+      )
+    ) {
+      firstCoreLint.shared_central_lint_selection_json = centralLintSelection;
+      checkRows.splice(centralLintIndex, 1);
+    }
+  }
   const checkJobCount =
     checkRows.length +
     (hosted ? coreRows.length + coreLint.length : 0) +
     (input.runnerProfile === "hybrid" ? extensionLint.length : 0);
   if (checkJobCount > 400) {
-    throw new Error("Check planning exceeds the observer's 400-job inventory bound");
+    throw new Error("Check planning exceeds the 400-job inventory bound");
   }
   if (typePlan) {
     console.log(
@@ -313,7 +377,6 @@ export async function createCiCheckPlan(input: CiCheckPlanInput) {
     );
   }
   return {
-    check_job_count: checkJobCount,
     check_matrix: { include: checkRows },
     core_type_matrix: { include: coreRows },
     lint_core_matrix: { include: coreLint },
@@ -381,7 +444,8 @@ function parseInput(value: unknown): CiCheckPlanInput {
   if (
     boundaryOwner !== "" &&
     boundaryOwner !== "check-plan" &&
-    boundaryOwner !== "additional-checks"
+    boundaryOwner !== "additional-checks" &&
+    boundaryOwner !== "changed-check"
   ) {
     throw new Error("Check planning requires its compiler boundary owner");
   }

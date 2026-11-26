@@ -2,7 +2,6 @@ import { compareChatQueueOrder, isMovableChatQueueItem } from "../../lib/chat/ch
 import type { ChatAttachment, ChatQueueItem } from "../../lib/chat/chat-types.ts";
 import { sameQueuedDeliveryVersion } from "../../lib/chat/outbox-store-codec.ts";
 import type { StoredChatOutboxScope } from "../../lib/chat/outbox-store-scope.ts";
-import type { captureChatOutboxAdmission } from "../../lib/chat/outbox-store.ts";
 import type { SenderIdentity } from "../../lib/chat/sender-label.ts";
 import { scopedAgentIdForSession, type SessionScopeHost } from "../../lib/sessions/index.ts";
 import { resolveUiConversationIdentity } from "../../lib/sessions/session-key.ts";
@@ -87,28 +86,6 @@ export function enqueueChatMessage(
   return keepVolatileQueuedMessage(host, host.sessionKey, item, item.agentId);
 }
 
-export function enqueuePendingRunMessage(
-  host: ChatQueueScopedSessionHost,
-  text: string,
-  pendingRunId: string,
-  sender?: SenderIdentity,
-) {
-  const trimmed = text.trim();
-  if (!trimmed) {
-    return;
-  }
-  // Local commands join an existing run without a wire chat.send, so this
-  // pending row intentionally has no fake send identity.
-  const item: ChatQueueItem = {
-    id: generateUUID(),
-    text: trimmed,
-    createdAt: Date.now(),
-    pendingRunId,
-    ...(sender ? { sender } : {}),
-  };
-  keepVolatileQueuedMessage(host, host.sessionKey, item);
-}
-
 export function readChatQueueForScope(
   host: ChatQueueScopedSessionHost,
   sessionKey: string,
@@ -162,14 +139,6 @@ export function confirmQueuedMessageCustody(
         : {}),
     })) !== null
   );
-}
-
-export function admitQueuedMessageForSession(
-  host: ChatQueueScopedSessionHost,
-  captured: ReturnType<typeof captureChatOutboxAdmission>,
-  item: ChatQueueItem,
-): boolean {
-  return chatOutboxOwner(host).admit(host, captured, item) === "admitted";
 }
 
 export function excludeComposerAttachments(

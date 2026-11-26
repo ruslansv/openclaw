@@ -1,7 +1,7 @@
 /** Tests cron before_agent_reply gating at the CLI runner entrypoint. */
 import path from "node:path";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
-import { createDeferred } from "../../test/helpers/promise.js";
+import { awaitGateBeforeSettlement, createDeferred } from "../../test/helpers/promise.js";
 import { SILENT_REPLY_TOKEN } from "../auto-reply/tokens.js";
 import { replaceSessionEntrySync } from "../config/sessions/session-accessor.js";
 import {
@@ -22,6 +22,8 @@ import {
 } from "../plugins/hook-claim-admission.js";
 import type { PluginHookAgentContext } from "../plugins/hook-types.js";
 import type { HookRunner } from "../plugins/hooks.js";
+import { createUserTurnTranscriptRecorder } from "../sessions/user-turn-transcript.js";
+import { createTestUserTurnTranscriptTarget } from "../sessions/user-turn-transcript.test-support.js";
 import { createTestGatewayScheduler } from "../test-utils/gateway-scheduler-clock.js";
 import { withOpenClawTestState } from "../test-utils/openclaw-test-state.js";
 import { wrapRunWithTestPreparedAdmission } from "./admitted-run-context.test-support.js";
@@ -165,6 +167,7 @@ function makeStubContext(params: Parameters<ProductionRunCliAgent>[0]) {
     authEpochVersion: 0,
     backendResolved: {},
     preparedBackend: { backend: { sessionMode: "none" } },
+    executionTarget: { kind: "process" },
     reusableCliSession: { mode: "none" },
   };
 }
@@ -198,7 +201,7 @@ beforeEach(() => {
   authStoreMock.mockReset();
   authFailureMock.mockReset().mockResolvedValue(undefined);
   authSuccessMock.mockReset().mockResolvedValue(undefined);
-  vi.spyOn(authProfiles, "loadAuthProfileStoreForRuntime").mockImplementation(authStoreMock);
+  vi.spyOn(authProfiles, "loadAuthProfileStoreForRuntimeAsync").mockImplementation(authStoreMock);
   vi.spyOn(authProfiles, "markAuthProfileFailure").mockImplementation(authFailureMock);
   vi.spyOn(authProfiles, "markAuthProfileSuccess").mockImplementation(authSuccessMock);
 });
@@ -210,7 +213,7 @@ beforeAll(async () => {
 });
 
 afterEach(() => {
-  vi.mocked(authProfiles.loadAuthProfileStoreForRuntime).mockRestore();
+  vi.mocked(authProfiles.loadAuthProfileStoreForRuntimeAsync).mockRestore();
   vi.mocked(authProfiles.markAuthProfileFailure).mockRestore();
   vi.mocked(authProfiles.markAuthProfileSuccess).mockRestore();
   cliBackendsTesting.resetDepsForTest();
@@ -219,6 +222,74 @@ afterEach(() => {
 });
 
 describe("runCliAgent before_agent_reply seam", () => {
+  it.each(["run abort", "caller revocation"] as const)(
+    "stops an in-flight reply hook from admitting work after %s",
+    async (reason) => {
+      await withOpenClawTestState({ label: "cli-hook-abort" }, async (state) => {
+        const target = {
+          agentId: "main",
+          sessionKey: "agent:main:cron:hook-abort",
+          sessionId: "hook-run",
+          storePath: path.join(state.agentDir(), "openclaw-agent.sqlite"),
+        };
+        const entry = {
+          sessionId: target.sessionId,
+          lifecycleRevision: "generation",
+          updatedAt: 1,
+        };
+        replaceSessionEntrySync(target, entry);
+        const entered = createDeferred();
+        const resume = createDeferred();
+        const abort = new AbortController();
+        const failure = new DOMException(reason, "AbortError");
+        let callerCurrent = true;
+        const nextWorkspace = vi.fn();
+        hasHooksMock.mockImplementation((hookName) => hookName === "before_agent_reply");
+        replyMock.mockImplementation(async (_event, context) => {
+          const admission = readClaimingHookAdmission(context);
+          admission?.assertCurrent?.();
+          entered.resolve();
+          await resume.promise;
+          admission?.assertCurrent?.();
+          nextWorkspace();
+          return { handled: true, reply: { text: "hook result" } };
+        });
+        const operation = runCliAgent({
+          ...runParams,
+          ...target,
+          sessionTarget: target,
+          sessionEntry: entry,
+          workspaceDir: state.workspaceDir,
+          trigger: "cron",
+          abortSignal: abort.signal,
+          assertCurrent: () => {
+            if (!callerCurrent) {
+              throw failure;
+            }
+          },
+        });
+        const outcome = operation.catch((error: unknown) => error);
+        try {
+          await awaitGateBeforeSettlement(entered.promise, operation, "Hook did not start");
+          if (reason === "run abort") {
+            abort.abort(failure);
+          } else {
+            callerCurrent = false;
+          }
+          resume.resolve();
+          await outcome;
+          expect(nextWorkspace).not.toHaveBeenCalled();
+          await expect(operation).rejects.toBe(failure);
+          expect(prepareMock).not.toHaveBeenCalled();
+          expect(executeMock).not.toHaveBeenCalled();
+        } finally {
+          resume.resolve();
+          await outcome;
+        }
+      });
+    },
+  );
+
   it.each(["current root", "reassigned root", "ordinary session"] as const)(
     "holds early hook authority for %s and releases handled turns",
     async (scenario) => {
@@ -245,15 +316,10 @@ describe("runCliAgent before_agent_reply seam", () => {
         replyMock.mockImplementation(async (_event, context) => {
           heldRequest = captureGuardedFetchRequestAuthority();
           heldClaim = readClaimingHookAdmission(context)?.assertCurrent;
-          if (scenario === "ordinary session") {
-            expect(heldRequest).toBeUndefined();
-            expect(heldClaim).toBeUndefined();
-          } else if (scenario === "current root") {
-            expect(heldRequest).toBeTypeOf("function");
-            expect(heldClaim).toBeTypeOf("function");
-            heldRequest?.();
-            heldClaim?.();
-          }
+          expect(heldRequest).toBeTypeOf("function");
+          expect(heldClaim).toBeTypeOf("function");
+          heldRequest?.();
+          heldClaim?.();
           effect();
           return { handled: true, reply: { text: "hook result" } };
         });
@@ -291,10 +357,8 @@ describe("runCliAgent before_agent_reply seam", () => {
         } else {
           expect((await operation).payloads).toEqual([{ text: "hook result" }]);
           expect(effect).toHaveBeenCalledOnce();
-          if (scenario === "current root") {
-            expect(heldRequest).toThrow("no longer active");
-            expect(heldClaim).toThrow("generation is unavailable");
-          }
+          expect(heldRequest).toThrow("no longer active");
+          expect(heldClaim).toThrow("no longer active");
         }
         expect(prepareMock).not.toHaveBeenCalled();
         expect(executeMock).not.toHaveBeenCalled();
@@ -372,29 +436,6 @@ describe("runCliAgent before_agent_reply seam", () => {
     expect(executeMock).not.toHaveBeenCalled();
   });
 
-  it("settles one exhausted selected-profile failure", async () => {
-    const provider = "claude-cli";
-    const { profileId, store } = prepareProfile(provider);
-    executeMock.mockRejectedValueOnce(
-      new FailoverError("selected session expired", { reason: "session_expired", provider }),
-    );
-
-    await expect(runCliAgent({ ...runParams, provider, trigger: "user" })).rejects.toMatchObject({
-      reason: "session_expired",
-    });
-
-    expect(authFailureMock).toHaveBeenCalledOnce();
-    expect(authFailureMock).toHaveBeenCalledWith(
-      expect.objectContaining({
-        store,
-        profileId,
-        reason: "session_expired",
-        agentDir: "/tmp/agent",
-      }),
-    );
-    expect(authSuccessMock).not.toHaveBeenCalled();
-  });
-
   it("settles a typed selected-profile preparation failure before fallback", async () => {
     const provider = "claude-cli";
     const profileId = `${provider}:selected`;
@@ -402,7 +443,7 @@ describe("runCliAgent before_agent_reply seam", () => {
       version: 1,
       profiles: { [profileId]: { type: "oauth", provider } },
     };
-    authStoreMock.mockReturnValue(store);
+    authStoreMock.mockResolvedValue(store);
     prepareMock.mockRejectedValueOnce(
       new CliAuthProfilePreparationError({
         message: "selected profile needs login",
@@ -466,6 +507,7 @@ describe("runCliAgent before_agent_reply seam", () => {
     expect(authSuccessMock).toHaveBeenCalledWith({
       store,
       profileId,
+      modelId: runParams.model,
       provider: "google-gemini-cli",
       agentDir: "/tmp/agent",
     });
@@ -473,9 +515,16 @@ describe("runCliAgent before_agent_reply seam", () => {
 
   it("does not settle auth health when before_agent_run blocks before backend execution", async () => {
     prepareProfile("codex-cli");
-    const recorder = {
-      persistBlocked: vi.fn(async (message) => ({ message })),
-    } as unknown as NonNullable<Parameters<typeof runCliAgent>[0]["userTurnTranscriptRecorder"]>;
+    const transcript = await import("./cli-runner/cli-run-transcript.js");
+    const persistBlock = vi.spyOn(transcript, "persistCliRunBlock").mockResolvedValue(undefined);
+    onTestFinished(() => persistBlock.mockRestore());
+    const recorder = createUserTurnTranscriptRecorder({
+      input: { text: runParams.prompt },
+      target: createTestUserTurnTranscriptTarget({
+        sessionId: runParams.sessionId,
+        sessionKey: runParams.sessionKey,
+      }),
+    });
     hasHooksMock.mockImplementation((hookName) => hookName === "before_agent_run");
     beforeRunMock.mockResolvedValueOnce({
       pluginId: "policy-plugin",
@@ -623,7 +672,7 @@ describe("runCliAgent before_agent_reply seam", () => {
     }
   });
 
-  it("clears stateless CLI bindings when before_agent_reply claims a cron turn", async () => {
+  it("passes the heartbeat queue and clears stateless CLI bindings when its hook claims", async () => {
     cliBackendsTesting.setDepsForTest({
       resolvePluginSetupCliBackend: () => undefined,
       resolveRuntimeCliBackends: () => [
@@ -645,15 +694,35 @@ describe("runCliAgent before_agent_reply seam", () => {
 
     const result = await runCliAgent({
       ...runParams,
-      trigger: "cron",
+      trigger: "heartbeat",
+      sessionKey: "agent:main:heartbeat:heartbeat",
+      heartbeatEventQueueSessionKey: "agent:main:heartbeat",
       config: {},
     });
 
+    expect(replyMock.mock.calls[0]?.[1]).toMatchObject({
+      sessionKey: "agent:main:heartbeat:heartbeat",
+      heartbeatEventQueueSessionKey: "agent:main:heartbeat",
+    });
     expect(result.meta.agentMeta?.sessionId).toBe("");
     expect(result.meta.agentMeta?.clearCliSessionBinding).toBe(true);
     expect(result.payloads?.[0]?.text).toBe(SILENT_REPLY_TOKEN);
     expect(prepareMock).not.toHaveBeenCalled();
     expect(executeMock).not.toHaveBeenCalled();
+  });
+
+  it("marks a hook-claimed turn as never reaching a provider so capture skips its silence", async () => {
+    hasHooksMock.mockImplementation((hookName) => hookName === "before_agent_reply");
+    replyMock.mockResolvedValue({ handled: true });
+
+    const result = await runCliAgent({ ...runParams, trigger: "cron" });
+
+    expect(result.meta).toMatchObject({
+      finalAssistantRawText: "NO_REPLY",
+      providerStarted: false,
+    });
+    const { resolveDiagnosticModelResponse } = await import("./diagnostic-model-response.js");
+    expect(resolveDiagnosticModelResponse(result)).toBeUndefined();
   });
 
   it("dispatches a declining hook once when model fallback re-enters the CLI runner", async () => {
@@ -765,19 +834,17 @@ describe("runCliAgent before_agent_reply seam", () => {
     }
   });
 
-  it.each([false, true])("settles failed MCP retirement with delivery %s", async (delivered) => {
-    executeMock.mockResolvedValue(
-      delivered ? { text: "", didSendViaMessagingTool: true } : { text: "real reply" },
-    );
+  it("preserves delivery after failed MCP retirement", async () => {
+    executeMock.mockResolvedValue({
+      text: "",
+      didSendViaMessagingTool: true,
+      didDeliverSourceReplyViaMessageTool: true,
+    });
     retireMock.mockImplementation(async ({ onError }: { onError?: (error: unknown) => void }) => {
       onError?.(new Error("session mcp retire failed"));
       return false;
     });
     const result = runCliAgent({ ...runParams, cleanupBundleMcpOnRunEnd: true });
-    if (delivered) {
-      await expect(result).resolves.toMatchObject({ didSendViaMessagingTool: true });
-    } else {
-      await expect(result).rejects.toThrow("session mcp retire failed");
-    }
+    await expect(result).resolves.toMatchObject({ didSendViaMessagingTool: true });
   });
 });

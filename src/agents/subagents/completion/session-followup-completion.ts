@@ -68,7 +68,6 @@ export function withFollowupSuccessor<T>(successor: FollowupSuccessor, run: () =
 }
 
 export class SessionFollowupCompletion implements FollowupCompletionOwner {
-  readonly request: FollowupRequest;
   private readonly lifetime = new AbortController();
   readonly signal = this.lifetime.signal;
   private readonly lifecycleGeneration = getAgentRunLifecycleGeneration();
@@ -86,8 +85,7 @@ export class SessionFollowupCompletion implements FollowupCompletionOwner {
   private consumed = false;
   private readonly revoked: () => void;
 
-  private constructor(request: FollowupRequest) {
-    this.request = request;
+  private constructor(readonly request: FollowupRequest) {
     this.execution = { runId: request.runId, settled: createDeferredCore(), yielded: false };
     this.revoked = () => this.close(new Error("Followup completion authority was revoked."));
     void this.result.promise.catch(() => {});
@@ -285,6 +283,21 @@ export class SessionFollowupCompletion implements FollowupCompletionOwner {
       this.taking = false;
     }
   }
+  settlePartition(entries: readonly SubagentRunRecord[], generation: number | undefined): void {
+    const cohort = this.cohort;
+    if (!cohort || cohort.generation !== generation) {
+      return;
+    }
+    // A committed early wake releases only its own entries. The later successor
+    // must still match the complete remaining cohort, not an arbitrary subset.
+    this.cohort = {
+      ...cohort,
+      entries: cohort.entries.filter(
+        (entry) => !entries.some((settled) => isSameSubagentRunOwner(entry, settled)),
+      ),
+    };
+  }
+
   replaceCohortEntry(previous: SubagentRunRecord, next: SubagentRunRecord): void {
     const cohorts = [this.cohort, this.execution.admittedCohort].filter(
       (cohort): cohort is Cohort =>

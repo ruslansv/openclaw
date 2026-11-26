@@ -1,3 +1,4 @@
+import type { ProviderModelRef } from "@openclaw/model-catalog-core/model-catalog-refs";
 import type { ActiveMediaModel } from "../../packages/media-understanding-common/src/active-model.js";
 // Public media-understanding runtime API types for file-based image/audio/video
 // helpers and direct structured extraction.
@@ -41,19 +42,14 @@ export type RunMediaUnderstandingFileResult = {
 
 export type DescribeImageFileParams = Omit<RunMediaUnderstandingFileParams, "capability">;
 
-export type DescribeImageFileWithModelParams = {
-  filePath: string;
-  mediaUrl?: string;
-  cfg: OpenClawConfig;
-  agentId?: string;
-  agentDir?: string;
-  workspaceDir?: string;
-  mime?: string;
+export type DescribeImageFileWithModelParams = Omit<
+  RunMediaUnderstandingFileParams,
+  "capability" | "activeModel" | "scopeContext" | "prompt"
+> & {
   provider: string;
   model: string;
   prompt: string;
   maxTokens?: number;
-  timeoutMs?: number;
 };
 
 export type PreparedImageDescriptionInput = ImagesDescriptionInput;
@@ -91,7 +87,7 @@ type ExtractStructuredWithModelResult = Awaited<
 export type DescribeVideoFileParams = Omit<
   DescribeImageFileParams,
   "mediaUrl" | "prompt" | "timeoutMs" | "scopeContext"
->;
+> & { modelOverride?: ProviderModelRef };
 
 export type TranscribeAudioFileParams = DescribeVideoFileParams & {
   language?: string;

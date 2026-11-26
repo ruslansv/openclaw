@@ -69,6 +69,7 @@ export const ModelCompatSchema = z
      * prompt in `input` unless set true here after verifying against that endpoint.
      */
     supportsInstructions: z.boolean().optional(),
+    cachesInstructions: z.boolean().optional(),
     /**
      * Whether the provider supports `stream_options: { include_usage: true }` for token usage in
      * streaming responses. Default: true.
@@ -95,6 +96,8 @@ export const ModelCompatSchema = z
     supportedReasoningEfforts: z.array(z.string().min(1)).optional(),
     /** Per-level reasoning effort overrides, e.g. map "off" to "low" for models that cannot disable thinking. */
     reasoningEffortMap: z.record(z.string().min(1), z.string().min(1)).optional(),
+    /** Thinking level a new session starts at. When set, this row owns the thinking profile. */
+    defaultThinkingLevel: z.string().min(1).optional(),
     /** Which field to use for max tokens. Default: auto-detected from URL. */
     maxTokensField: z
       .union([z.literal("max_completion_tokens"), z.literal("max_tokens")])

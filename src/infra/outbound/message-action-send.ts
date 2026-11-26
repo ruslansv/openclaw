@@ -13,7 +13,6 @@ import {
 import { resolveResponsePrefixTemplate } from "../../auto-reply/reply/response-prefix-template.js";
 import { normalizeOutboundLocation } from "../../channels/location.js";
 import type { ChannelId, ChannelMessageActionName } from "../../channels/plugins/types.public.js";
-import type { OpenClawConfig } from "../../config/types.openclaw.js";
 import {
   hasLegacyInteractiveReplyBlocks,
   hasMessagePresentationBlocks,
@@ -23,6 +22,7 @@ import {
   type ReplyPayloadDelivery,
 } from "../../interactive/payload.js";
 import type { AssistantDeliveryTtsFacts } from "../../llm/types.js";
+import { createSubsystemLogger } from "../../logging/subsystem.js";
 import { resolveAgentScopedOutboundMediaAccess } from "../../media/read-capability.js";
 import { readBooleanParam } from "../../plugin-sdk/boolean-param.js";
 import { withChannelReadAuthority } from "../../shared/channel-read-authority.js";
@@ -31,19 +31,21 @@ import { stripUnsupportedCitationControlMarkers } from "../../shared/text/citati
 import { findCodeRegions } from "../../shared/text/code-regions.js";
 import { stripFormattedReasoningMessage } from "../../shared/text/formatted-reasoning-message.js";
 import { parseInlineDirectives } from "../../utils/directive-tags.js";
+import { formatErrorMessage } from "../errors.js";
 import { throwIfAborted } from "./abort.js";
-import type {
-  MessageActionInput,
-  MessageActionResult,
-  ResolvedActionContext,
+import {
+  messageActionRequesterMediaContext,
+  type MessageActionInput,
+  type MessageActionResult,
+  type ResolvedActionContext,
 } from "./message-action-contracts.js";
 import {
-  annotateSourceDelivery,
   applyMessageCrossContextMarker,
   executeGatewayAction,
 } from "./message-action-execution.js";
 import { stageGatewayWorkspaceMedia } from "./message-action-gateway-media.js";
 import { collectAttachmentSources, normalizeSandboxMediaSource } from "./message-action-params.js";
+import { annotateSourceDelivery } from "./message-action-result-acceptance.js";
 import {
   applySendLocationToActionParams,
   applySendPayloadPartsToActionParams,
@@ -52,8 +54,8 @@ import {
   withSendNormalization,
 } from "./message-action-send-payload.js";
 import {
-  prepareOutboundMirrorRoute,
   resolveAndApplyOutboundReplyToId,
+  resolveAndApplyOutboundThreadId,
 } from "./message-action-threading.js";
 import { maybeApplyTtsToMessageActionSendPayload } from "./message-action-tts.js";
 import {
@@ -62,6 +64,12 @@ import {
   materializeMessagePresentationFallback,
 } from "./outbound-send-service.js";
 import { ensureOutboundSessionEntry, resolveOutboundSessionRoute } from "./outbound-session.js";
+import {
+  isDeliveredCurrentSourceReply,
+  mirrorDeliveredSourceReplyToTranscript,
+} from "./source-reply-mirror.js";
+
+const log = createSubsystemLogger("outbound/message-action");
 
 function resolveReplyMediaAttachmentType(value: unknown): ReplyMediaAttachment["type"] {
   return value === "image" || value === "audio" || value === "video" || value === "file"
@@ -70,7 +78,6 @@ function resolveReplyMediaAttachmentType(value: unknown): ReplyMediaAttachment["
 }
 
 export async function buildMessagePayload(params: {
-  cfg: OpenClawConfig;
   actionParams: Record<string, unknown>;
   input: MessageActionInput;
   channel?: ChannelId;
@@ -137,47 +144,31 @@ export async function buildMessagePayload(params: {
   });
   const topLevelFilename = readToolStringParam(actionParams, "filename");
   const topLevelMimeType = readToolStringParam(actionParams, "contentType");
+  const attachmentEntries = attachmentSources.map((source) => ({
+    url: source.value,
+    filename: source.filename,
+    mimeType: source.contentType,
+    type: resolveReplyMediaAttachmentType(source.attachment.type),
+  }));
   const attachmentByUrl = new Map(
-    attachmentSources.map((source) => [
-      normalizeOptionalString(source.value),
-      {
-        filename: source.filename,
-        mimeType: source.contentType,
-        type: resolveReplyMediaAttachmentType(source.attachment.type),
-      },
-    ]),
+    attachmentEntries.map(({ url, ...metadata }) => [normalizeOptionalString(url), metadata]),
   );
-  const mediaEntries: Array<{
-    url: string;
-    filename?: string;
-    mimeType?: string;
-    type?: ReplyMediaAttachment["type"];
-  }> = [];
-  const pushMedia = (
-    value?: string | null,
-    metadata?: { filename?: string; mimeType?: string; type?: ReplyMediaAttachment["type"] },
-  ) => {
-    const trimmed = normalizeOptionalString(value);
-    if (!trimmed) {
-      return;
-    }
-    mediaEntries.push({ url: trimmed, ...metadata });
-  };
-  pushMedia(mediaHint, {
-    ...attachmentByUrl.get(normalizeOptionalString(mediaHint)),
-    filename: topLevelFilename ?? attachmentByUrl.get(normalizeOptionalString(mediaHint))?.filename,
-    mimeType: topLevelMimeType ?? attachmentByUrl.get(normalizeOptionalString(mediaHint))?.mimeType,
+  const primaryAttachment = attachmentByUrl.get(normalizeOptionalString(mediaHint));
+  const mediaEntries = [
+    {
+      url: mediaHint,
+      ...primaryAttachment,
+      filename: topLevelFilename ?? primaryAttachment?.filename,
+      mimeType: topLevelMimeType ?? primaryAttachment?.mimeType,
+    },
+    ...mediaUrlHints.map((url) =>
+      Object.assign({ url }, attachmentByUrl.get(normalizeOptionalString(url))),
+    ),
+    ...attachmentEntries,
+  ].flatMap((entry) => {
+    const url = normalizeOptionalString(entry.url);
+    return url ? [{ ...entry, url }] : [];
   });
-  for (const mediaUrlHint of mediaUrlHints) {
-    pushMedia(mediaUrlHint, attachmentByUrl.get(normalizeOptionalString(mediaUrlHint)));
-  }
-  for (const attachmentSource of attachmentSources) {
-    pushMedia(attachmentSource.value, {
-      filename: attachmentSource.filename,
-      mimeType: attachmentSource.contentType,
-      type: resolveReplyMediaAttachmentType(attachmentSource.attachment.type),
-    });
-  }
 
   const normalizedMedia = await Promise.all(
     mediaEntries.map(async (entry) => {
@@ -203,11 +194,14 @@ export async function buildMessagePayload(params: {
   message = stripPlainTextToolCallBlocks(stripUnsupportedCitationControlMarkers(parsed.text), {
     resolveProtectedRanges: findCodeRegions,
   });
-  if (message || !hasPresentation) {
-    actionParams.message = message;
-  } else {
-    delete actionParams.message;
-  }
+  const updateActionMessage = () => {
+    if (message || !hasPresentation) {
+      actionParams.message = message;
+    } else {
+      delete actionParams.message;
+    }
+  };
+  updateActionMessage();
   if (!actionParams.replyTo && parsed.replyToId) {
     actionParams.replyTo = parsed.replyToId;
   }
@@ -248,7 +242,7 @@ export async function buildMessagePayload(params: {
       input.messageActionAuthorization?.scheduled ? input.assertDirectAdapterHandoff : undefined,
       () =>
         applyMessageCrossContextMarker({
-          cfg: params.cfg,
+          cfg: input.cfg,
           channel,
           action: "send",
           target,
@@ -276,11 +270,7 @@ export async function buildMessagePayload(params: {
   ) {
     throw new Error("send requires text or media or location");
   }
-  if (message || !hasPresentation) {
-    actionParams.message = message;
-  } else {
-    delete actionParams.message;
-  }
+  updateActionMessage();
   const gifPlayback = readBooleanParam(actionParams, "gifPlayback") ?? false;
   const forceDocument =
     readBooleanParam(actionParams, "forceDocument") ??
@@ -373,7 +363,6 @@ export async function executeMessageSend(ctx: ResolvedActionContext): Promise<Me
   const action: ChannelMessageActionName = "send";
   const to = readToolStringParam(params, "to", { required: true });
   let sendPayload = await buildMessagePayload({
-    cfg,
     actionParams: params,
     input,
     channel,
@@ -421,22 +410,37 @@ export async function executeMessageSend(ctx: ResolvedActionContext): Promise<Me
     toolContext: input.toolContext,
     matchesToolContextTarget: channelPlugin?.threading?.matchesToolContextTarget,
   });
-  const { resolvedThreadId, outboundRoute } = await prepareOutboundMirrorRoute({
+  const resolvedThreadId = resolveAndApplyOutboundThreadId(params, {
     cfg,
-    channel,
     to,
-    actionParams: params,
     accountId,
     toolContext: input.toolContext,
-    agentId,
-    currentSessionKey: input.sessionKey,
-    dryRun,
-    resolvedTarget,
     resolveAutoThreadId: channelPlugin?.threading?.resolveAutoThreadId,
     resolveReplyTransport: channelPlugin?.threading?.resolveReplyTransport,
     replyToIsExplicit: initialReply?.source === "explicit",
-    resolveOutboundSessionRoute,
   });
+  // Route resolution is read-only; persist only after the send succeeds so a
+  // failed probe cannot rebind the main session's delivery route.
+  const outboundRoute =
+    agentId && !dryRun
+      ? await resolveOutboundSessionRoute({
+          cfg,
+          channel,
+          agentId,
+          accountId,
+          target: to,
+          currentSessionKey: input.sessionKey,
+          resolvedTarget,
+          replyToId: readToolStringParam(params, "replyTo"),
+          threadId: resolvedThreadId,
+        })
+      : null;
+  if (outboundRoute) {
+    params["__sessionKey"] = outboundRoute.sessionKey;
+  }
+  if (agentId) {
+    params["__agentId"] = agentId;
+  }
   const canonicalReplyToId = readToolStringParam(params, "replyTo");
   const reply =
     initialReply && canonicalReplyToId && canonicalReplyToId !== initialReply.replyToId
@@ -488,14 +492,9 @@ export async function executeMessageSend(ctx: ResolvedActionContext): Promise<Me
       cfg,
       agentId,
       mediaSources: sendPayload.mediaUrls,
-      workspaceMediaAccess: input.workspaceMediaAccess,
-      sessionKey: input.sessionKey,
+      ...messageActionRequesterMediaContext(input),
       messageProvider: input.sessionKey ? undefined : channel,
       accountId: input.sessionKey ? (input.requesterAccountId ?? accountId) : accountId,
-      requesterSenderId: input.requesterSenderId,
-      requesterSenderName: input.requesterSenderName,
-      requesterSenderUsername: input.requesterSenderUsername,
-      requesterSenderE164: input.requesterSenderE164,
     });
 
   // Required queue persistence is itself an ownership decision: neither the
@@ -539,10 +538,7 @@ export async function executeMessageSend(ctx: ResolvedActionContext): Promise<Me
         }),
       });
   if (gatewayPluginAction) {
-    const deliveryFact = projectPluginMessageDeliveryFact(gatewayPluginAction.payload);
-    if (!deliveryFact || deliveryFact.status === "settled") {
-      await commitOutboundSessionRoute();
-    }
+    // The resident Gateway owns both the accepted route and its destination history.
     return await annotateSourceDelivery(
       withSendNormalization(gatewayPluginAction, sendPayload.normalization),
       ctx,
@@ -566,6 +562,28 @@ export async function executeMessageSend(ctx: ResolvedActionContext): Promise<Me
     applySendPayloadPartsToActionParams(params, sendPayload);
   }
 
+  const sourceReplyMirror = {
+    action,
+    channel,
+    actionParams: params,
+    cfg,
+    accountId,
+    agentId,
+    currentAccountId: input.messageActionAuthorization?.requesterAccountId,
+    sessionKey: input.sourceReplySessionKey ?? input.sessionKey,
+    sessionId: input.sessionId,
+    toolContext: input.messageActionAuthorization?.toolContext,
+    idempotencyKey: ctx.idempotencyKey,
+    sourceReplyFinal: input.sourceReplyFinal,
+    toolCallId: input.sourceReplyToolCallId,
+    replyToIsExplicit: reply?.source === "explicit",
+  };
+  // Baseline destination mirroring predates the source-reply receipt owner.
+  // A matching source gets one source-aware row, not a second generic mirror.
+  // This is only routing selection; actual receipt matching still follows delivery.
+  const sourceOwnsTranscript =
+    input.sourceReplyFinal !== undefined && isDeliveredCurrentSourceReply(sourceReplyMirror);
+
   const send = await executeSendAction({
     ctx: {
       ...ctx,
@@ -583,7 +601,10 @@ export async function executeMessageSend(ctx: ResolvedActionContext): Promise<Me
               text: sendPayload.message,
               mediaUrls: sendPayload.mediaUrls,
             }
-          : outboundRoute && !dryRun && input.suppressTranscriptMirror !== true
+          : outboundRoute &&
+              !dryRun &&
+              !sourceOwnsTranscript &&
+              input.suppressTranscriptMirror !== true
             ? {
                 sessionKey: outboundRoute.sessionKey,
                 agentId,
@@ -637,6 +658,29 @@ export async function executeMessageSend(ctx: ResolvedActionContext): Promise<Me
     sendResult: send.sendResult,
     dryRun,
   };
+  const delivery = projectPluginMessageDeliveryFact(send.payload);
+  // Both local plugin actions and prepared core sends reach this settlement.
+  // Gateway-owned calls already mirror at their RPC boundary. Use the delivered
+  // payload, not tool arguments that may predate adapter preparation or hooks.
+  if (
+    !dryRun &&
+    !input.gatewayOwnedDelivery &&
+    sourceOwnsTranscript &&
+    send.deliveredPayloads?.length &&
+    delivery?.status === "settled" &&
+    !delivery.partialDelivery
+  ) {
+    try {
+      await mirrorDeliveredSourceReplyToTranscript({
+        ...sourceReplyMirror,
+        deliveredPayload: send.payload,
+        deliveredPayloads: send.deliveredPayloads,
+      });
+    } catch (error) {
+      // Delivery is already committed; a transcript failure must not resend it.
+      log.warn(`Source reply transcript commit failed: ${formatErrorMessage(error)}`);
+    }
+  }
   return await annotateSourceDelivery(
     withSendNormalization(result, sendPayload.normalization),
     ctx,

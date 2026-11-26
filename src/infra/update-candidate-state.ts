@@ -3,7 +3,6 @@ import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import type { OpenClawConfigWithLegacyRoster } from "../config/legacy.roster.js";
-import { resolveStateDir } from "../config/paths.js";
 import { listDefaultAgentDatabasePaths } from "../state/agent-database-path-discovery.js";
 import type { OpenClawSchemaVersions } from "../state/openclaw-schema-versions.js";
 import { tableExists, tableHasColumn } from "../state/openclaw-state-db-schema-helpers.js";
@@ -13,15 +12,12 @@ import {
   resolveOpenClawRegisteredAgentDatabasePath,
   resolveOpenClawStateDirForDatabasePath,
 } from "../state/openclaw-state-db.paths.js";
-import {
-  getOpenClawDatabaseMaintenanceScope,
-  maintenanceOwnerHasSourceCustody,
-} from "../state/openclaw-state-maintenance-context.js";
 import { resolveUserPath } from "./home-dir.js";
 import { executeSqliteQuerySync, getNodeSqliteKysely } from "./kysely-sync.js";
 import { openNodeSqliteDatabase } from "./node-sqlite.js";
-import { hasNodeErrorCode, normalizeWindowsPathPreservingCase } from "./path-guards.js";
+import { normalizeWindowsPathPreservingCase } from "./path-guards.js";
 import { resolvePrivateSqliteSnapshotStagingRoot } from "./sqlite-private-directory.js";
+import { tryInspectSqliteReadOnlyInProcess } from "./sqlite-readonly-inspection.js";
 import {
   retainSnapshotWork,
   withPreparedSqliteSnapshot,
@@ -47,7 +43,9 @@ import {
   sealUpdateCandidatePluginCodeLinks,
   type UpdateCandidatePluginCodeLink,
 } from "./update-candidate-plugin-code-links.js";
+import type { UpdateCandidateBundledSource } from "./update-candidate-plugins.js";
 import {
+  createUpdateStateIoReporter,
   createUpdateStateSnapshotReporter,
   type UpdateStateInspectionProgress,
 } from "./update-candidate-state.diagnostics.js";
@@ -58,10 +56,13 @@ import {
 import { withStateInspectionCleanup } from "./update-candidate-state.process.js";
 import {
   readUpdateStateDatabaseSizes,
-  readUpdateStateDatabaseSizesInProcess,
+  updateStateDatabaseExists,
 } from "./update-candidate-state.sizes.js";
-import type { UpdateDatabaseGenerations } from "./update-database-generations.js";
-import type { UpdateRecoveryCaptureAcquisition } from "./update-recovery-capture-acquisition.js";
+
+export {
+  readUpdateDatabaseGenerationObservationsIsolated,
+  readUpdateDatabaseGenerationsIsolated,
+} from "./update-candidate-state.generations.js";
 
 const UpdateStateSchemaVersionsSchema = z.array(
   z.object({
@@ -80,6 +81,7 @@ type StateInput = {
   stateDir: string;
   config: OpenClawConfigWithLegacyRoster;
   env?: NodeJS.ProcessEnv;
+  sourceBundledPlugins?: UpdateCandidateBundledSource;
 };
 type CandidateStateDatabase = Pick<
   DB,
@@ -128,23 +130,12 @@ export function updateStateSchemaVersionsMatch(
   );
 }
 
-async function fileExists(file: string): Promise<boolean> {
-  try {
-    await fs.access(file);
-    return true;
-  } catch (error) {
-    if (hasNodeErrorCode(error, "ENOENT")) {
-      return false;
-    }
-    throw error;
-  }
-}
-
 const UpdateCandidateStateInventorySchema = z
   .array(z.tuple([z.string(), StateDatabaseDiscoverySchema]))
   .transform((entries) => new Map(entries));
 export const UpdateCandidateSnapshotInventorySchema = z.object({
   databases: UpdateCandidateStateInventorySchema,
+  // Keep the released parent protocol: this field budgets every projected non-database file.
   pluginBytes: z.number().nonnegative(),
   pluginPlan: z.literal(UPDATE_CANDIDATE_PLUGIN_PLAN_FILENAME),
   // Published candidate workers before named snapshot warnings omit this field.
@@ -187,6 +178,7 @@ function collectRegisteredPaths(
       resolveOpenClawStateDirForDatabasePath(shared),
       source,
       typeof agentId === "string" && agentId.length > 0 ? { role: "agent", agentId } : undefined,
+      stored,
     );
     return { stored, source };
   });
@@ -231,12 +223,10 @@ export async function collectStateDatabasePaths(
     queueStateDatabaseSpelling(files, stateRoot, file, owner);
   };
   queue(shared, { role: "global" });
-  let directories: string[] = [];
-  if (options.includeUnconfiguredAgents !== false) {
-    directories = (await listDefaultAgentDatabasePaths(input.stateDir)).map(
-      (entry) => entry.agentId,
-    );
-  }
+  const directories =
+    options.includeUnconfiguredAgents !== false
+      ? (await listDefaultAgentDatabasePaths(input.stateDir)).map((entry) => entry.agentId)
+      : [];
   const configured = Object.entries(input.config.agents?.entries ?? {});
   for (const directory of [input.env?.OPENCLAW_AGENT_DIR, input.env?.PI_CODING_AGENT_DIR]) {
     if (directory?.trim()) {
@@ -284,7 +274,7 @@ function publishStateDatabaseVersions(
   return versions;
 }
 
-/** Read registrations and plugin ownership from one private shared copy before budgeting. */
+/** Read registrations and plugin ownership from one shared generation before budgeting. */
 export async function readUpdateCandidateStateInventoryInProcess(
   input: StateInput & {
     targetStateDir: string;
@@ -296,7 +286,13 @@ export async function readUpdateCandidateStateInventoryInProcess(
   const planPath = path.join(input.targetStateDir, UPDATE_CANDIDATE_PLUGIN_PLAN_FILENAME);
   await fs.writeFile(planPath, "", { mode: 0o600, flag: "wx" });
   let progressAt = Date.now();
+  const reportInventoryIo = createUpdateStateIoReporter(
+    input.stateDir,
+    "plugin inventory",
+    input.onProgress,
+  );
   const onProgress = async () => {
+    reportInventoryIo();
     const now = Date.now();
     if (now - progressAt < 1000) {
       return;
@@ -304,38 +300,47 @@ export async function readUpdateCandidateStateInventoryInProcess(
     progressAt = now;
     await fs.utimes(planPath, new Date(now), new Date(now));
   };
-  const { prepareUpdateCandidatePlugins } = await import("./update-candidate-plugins.js");
+  const { prepareUpdateCandidatePlugins, readUpdateCandidatePluginIndex } =
+    await import("./update-candidate-plugins.js");
   const files = await collectStateDatabasePaths(input);
   const shared = path.resolve(input.stateDir, "state", "openclaw.sqlite");
-  const measure = async (
-    sharedStateDatabasePath?: string,
-  ): Promise<z.infer<typeof UpdateCandidateSnapshotInventorySchema>> => {
+  const measure = async (sharedPluginIndex?: {
+    value: ReturnType<typeof readUpdateCandidatePluginIndex>;
+  }): Promise<z.infer<typeof UpdateCandidateSnapshotInventorySchema>> => {
     // Database discovery is complete; plugin failures must retain their own phase.
     input.onProgress?.({ phase: "plugin inventory", path: input.stateDir });
     const plugins = await prepareUpdateCandidatePlugins({
       ...input,
-      sharedStateDatabasePath,
+      sharedPluginIndex,
       onProgress,
     });
+    const { measureColdArchiveBytes } = await import("./update-candidate-cold-archives.worker.js");
+    const cold = await measureColdArchiveBytes(files, input.targetStateDir);
     await fs.writeFile(planPath, JSON.stringify(plugins));
     return {
       databases: files,
-      pluginBytes: plugins.bytes,
+      pluginBytes: plugins.bytes + cold.bytes,
       pluginPlan: UPDATE_CANDIDATE_PLUGIN_PLAN_FILENAME,
-      warnings: plugins.warnings,
+      warnings: [...plugins.warnings, ...cold.warnings],
     };
   };
-  if (await fileExists(shared)) {
+  if (await updateStateDatabaseExists(shared)) {
+    // The isolated inventory worker needs metadata, not a full private image.
+    // Pin both reads together and close before asynchronous filesystem projection.
+    input.onProgress?.({ phase: "shared database inspection", path: shared });
+    const metadata = tryInspectSqliteReadOnlyInProcess(shared, (db) => {
+      collectRegisteredPaths(db, shared, files);
+      return readUpdateCandidatePluginIndex(db);
+    });
+    if (metadata) {
+      return measure(metadata);
+    }
     return withStateDatabaseSnapshot(
       shared,
       async (location) => {
-        const db = openNodeSqliteDatabase(location, { readOnly: true });
-        try {
-          collectRegisteredPaths(db, shared, files);
-        } finally {
-          db.close();
-        }
-        return measure(location);
+        using db = openNodeSqliteDatabase(location, { readOnly: true });
+        collectRegisteredPaths(db, shared, files);
+        return measure({ value: readUpdateCandidatePluginIndex(db) });
       },
       input.targetStateDir,
       input.onProgress,
@@ -349,16 +354,12 @@ function readSharedDatabaseVersion(
   shared: string,
   files: Map<string, StateDatabaseDiscovery>,
 ): Omit<UpdateStateSchemaVersion, "path"> {
-  const db = openNodeSqliteDatabase(location, { readOnly: true });
-  try {
-    collectRegisteredPaths(db, shared, files);
-    return {
-      userVersion: readSqliteUserVersion(db),
-      contentVersion: readStateSchemaContentVersion(db),
-    };
-  } finally {
-    db.close();
-  }
+  using db = openNodeSqliteDatabase(location, { readOnly: true });
+  collectRegisteredPaths(db, shared, files);
+  return {
+    userVersion: readSqliteUserVersion(db),
+    contentVersion: readStateSchemaContentVersion(db),
+  };
 }
 
 /** Discover registered stores from the same private shared-database generation used for inspection. */
@@ -372,7 +373,7 @@ export async function discoverUpdateStateSchemaInspectionInProcess(
   const shared = path.resolve(input.stateDir, "state", "openclaw.sqlite");
   input.onProgress?.({ phase: "shared database discovery", path: shared });
   const files = await collectStateDatabasePaths(input);
-  if (!(await fileExists(shared))) {
+  if (!(await updateStateDatabaseExists(shared))) {
     return { files: [...files], sharedVersion: { path: shared, userVersion: null } };
   }
   const sharedVersion = await withStateDatabaseSnapshot(
@@ -394,6 +395,7 @@ export async function readUpdateStateSchemaVersionsInProcess(
     inspectionPlan?: UpdateStateSchemaInspectionPlan;
     stagingRoot?: string;
     onProgress?: (progress: UpdateStateInspectionProgress) => void;
+    preserveSourceArtifacts?: boolean;
   },
 ): Promise<UpdateStateSchemaVersion[]> {
   const shared = path.resolve(input.stateDir, "state", "openclaw.sqlite");
@@ -418,14 +420,18 @@ export async function readUpdateStateSchemaVersionsInProcess(
       path: file,
     });
     // Missing stores stay explicit so creation is checked and loss blocks rollback.
-    if (!(await fileExists(file))) {
+    if (!(await updateStateDatabaseExists(file))) {
       inspected.set(identity, { userVersion: null });
       continue;
     }
     if (file !== shared) {
-      // Reuse the native WAL-aware owner inside this child, avoiding both agent
-      // payload copies and a nested worker with a separate cleanup lifetime.
-      const { userVersion } = await inspectSqliteSchemaHeaderInProcess(file);
+      // This child owns source access and any artifact-preserving copy.
+      const { userVersion } = await inspectSqliteSchemaHeaderInProcess(
+        file,
+        input.stagingRoot,
+        undefined,
+        input.preserveSourceArtifacts,
+      );
       inspected.set(identity, { userVersion });
       continue;
     }
@@ -436,6 +442,7 @@ export async function readUpdateStateSchemaVersionsInProcess(
         (location) => readSharedDatabaseVersion(location, shared, files),
         input.stagingRoot,
         input.onProgress,
+        input.preserveSourceArtifacts,
       ),
     );
   }
@@ -449,7 +456,7 @@ async function discoverLegacyUpdateStateSchemaInspection(
   params.signal?.throwIfAborted();
   const shared = path.resolve(params.input.stateDir, "state", "openclaw.sqlite");
   const files = await collectStateDatabasePaths(params.input);
-  if (!(await fileExists(shared))) {
+  if (!(await updateStateDatabaseExists(shared))) {
     return { files: [...files], sharedVersion: { path: shared, userVersion: null } };
   }
   const stagingRoot = await createSqliteSnapshotStagingDirectory(
@@ -481,65 +488,13 @@ async function discoverLegacyUpdateStateSchemaInspection(
   });
 }
 
-/** Raw fingerprint reads need their own process so descriptor closes cannot release caller locks. */
-export async function readUpdateDatabaseGenerationsIsolated(
-  paths: readonly string[],
-  options: {
-    env?: NodeJS.ProcessEnv;
-    root?: string;
-    timeoutMs?: number;
-    signal?: AbortSignal;
-    acquisition?: UpdateRecoveryCaptureAcquisition;
-  } = {},
-): Promise<UpdateDatabaseGenerations> {
-  const scope = getOpenClawDatabaseMaintenanceScope();
-  const maintenanceOwner =
-    options.acquisition?.mode === "maintenance-owner" &&
-    paths.every((pathname) => maintenanceOwnerHasSourceCustody(scope, pathname));
-  const { root, timeoutMs, env: sourceEnv = process.env, signal: caller } = options;
-  const controller = new AbortController();
-  const signal = caller ? AbortSignal.any([caller, controller.signal]) : controller.signal;
-  const stagingRoot = await createSqliteSnapshotStagingDirectory(
-    resolvePrivateSqliteSnapshotStagingRoot(sourceEnv),
-    root !== undefined,
-    signal,
-  );
-  const inspection = withStateInspectionCleanup(stagingRoot, async () => {
-    const worker = { nodeRunner: process.execPath, sourceEnv, stagingRoot, timeoutMs, signal };
-    const generations = parseUpdateStateInspectionWorker(
-      await runUpdateStateInspectionWorker({
-        ...worker,
-        root,
-        ...(maintenanceOwner ? { ioBudget: "deadline" as const } : {}),
-        input: {
-          mode: "database-generations",
-          paths,
-          stateDir: resolveStateDir(sourceEnv),
-          config: {},
-        },
-        databases: maintenanceOwner
-          ? await readUpdateStateDatabaseSizesInProcess(paths, signal)
-          : await readUpdateStateDatabaseSizes(paths, worker),
-      }),
-      z.record(z.string(), z.nullable(z.string().regex(/^[a-f0-9]{64}$/u))),
-    );
-    if (
-      Object.keys(generations).length !== new Set(paths).size ||
-      paths.some((pathname) => !Object.hasOwn(generations, pathname))
-    ) {
-      throw new Error("Database generation worker did not return the supplied inventory.");
-    }
-    return generations;
-  });
-  return retainSnapshotWork(inspection, () => controller.abort());
-}
-
 /** Schema fencing reads private copies in candidate workers under size-aware deadlines. */
 export async function readUpdateStateSchemaVersions({
   root,
   nodeRunner = process.execPath,
   timeoutMs,
   signal: callerSignal,
+  onInventory,
   ...input
 }: StateInput & {
   // Omit only before activation; null forbids falling back after an uncertain swap.
@@ -547,6 +502,8 @@ export async function readUpdateStateSchemaVersions({
   nodeRunner?: string;
   timeoutMs?: number;
   signal?: AbortSignal;
+  preserveSourceArtifacts?: boolean;
+  onInventory?: (files: ReadonlyMap<string, StateDatabaseDiscovery>) => void;
 }): Promise<UpdateStateSchemaVersion[]> {
   if (root === null) {
     throw new Error("The active installation root is unknown; state inspection is unsafe.");
@@ -583,6 +540,7 @@ export async function readUpdateStateSchemaVersions({
     const discovery = legacyWorker
       ? await discoverLegacyUpdateStateSchemaInspection({ ...discoveryParams, input })
       : parseUpdateStateInspectionWorker(discoveryResult, UpdateStateSchemaInspectionPlanSchema);
+    onInventory?.(new Map(discovery.files));
     const sharedIdentity = resolveUpdateCandidateStateIdentity(input.stateDir, shared);
     // Legacy workers recopy the shared database and may inspect every raw alias.
     // Current workers reuse the discovered shared version and inspect each remaining identity once.
@@ -616,6 +574,8 @@ export async function snapshotUpdateCandidateState(
   },
 ): Promise<z.infer<typeof UpdateCandidateStateSnapshotSchema>> {
   const { createVerifiedSqliteSnapshot } = await import("./sqlite-snapshot.js");
+  const { AGENT_FTS_SCHEMAS } = await import("../state/openclaw-agent-fts-schema.js");
+  const { copyColdArchives } = await import("./update-candidate-cold-archives.worker.js");
   const { copyUpdateCandidatePlugins, UpdateCandidatePluginPlanSchema } =
     await import("./update-candidate-plugins.js");
   const plugins = UpdateCandidatePluginPlanSchema.parse(
@@ -643,7 +603,7 @@ export async function snapshotUpdateCandidateState(
       );
     }
     const file = discovery.spellings[0];
-    if (!(await fileExists(file))) {
+    if (!(await updateStateDatabaseExists(file))) {
       inspected.set(identity, { userVersion: null });
       continue;
     }
@@ -655,6 +615,9 @@ export async function snapshotUpdateCandidateState(
       sourcePath: file,
       targetPath: target,
       sourceAcquisition: { mode: "isolated-process", stagingRoot: input.targetStateDir },
+      integrity: discovery.owners?.some((owner) => owner.role === "agent")
+        ? { ftsSchemas: AGENT_FTS_SCHEMAS }
+        : undefined,
       // The rehearsal is private and disposable; compaction would create another
       // full image and alter implicit row IDs before candidate migrations run.
       preserveRowIds: true,
@@ -713,7 +676,7 @@ export async function snapshotUpdateCandidateState(
               }
             },
           }
-        : {}),
+        : { transform: (db: DatabaseSync) => copyColdArchives(db, file, target) }),
     });
     progress.complete((await fs.stat(target)).size);
     inspected.set(identity, {
@@ -728,16 +691,9 @@ export async function snapshotUpdateCandidateState(
   input.onProgress?.({ phase: "plugin snapshot", path: sourceRoot });
   const pluginPaths = await copyUpdateCandidatePlugins(plugins, {
     ...input,
-    onCodeLink: (fact) => {
-      pluginCodeLinks.push(fact);
-    },
+    onProgress: createUpdateStateIoReporter(sourceRoot, "plugin snapshot", input.onProgress),
+    onCodeLink: (fact) => pluginCodeLinks.push(fact),
   });
-  return {
-    versions,
-    pluginPaths,
-    pluginCodeLinks: await sealUpdateCandidatePluginCodeLinks(
-      input.pluginPlanPath,
-      pluginCodeLinks,
-    ),
-  };
+  const codeLinks = await sealUpdateCandidatePluginCodeLinks(input.pluginPlanPath, pluginCodeLinks);
+  return { versions, pluginPaths, pluginCodeLinks: codeLinks };
 }

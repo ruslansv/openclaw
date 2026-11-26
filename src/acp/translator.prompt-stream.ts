@@ -65,36 +65,11 @@ function isGatewayCloseError(err: unknown): boolean {
   return message.startsWith("gateway closed (");
 }
 
-function buildSystemInputProvenance(originSessionId: string) {
-  return {
-    kind: "external_user" as const,
-    originSessionId,
-    sourceChannel: "acp",
-    sourceTool: "openclaw_acp",
-  };
-}
-
-function buildSystemProvenanceReceipt(params: {
-  cwd: string;
-  sessionId: string;
-  sessionKey: string;
-}) {
-  return [
-    "[Source Receipt]",
-    "bridge=openclaw-acp",
-    `originHost=${os.hostname()}`,
-    `originCwd=${shortenHomePath(params.cwd)}`,
-    `acpSessionId=${params.sessionId}`,
-    `originSessionId=${params.sessionId}`,
-    `targetSession=${params.sessionKey}`,
-    "[/Source Receipt]",
-  ].join("\n");
-}
-
 export class AcpTranslatorPromptStream {
   private readonly pendingPrompts = new Map<string, AcpPendingPrompt>();
   private readonly pendingPromptAdmissions = new Map<string, AcpPendingPromptAdmission>();
   private readonly settlingPromptKeys = new Set<string>();
+  private readonly messageSubscriptions = new Map<string, string>();
   private readonly agentEvents: AcpTranslatorAgentEvents;
   private readonly disconnects: AcpTranslatorDisconnects;
   private stopped = false;
@@ -115,7 +90,6 @@ export class AcpTranslatorPromptStream {
       sessionUpdates,
       this.pendingPrompts,
       this.approvalRelays,
-      (sessionId, runId) => this.getPendingPrompt(sessionId, runId),
       (sessionKey, runId) => this.findPendingBySessionKey(sessionKey, runId),
       log,
     );
@@ -159,6 +133,7 @@ export class AcpTranslatorPromptStream {
   }
 
   handleGatewayDisconnect(reason: string): void {
+    this.messageSubscriptions.clear();
     this.disconnects.handleGatewayDisconnect(reason);
   }
 
@@ -219,7 +194,7 @@ export class AcpTranslatorPromptStream {
         admission.previous = undefined;
       }
       return await Promise.race([
-        this.submitPrompt(params, session),
+        this.submitPrompt(params, admission),
         admission.closure.promise.then(() => ({ stopReason: "cancelled" as const })),
       ]);
     } finally {
@@ -230,10 +205,11 @@ export class AcpTranslatorPromptStream {
     }
   }
 
-  private submitPrompt(
+  private async submitPrompt(
     params: PromptRequest,
-    session: AcpPendingPromptAdmission["session"],
+    admission: AcpPendingPromptAdmission,
   ): Promise<PromptResponse> {
+    const { session } = admission;
     const meta = parseSessionMeta(params["_meta"]);
     const userText = extractTextFromPrompt(params.prompt, MAX_PROMPT_BYTES);
     const attachments = extractAttachmentsFromPrompt(params.prompt);
@@ -242,19 +218,47 @@ export class AcpTranslatorPromptStream {
     const message = prefixCwd ? `[Working directory: ${displayCwd}]\n\n${userText}` : userText;
     const provenanceMode = this.opts.provenanceMode ?? "off";
     const systemInputProvenance =
-      provenanceMode === "off" ? undefined : buildSystemInputProvenance(params.sessionId);
+      provenanceMode === "off"
+        ? undefined
+        : {
+            kind: "external_user" as const,
+            originSessionId: params.sessionId,
+            sourceChannel: "acp",
+            sourceTool: "openclaw_acp",
+          };
     const systemProvenanceReceipt =
       provenanceMode === "meta+receipt"
-        ? buildSystemProvenanceReceipt({
-            cwd: session.cwd,
-            sessionId: params.sessionId,
-            sessionKey: session.sessionKey,
-          })
+        ? [
+            "[Source Receipt]",
+            "bridge=openclaw-acp",
+            `originHost=${os.hostname()}`,
+            `originCwd=${displayCwd}`,
+            `acpSessionId=${params.sessionId}`,
+            `originSessionId=${params.sessionId}`,
+            `targetSession=${session.sessionKey}`,
+            "[/Source Receipt]",
+          ].join("\n")
         : undefined;
 
     // The cwd prefix also counts against the prompt budget.
     if (Buffer.byteLength(message, "utf-8") > MAX_PROMPT_BYTES) {
       throw new Error(`Prompt exceeds maximum allowed size of ${MAX_PROMPT_BYTES} bytes`);
+    }
+
+    const deliver = readBool(params["_meta"], ["deliver"]);
+    // Delivered runs are omitted from operator broadcasts; subscribe before sending.
+    if (deliver && this.messageSubscriptions.get(session.sessionId) !== session.sessionKey) {
+      await this.gateway.request("sessions.messages.subscribe", {
+        key: session.sessionKey,
+        subscriptionId: `acp:${session.sessionId}`,
+      });
+      this.messageSubscriptions.set(session.sessionId, session.sessionKey);
+      if (!this.ownsPromptAdmission(admission)) {
+        if (this.sessionStore.getSession(session.sessionId) !== session) {
+          await this.releaseSessionMessages(session.sessionId);
+        }
+        return { stopReason: "cancelled" };
+      }
     }
 
     const abortController = new AbortController();
@@ -266,7 +270,7 @@ export class AcpTranslatorPromptStream {
       attachments: attachments.length > 0 ? attachments : undefined,
       idempotencyKey: runId,
       thinking: readMetadataString(params["_meta"], ["thinking", "thinkingLevel"]),
-      deliver: readBool(params["_meta"], ["deliver"]),
+      deliver,
       timeoutMs: readNonNegativeInteger(params["_meta"], ["timeoutMs"]),
     };
 
@@ -370,6 +374,23 @@ export class AcpTranslatorPromptStream {
         }
       });
     });
+  }
+
+  async releaseSessionMessages(sessionId: string): Promise<void> {
+    const sessionKey = this.messageSubscriptions.get(sessionId);
+    if (sessionKey === undefined) {
+      return;
+    }
+    this.messageSubscriptions.delete(sessionId);
+    try {
+      await this.gateway.request("sessions.messages.unsubscribe", {
+        key: sessionKey,
+        subscriptionId: `acp:${sessionId}`,
+      });
+    } catch (err) {
+      // A closed Gateway connection already dropped its subscriptions.
+      this.log(`sessions.messages.unsubscribe failed for ${sessionId}: ${String(err)}`);
+    }
   }
 
   async cancel(params: CancelNotification): Promise<void> {
@@ -493,6 +514,18 @@ export class AcpTranslatorPromptStream {
     }
 
     if (state === "final") {
+      if (payload.message === undefined && runId === pending.idempotencyKey) {
+        // Queued final frames leave the committed reply to the transcript.
+        const fullText = (await this.readCommittedReply(pending)).outputText?.trimEnd() ?? "";
+        if (this.getPendingPrompt(pending.sessionId, pending.idempotencyKey) !== pending) {
+          return;
+        }
+        const sent = pending.sentText ?? "";
+        if (fullText.length > sent.length && fullText.startsWith(sent)) {
+          pending.sentText = fullText;
+          await this.emitPromptChunk(pending, "agent_message_chunk", fullText.slice(sent.length));
+        }
+      }
       const rawStopReason = payload.stopReason as string | undefined;
       const stopReason: StopReason = rawStopReason === "max_tokens" ? "max_tokens" : "end_turn";
       await this.finishPrompt(pending.sessionId, pending, stopReason);
@@ -530,12 +563,12 @@ export class AcpTranslatorPromptStream {
         .map((block) => block[field] ?? "")
         .join("\n")
         .trimEnd();
-      const sentSoFar = pending[sentField]?.length ?? 0;
-      if (!fullText || fullText.length <= sentSoFar) {
+      const sent = pending[sentField] ?? "";
+      if (!fullText || fullText.length <= sent.length || !fullText.startsWith(sent)) {
         continue;
       }
       pending[sentField] = fullText;
-      await this.emitPromptChunk(pending, kind, fullText.slice(sentSoFar));
+      await this.emitPromptChunk(pending, kind, fullText.slice(sent.length));
       if (this.getPendingPrompt(sessionId, pending.idempotencyKey) !== pending) {
         return false;
       }
@@ -608,15 +641,11 @@ export class AcpTranslatorPromptStream {
     });
   }
 
-  private async settleRecoveredPrompt(
-    sessionId: string,
-    pending: AcpPendingPrompt,
-    result: AcpAgentWaitResult,
-  ): Promise<void> {
+  private readCommittedReply(pending: AcpPendingPrompt, result?: AcpAgentWaitResult) {
     const signal =
-      this.sessionStore.getSession(sessionId)?.abortController?.signal ??
+      this.sessionStore.getSession(pending.sessionId)?.abortController?.signal ??
       new AbortController().signal;
-    const reply = await recoverTerminalReply({
+    return recoverTerminalReply({
       runId: pending.idempotencyKey,
       scope: { sessionKey: pending.sessionKey },
       result,
@@ -624,6 +653,14 @@ export class AcpTranslatorPromptStream {
         this.gateway.request(method, params, { signal: requestSignal }),
       signal,
     }).catch(() => ({ outputText: undefined, unavailable: "recovery-cancelled" }));
+  }
+
+  private async settleRecoveredPrompt(
+    sessionId: string,
+    pending: AcpPendingPrompt,
+    result: AcpAgentWaitResult,
+  ): Promise<void> {
+    const reply = await this.readCommittedReply(pending, result);
     // A live final or cancellation can win while history is being read.
     if (!this.claimPendingPrompt(pending)) {
       return;

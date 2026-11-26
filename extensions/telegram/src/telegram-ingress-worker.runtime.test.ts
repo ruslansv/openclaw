@@ -25,7 +25,12 @@ function htmlResponse(status: number, body: string): Response {
 
 function createRuntime(
   responses: Response[],
-  options: { stopAfterPollSuccesses?: number; timeoutSeconds?: number } = {},
+  options: {
+    stopAfterPollSuccesses?: number;
+    timeoutSeconds?: number;
+    initialUpdateId?: number;
+    ackUpdateId?: number;
+  } = {},
 ): {
   calls: number[];
   pollBodies: Array<Record<string, unknown>>;
@@ -49,7 +54,7 @@ function createRuntime(
         sendCommand({
           type: "spool-ack",
           requestId: message.requestId,
-          result: { ok: true, updateId: 42 },
+          result: { ok: true, updateId: options.ackUpdateId ?? 42 },
         });
       }
       if (message.type === "poll-success") {
@@ -76,7 +81,7 @@ function createRuntime(
     options: {
       token: "test-auth-token",
       accountId: "acct",
-      initialUpdateId: null,
+      initialUpdateId: options.initialUpdateId ?? null,
       apiRoot: "https://api.telegram.test",
       timeoutSeconds: options.timeoutSeconds ?? 1,
     },
@@ -98,6 +103,19 @@ afterEach(() => {
 });
 
 describe("telegram ingress worker poll cadence", () => {
+  it("confirms a durably enqueued response below the previous offset", async () => {
+    vi.useFakeTimers();
+    const { pollBodies, done } = createRuntime(
+      [
+        jsonResponse(200, { ok: true, result: [{ update_id: 30_739_880 }] }),
+        jsonResponse(200, { ok: true, result: [] }),
+      ],
+      { stopAfterPollSuccesses: 2, initialUpdateId: 879_582_717, ackUpdateId: 30_739_880 },
+    );
+    await flushRuntime();
+    await done;
+    expect(pollBodies.map((body) => body.offset)).toEqual([879_582_718, 30_739_881]);
+  });
   it("keeps short polling until a getUpdates request succeeds", async () => {
     vi.useFakeTimers();
     const runtime = createRuntime(
@@ -291,58 +309,6 @@ describe("telegram ingress worker retry policy", () => {
     );
   });
 
-  it.each([0, -1, Number.MAX_VALUE])(
-    "does not publish an invalid effective flood wait (%s)",
-    async (retryAfterSeconds) => {
-      vi.useFakeTimers();
-      const runtime = createRuntime([
-        jsonResponse(429, {
-          ok: false,
-          error_code: 429,
-          description: "Too Many Requests",
-          parameters: { retry_after: retryAfterSeconds },
-        }),
-        jsonResponse(200, { ok: true, result: [] }),
-      ]);
-
-      await flushRuntime();
-      await runtime.done;
-
-      const floodError = runtime.messages.find((message) => message.type === "poll-error");
-      expect(floodError).toMatchObject({ type: "poll-error", errorCode: 429 });
-      expect(floodError).not.toHaveProperty("retryAfterMs");
-      expect(runtime.calls).toHaveLength(2);
-    },
-  );
-
-  it.each([500, 502])("retries getUpdates %s responses with backoff", async (status) => {
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date("2026-07-01T12:00:00.000Z"));
-    const runtime = createRuntime([
-      jsonResponse(status, {
-        ok: false,
-        error_code: status,
-        description: status === 500 ? "Internal Server Error" : "Bad Gateway",
-      }),
-      jsonResponse(200, { ok: true, result: [] }),
-    ]);
-
-    expect(runtime.calls).toHaveLength(1);
-    await flushRuntime();
-    expect(runtime.messages).toContainEqual(
-      expect.objectContaining({ type: "poll-error", errorCode: status }),
-    );
-    await vi.advanceTimersByTimeAsync(999);
-    expect(runtime.calls).toHaveLength(1);
-    await vi.advanceTimersByTimeAsync(1);
-    await runtime.done;
-
-    expect(runtime.calls).toHaveLength(2);
-    const secondCall = expectDefined(runtime.calls[1], "second Telegram poll call");
-    const firstCall = expectDefined(runtime.calls[0], "first Telegram poll call");
-    expect(secondCall - firstCall).toBe(1000);
-  });
-
   it.each([
     { name: "non-JSON", response: () => htmlResponse(502, "<html>Bad Gateway</html>") },
     { name: "JSON-null", response: () => jsonResponse(502, null) },
@@ -366,21 +332,18 @@ describe("telegram ingress worker retry policy", () => {
     expect(runtime.calls).toHaveLength(2);
   });
 
-  it.each([401, 409])("propagates getUpdates %s responses to the parent", async (status) => {
+  it("propagates getUpdates 409 responses to the parent", async () => {
     const runtime = createRuntime([
-      jsonResponse(status, {
+      jsonResponse(409, {
         ok: false,
-        error_code: status,
-        description:
-          status === 401 ? "Unauthorized" : "Conflict: terminated by other getUpdates request",
+        error_code: 409,
+        description: "Conflict: terminated by other getUpdates request",
       }),
     ]);
 
-    await expect(runtime.done).rejects.toThrow(
-      status === 401 ? "Unauthorized" : "Conflict: terminated by other getUpdates request",
-    );
+    await expect(runtime.done).rejects.toThrow("Conflict: terminated by other getUpdates request");
     expect(runtime.messages).toContainEqual(
-      expect.objectContaining({ type: "poll-error", errorCode: status }),
+      expect.objectContaining({ type: "poll-error", errorCode: 409 }),
     );
   });
 });

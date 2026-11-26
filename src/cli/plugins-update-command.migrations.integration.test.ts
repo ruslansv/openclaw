@@ -16,7 +16,7 @@ import {
 import { selectInstallMutationWriteOptions } from "../plugins/install-config-mutation.js";
 import { persistPluginInstall } from "../plugins/install-persistence.js";
 import { resolvePluginInstallTransactionRequest } from "../plugins/install-transaction.js";
-import { readPersistedInstalledPluginIndexInstallRecords } from "../plugins/installed-plugin-index-records.js";
+import { readPersistedInstalledPluginIndexInstallRecordsAsync } from "../plugins/installed-plugin-index-records.js";
 import { PluginInstallPersistedError } from "../plugins/lifecycle.js";
 import { PLUGIN_LIFECYCLE_LEASE_IDENTITY } from "../plugins/plugin-lifecycle-lease-identity.js";
 import { seedInstalledPluginIndex } from "../plugins/test-helpers/installed-plugin-index.js";
@@ -34,9 +34,10 @@ vi.mock("../plugins/update.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../plugins/update.js")>()),
   updateNpmInstalledPlugins: vi.fn(),
 }));
-const gateway = vi.hoisted(() => ({ online: false, call: vi.fn() }));
-vi.mock("./plugins-lifecycle-client.js", () => ({
-  resolvePluginLifecycleGateway: async () => (gateway.online ? gateway.call : null),
+const gateway = vi.hoisted(() => ({ call: vi.fn() }));
+vi.mock("./plugins-lifecycle-client.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./plugins-lifecycle-client.js")>()),
+  resolvePluginLifecycleGateway: async () => gateway.call,
 }));
 afterEach(() => vi.restoreAllMocks());
 
@@ -47,6 +48,7 @@ describe("installed plugin update config migration", () => {
     "legacy-contract-ready",
     "legacy-contract-no-config",
     "legacy-contract-failure",
+    "artifact-free",
     "unchanged",
     "unchanged-ready",
     "include",
@@ -76,6 +78,7 @@ describe("installed plugin update config migration", () => {
     "rules-only-pending-ready",
     "transform-failure",
     "state-migration",
+    "state-migration-install",
     "write-failure",
     "revoked",
   ] as const)("preserves listener settings and completion authority: %s", async (scenario) => {
@@ -86,6 +89,8 @@ describe("installed plugin update config migration", () => {
       },
       async (state) => {
         const pluginId = "listener-fixture";
+        const pendingState =
+          scenario === "state-migration" || scenario === "state-migration-install";
         const packageName = "@acme/listener-fixture";
         const retainsOther =
           scenario === "unrelated-pending" ||
@@ -116,6 +121,7 @@ describe("installed plugin update config migration", () => {
         const installScenario =
           scenario === "install-replacement" ||
           scenario === "disabled-install" ||
+          scenario === "state-migration-install" ||
           scenario === "accepted-install-failure" ||
           scenario === "accepted-install-superseded";
         const incompleteContract =
@@ -128,12 +134,14 @@ describe("installed plugin update config migration", () => {
         const ready =
           scenario === "unchanged-ready" ||
           scenario === "legacy-contract-no-config" ||
+          scenario === "artifact-free" ||
           scenario === "rules-only-ready" ||
           scenario === "rules-only-pending-ready";
         const settled =
           ready &&
           scenario !== "rules-only-pending-ready" &&
-          scenario !== "legacy-contract-no-config";
+          scenario !== "legacy-contract-no-config" &&
+          scenario !== "artifact-free";
         const alreadyCurrent = scenario === "unchanged" || ready;
         const unselectedMarker = state.path("unselected-doctor-ran");
         const config = {
@@ -158,7 +166,9 @@ describe("installed plugin update config migration", () => {
                     ? { listener: { port: 57597, host: "${LISTENER_HOST}" } }
                     : { oldPort: 57597 }),
                   label: "kept",
-                  ...(scenario === "env-reference" ? { oldHost: "${LISTENER_HOST}" } : {}),
+                  ...(scenario === "env-reference" || scenario === "include"
+                    ? { oldHost: "${LISTENER_HOST}" }
+                    : {}),
                 },
               },
             },
@@ -179,7 +189,7 @@ describe("installed plugin update config migration", () => {
             path.join(root, "setup-entry.mjs"),
             `export default {
           kind: "bundled-channel-setup-entry", features: {}, loadSetupPlugin() { return {}; },
-          ${inactive && version === "2.0.0" ? 'loadLegacyStateMigrationDetector() { throw new Error("disabled state work must not run"); },' : scenario === "state-migration" && version === "2.0.0" ? 'loadLegacyStateMigrationDetector() { return () => { throw new Error("data migration must use Doctor maintenance"); }; },' : ""}
+          ${inactive && version === "2.0.0" ? 'loadLegacyStateMigrationDetector() { throw new Error("disabled state work must not run"); },' : pendingState && version === "2.0.0" ? 'loadLegacyStateMigrationDetector() { return () => { throw new Error("data migration must use Doctor maintenance"); }; },' : ""}
         };`,
           );
           fs.writeFileSync(
@@ -190,7 +200,8 @@ describe("installed plugin update config migration", () => {
               ...(version === "2.0.0" &&
               scenario !== "legacy-contract-ready" &&
               scenario !== "legacy-contract-no-config" &&
-              scenario !== "legacy-contract-failure"
+              scenario !== "legacy-contract-failure" &&
+              scenario !== "artifact-free"
                 ? {
                     doctorContract:
                       scenario === "declared-unrelated-surface"
@@ -219,32 +230,35 @@ describe("installed plugin update config migration", () => {
         };
         const previousPath = writePlugin("1.0.0");
         const candidatePath = writePlugin("2.0.0");
-        fs.writeFileSync(
-          path.join(candidatePath, "doctor-contract-api.mjs"),
-          scenario === "wrong-doctor-surface" ||
-            scenario === "declared-unrelated-surface" ||
-            scenario === "legacy-contract-no-config"
-            ? "export function resolveSessionStoreAgentIds() { return []; }"
-            : scenario === "missing-normalizer" ||
-                scenario === "rules-only-no-pending" ||
-                scenario === "rules-only-ready" ||
-                scenario === "rules-only-pending-ready"
-              ? 'export const legacyConfigRules = [{ path: ["plugins", "entries", "listener-fixture", "config", "oldPort"], message: "Legacy listener requires repair." }];'
-              : `
-        ${scenario === "constructor-failure" || scenario === "legacy-contract-failure" ? 'throw new Error("fixture constructor refused");' : ""}
-        ${scenario === "unrelated-core-legacy" ? 'export const legacyConfigRules = [{ path: ["plugins", "entries", "listener-fixture", "config", "oldPort"], message: "Legacy listener requires repair." }];' : ""}
-        export function normalizeCompatibilityConfig({ cfg }) {
-          ${scenario === "transform-failure" ? 'throw new Error("fixture transform refused");' : ""}
-          const config = structuredClone(cfg);
-          const settings = config.plugins.entries["listener-fixture"].config;
-          if (settings.oldPort === undefined) return { config, changes: [] };
-          settings.listener = { port: settings.oldPort };
-          if (settings.oldHost !== undefined) settings.listener.host = settings.oldHost;
-          delete settings.oldPort;
-          delete settings.oldHost;
-          return { config, changes: ["Moved the configured listener port."] };
-        }`,
-        );
+        // An artifact-free package has nothing for Doctor to inspect.
+        if (scenario !== "artifact-free") {
+          fs.writeFileSync(
+            path.join(candidatePath, "doctor-contract-api.mjs"),
+            scenario === "wrong-doctor-surface" ||
+              scenario === "declared-unrelated-surface" ||
+              scenario === "legacy-contract-no-config"
+              ? "export function resolveSessionStoreAgentIds() { return []; }"
+              : scenario === "missing-normalizer" ||
+                  scenario === "rules-only-no-pending" ||
+                  scenario === "rules-only-ready" ||
+                  scenario === "rules-only-pending-ready"
+                ? 'export const legacyConfigRules = [{ path: ["plugins", "entries", "listener-fixture", "config", "oldPort"], message: "Legacy listener requires repair." }];'
+                : `
+          ${scenario === "constructor-failure" || scenario === "legacy-contract-failure" ? 'throw new Error("fixture constructor refused");' : ""}
+          ${scenario === "unrelated-core-legacy" ? 'export const legacyConfigRules = [{ path: ["plugins", "entries", "listener-fixture", "config", "oldPort"], message: "Legacy listener requires repair." }];' : ""}
+          export function normalizeCompatibilityConfig({ cfg }) {
+            ${scenario === "transform-failure" ? 'throw new Error("fixture transform refused");' : ""}
+            const config = structuredClone(cfg);
+            const settings = config.plugins.entries["listener-fixture"].config;
+            if (settings.oldPort === undefined) return { config, changes: [] };
+            settings.listener = { port: settings.oldPort };
+            if (settings.oldHost !== undefined) settings.listener.host = settings.oldHost;
+            delete settings.oldPort;
+            delete settings.oldHost;
+            return { config, changes: ["Moved the configured listener port."] };
+          }`,
+          );
+        }
         if (included) {
           fs.writeFileSync(state.statePath("plugins.json"), JSON.stringify(config.plugins));
           await state.writeConfig({ plugins: { $include: state.statePath("plugins.json") } });
@@ -310,7 +324,7 @@ describe("installed plugin update config migration", () => {
                 pluginId,
                 reason: "The previous updater retained the installed package.",
                 command: "openclaw doctor --fix",
-                ...(inactive ? { requiresStateMigration: true as const } : {}),
+                ...(inactive || pendingState ? { requiresStateMigration: true as const } : {}),
                 configPaths: [["plugins", "entries", pluginId, "config", "oldPort"]],
                 validationExcludedPaths: [["plugins", "entries", pluginId, "config", "oldPort"]],
               },
@@ -402,25 +416,10 @@ describe("installed plugin update config migration", () => {
           "include-rollback-postverify-failure",
           "rollback-generation-conflict",
           "transform-failure",
-          "state-migration",
           "write-failure",
           "revoked",
         ].includes(scenario);
-        gateway.online =
-          failure || acceptedFailure || scenario === "unchanged" || scenario === "partial-update";
-        gateway.call.mockReset().mockImplementation(async (method: string) => {
-          if (method === "plugins.refresh") {
-            const current = JSON.parse(fs.readFileSync(state.configPath, "utf8"));
-            expect(current.plugins.entries[pluginId].config).toEqual({
-              listener: { port: 57597 },
-              label: "kept",
-            });
-            expect(readDeferredPluginMigrations({ env: state.env })).toEqual(
-              retainsOther ? [unrelated] : [],
-            );
-          }
-          return { runtime: { generation: 1 } };
-        });
+        gateway.call.mockReset();
         if (scenario === "write-failure") {
           vi.spyOn(configIo, "replaceConfigFile").mockRejectedValueOnce(
             new Error("fixture publication refused"),
@@ -588,6 +587,7 @@ describe("installed plugin update config migration", () => {
             });
           }
         }
+        const applyRuntime = vi.fn();
         const command = installScenario
           ? (async () => {
               const prepared = await configIo.readConfigFileSnapshotForWrite();
@@ -600,6 +600,7 @@ describe("installed plugin update config migration", () => {
                 pluginId,
                 install: nextRecords[pluginId],
                 invalidateRuntimeCache: false,
+                ...(pendingState ? { applyRuntime } : {}),
                 ...(acceptedFailure ? { transaction: payload } : {}),
                 ...(scenario === "disabled-install" ? { enable: false } : {}),
               });
@@ -624,14 +625,12 @@ describe("installed plugin update config migration", () => {
             JSON.parse(fs.readFileSync(state.configPath, "utf8")).plugins.entries[pluginId].config,
           ).toEqual({ listener: { port: 57597 }, label: "kept" });
           expect(readDeferredPluginMigrations({ env: state.env })).toEqual([]);
-          expect(readPersistedInstalledPluginIndexInstallRecords({ env: state.env })).toEqual(
-            superseded ? newerRecords : nextRecords,
-          );
+          expect(
+            await readPersistedInstalledPluginIndexInstallRecordsAsync({ env: state.env }),
+          ).toEqual(superseded ? newerRecords : nextRecords);
           expect(payload.commit).toHaveBeenCalledTimes(1);
           expect(payload.rollback).not.toHaveBeenCalled();
-          expect(gateway.call.mock.calls.map(([method]) => method)).toEqual(
-            installScenario ? [] : ["plugins.list"],
-          );
+          expect(gateway.call).not.toHaveBeenCalled();
           expect(log).not.toHaveBeenCalledWith(
             "Updates saved; they will load on the next Gateway start.",
           );
@@ -654,13 +653,11 @@ describe("installed plugin update config migration", () => {
                 ? "Plugin config repair could not be inspected"
                 : scenario === "transform-failure"
                   ? "fixture transform refused"
-                  : scenario === "state-migration"
-                    ? "Plugin settings are not ready for activation"
-                    : scenario === "write-failure"
-                      ? "fixture publication refused"
-                      : scenario === "include-post-publish-failure"
-                        ? "failed to verify plugin lifecycle lease"
-                        : undefined;
+                  : scenario === "write-failure"
+                    ? "fixture publication refused"
+                    : scenario === "include-post-publish-failure"
+                      ? "failed to verify plugin lifecycle lease"
+                      : undefined;
           await expect(command).rejects.toThrow(reason);
           if (scenario === "rollback-generation-conflict") {
             expect(
@@ -683,12 +680,14 @@ describe("installed plugin update config migration", () => {
           expect(readDeferredPluginMigrations({ env: state.env })).toEqual(
             scenario === "rollback-generation-conflict" ? [newerPending] : beforePending,
           );
-          expect(readPersistedInstalledPluginIndexInstallRecords({ env: state.env })).toEqual(
+          expect(
+            await readPersistedInstalledPluginIndexInstallRecordsAsync({ env: state.env }),
+          ).toEqual(
             scenario === "revoked" || scenario === "include-post-publish-failure" || afterCompletion
               ? nextRecords
               : previousRecords,
           );
-          expect(gateway.call.mock.calls.map(([method]) => method)).toEqual(["plugins.list"]);
+          expect(gateway.call).not.toHaveBeenCalled();
           expect(log).not.toHaveBeenCalledWith(
             "Updates saved; they will load on the next Gateway start.",
           );
@@ -699,6 +698,7 @@ describe("installed plugin update config migration", () => {
         } else {
           await command;
         }
+        expect(gateway.call).not.toHaveBeenCalled();
         const saved = JSON.parse(fs.readFileSync(state.configPath, "utf8"));
         if (scenario === "unrelated-core-legacy") {
           expect(saved.memory).toEqual({ search: { provider: "auto" } });
@@ -711,10 +711,12 @@ describe("installed plugin update config migration", () => {
           expect(saved.plugins).toEqual({ $include: state.statePath("plugins.json") });
         }
         expect(plugins.entries[pluginId].config).toEqual({
-          ...(inactive ? { oldPort: 57597 } : {}),
+          ...(inactive || pendingState ? { oldPort: 57597 } : {}),
           listener: {
             port: 57597,
-            ...(scenario === "env-reference" || ready ? { host: "${LISTENER_HOST}" } : {}),
+            ...(scenario === "env-reference" || scenario === "include" || ready
+              ? { host: "${LISTENER_HOST}" }
+              : {}),
           },
           label: "kept",
         });
@@ -725,27 +727,27 @@ describe("installed plugin update config migration", () => {
           });
         }
         expect(readDeferredPluginMigrations({ env: state.env })).toEqual(
-          inactive ? beforePending : retainsOther ? [unrelated] : [],
+          inactive || pendingState ? beforePending : retainsOther ? [unrelated] : [],
         );
-        expect(readPersistedInstalledPluginIndexInstallRecords({ env: state.env })).toEqual(
-          nextRecords,
-        );
+        expect(
+          await readPersistedInstalledPluginIndexInstallRecordsAsync({ env: state.env }),
+        ).toEqual(nextRecords);
         if (inactive) {
           expect(plugins.entries[pluginId].enabled).toBe(false);
         }
         if (scenario === "partial-update") {
           expect(fs.existsSync(unselectedMarker)).toBe(false);
         }
-        if (settled) {
+        if (pendingState) {
+          expect(applyRuntime).not.toHaveBeenCalled();
+          expect(gateway.call).not.toHaveBeenCalled();
+          expect(log.mock.calls.flat().join("\n")).toContain("openclaw doctor --fix");
+          expect(fs.existsSync(previousPath)).toBe(true);
+        } else if (settled) {
           expect(fs.readFileSync(state.configPath, "utf8")).toBe(beforeConfig);
           expect(log).not.toHaveBeenCalledWith(
             "Updates saved; they will load on the next Gateway start.",
           );
-        } else if (scenario === "unchanged" || scenario === "partial-update") {
-          expect(gateway.call.mock.calls.map(([method]) => method)).toEqual([
-            "plugins.list",
-            "plugins.refresh",
-          ]);
         } else if (scenario !== "install-replacement" && scenario !== "disabled-install") {
           expect(log).toHaveBeenCalledWith(
             "Updates saved; they will load on the next Gateway start.",

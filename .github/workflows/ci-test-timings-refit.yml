@@ -65,7 +65,7 @@ jobs:
       - name: Upload full timing refit report
         id: report
         if: ${{ !cancelled() && steps.refit.outcome != 'skipped' }}
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: ci-test-timings-report-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/ci-test-timings-report.md
@@ -89,6 +89,7 @@ jobs:
             config/ci-test-timings.json
             scripts/ci-refit-test-timings.mts
             scripts/ci-run-timings.mjs
+            scripts/lib/arg-utils.runtime.mjs
             scripts/lib/ci-test-timings-refit.mts
             scripts/lib/ci-node-test-groups-codec.mts
             scripts/lib/ci-test-timings-schema.mts

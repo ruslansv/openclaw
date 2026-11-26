@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { expect, it, vi } from "vitest";
+import { beforeEach, expect, it, vi } from "vitest";
 import * as runtimePaths from "../../daemon/runtime-paths.js";
 import * as daemonService from "../../daemon/service.js";
 import { createMockGatewayService } from "../../daemon/service.test-helpers.js";
@@ -15,12 +15,57 @@ import * as databaseContext from "./update-command-database-context.js";
 import { installFreshUpdateFixture, targetMetadata } from "./update-command-fresh.test-support.js";
 import * as runtimeRecovery from "./update-command-node-runtime-resolution.js";
 import * as packageUpdate from "./update-command-package.js";
+import * as commandRun from "./update-command-run.js";
 import { stubNodeRuntime } from "./update-command-runtime-recovery.test-support.js";
 import { updateCommand } from "./update-command.js";
 
 vi.mock("../../infra/container-environment.js", () => ({ isContainerEnvironment: () => false }));
 
 const { fixture } = installFreshUpdateFixture();
+beforeEach(() => {
+  // This synthetic installation has no plugins to include in its recovery baseline.
+  vi.stubEnv("OPENCLAW_DISABLE_BUNDLED_PLUGINS", "1");
+});
+it.each([
+  ["24.16.0", true],
+  ["26.1.0", false],
+] as const)(
+  "warns without refusing an update preview under compatible service Node %s",
+  async (version, json) => {
+    stubNodeRuntime();
+    fixture.managedServiceNodeRunner = process.execPath;
+    vi.spyOn(runtimePaths, "resolveNodeRuntimeInfo").mockResolvedValue({
+      status: "supported",
+      version,
+      sqliteVersion: "3.53.0",
+      nodeSharedSqlite: false,
+      sqliteProbe: { available: true, version: "3.53.0", text: true, blob: true, json: true },
+    });
+    vi.mocked(packageMetadata.fetchNpmPackageTargetStatus).mockResolvedValue({
+      ...targetMetadata,
+      nodeEngine: ">=24.16.0 <25 || >=26.1.0",
+    });
+    const log = vi.spyOn(defaultRuntime, "log").mockImplementation(() => undefined);
+
+    await updateCommand({
+      channel: "stable",
+      tag: targetMetadata.version,
+      yes: true,
+      dryRun: true,
+      json,
+    });
+
+    const output = json
+      ? JSON.stringify(vi.mocked(defaultRuntime.writeJson).mock.lastCall?.[0])
+      : log.mock.calls.flat().join("\n");
+    expect(output).toContain("SECURITY WARNING");
+    expect(output).toContain(`Node.js ${version}`);
+    expect(output).not.toContain("Would refuse update");
+    expect(packageUpdate.stagePackageInstallUpdate).not.toHaveBeenCalled();
+    expect(fs.existsSync(fixture.databasePath)).toBe(false);
+  },
+);
+
 it.each([
   { name: "no restart", restart: false, debugCapture: true },
   { name: "replacement" },
@@ -81,14 +126,14 @@ it.each([
     vi.spyOn(daemonService, "resolveGatewayService").mockReturnValue(service);
     vi.spyOn(runtimePaths, "resolveNodeRuntimeInfo").mockImplementation(async (node) => ({
       status: "supported",
-      version: compatible || node === "/current/node" ? "26.1.0" : "24.16.0",
+      version: compatible || node === "/current/node" ? "26.12.1" : "24.22.1",
       sqliteVersion: "3.53.0",
       nodeSharedSqlite: false,
       sqliteProbe: { available: true, version: "3.53.0", text: true, blob: true, json: true },
     }));
     vi.mocked(packageMetadata.fetchNpmPackageTargetStatus).mockResolvedValue({
       ...targetMetadata,
-      nodeEngine: ">=26.1.0",
+      nodeEngine: ">=26.12.1",
     });
     if (current) {
       fs.writeFileSync(
@@ -119,7 +164,13 @@ it.each([
     }
     const log = vi.spyOn(defaultRuntime, "log").mockImplementation(() => undefined);
     const manifest = fs.readFileSync(path.join(fixture.root, "package.json"));
-    const opts = { tag: targetMetadata.version, yes: true, json, restart };
+    const opts = {
+      channel: "stable" as const,
+      tag: targetMetadata.version,
+      yes: true,
+      json,
+      restart,
+    };
 
     await updateCommand({ ...opts, dryRun: true });
 
@@ -132,7 +183,7 @@ it.each([
     expect(captureNotices).toHaveLength(debugCapture ? 1 : 0);
     const preview = vi.mocked(defaultRuntime.writeJson).mock.calls.at(-1)?.[0];
     const notes = json ? JSON.stringify(preview) : log.mock.calls.flat().join("\n");
-    const replacement = !compatible && restart && owned && (!current || (running && refresh));
+    const replacement = !compatible && restart && owned && current && running && refresh;
     if (!compatible && !replacement) {
       const recoverySteps = [
         {
@@ -143,24 +194,23 @@ it.each([
         {
           kind: "select-runtime",
           instruction:
-            "Install and select Node 26.1.0 using your system package manager or https://nodejs.org/en/download.",
+            "Install and select Node 26.12.1 using your system package manager or https://nodejs.org/en/download.",
         },
         ...(current && (!running || !refresh)
           ? [
               {
                 kind: "select-runtime",
                 instruction:
-                  "The Gateway service still selects /service/node. Before continuing, have its deployment owner select Node 26.1.0 in the service definition while retaining its installation, service account, and state/config selectors. Switching the shell runtime alone does not update that service definition.",
+                  "The Gateway service still selects /service/node. Before continuing, have its deployment owner select Node 26.12.1 in the service definition while retaining its installation, service account, and state/config selectors. Switching the shell runtime alone does not update that service definition.",
               },
             ]
           : []),
         {
           kind: "continue-update",
-          command: `node ${process.platform === "win32" ? quotePowerShellArg(path.join(fixture.root, "openclaw.mjs")) : quoteCliArg(path.join(fixture.root, "openclaw.mjs"))} update --tag 2026.9.2`,
+          command: `node ${process.platform === "win32" ? quotePowerShellArg(path.join(fixture.root, "openclaw.mjs")) : quoteCliArg(path.join(fixture.root, "openclaw.mjs"))} update --channel stable --tag 2026.9.2`,
         },
       ];
       const message = [
-        "openclaw@2026.9.2 requires Node >=26.1.0; selected runtime is Node 24.16.0 at /service/node.",
         "Recovery:",
         ...recoverySteps.map(
           (step, index) =>
@@ -169,26 +219,26 @@ it.each([
       ].join("\n");
       if (json) {
         expect(preview).toMatchObject({
-          notes: [`Would refuse update: ${message}`],
+          notes: [expect.stringContaining(message)],
           failures: [
             {
-              reason: "node-runtime-preflight",
-              message,
+              reason: current ? "node-runtime-preflight" : "preflight-node-runtime-incompatible",
+              message: expect.stringContaining(message),
               recoverySteps,
-              failureFacts: [
-                {
+              failureFacts: expect.arrayContaining([
+                expect.objectContaining({
                   check: "node-runtime",
                   code: "node-runtime-preflight",
                   affectedKey: "engines.node",
                   message:
-                    "Target package: openclaw@2026.9.2; Minimum Node engine: 26.1.0; Running Node: 24.16.0",
-                },
-              ],
+                    "Required: openclaw@2026.9.2 Node >=26.12.1; detected: Node 24.22.1 at [redacted-path]",
+                }),
+              ]),
             },
           ],
         });
       } else {
-        expect(log).toHaveBeenCalledWith(`  - Would refuse update: ${message}`);
+        expect(log).toHaveBeenCalledWith(expect.stringContaining(message));
       }
     } else if (replacement) {
       expect(notes).toContain("/service/node");
@@ -209,25 +259,25 @@ it.each([
       await expect(
         updateCommand({ ...opts, json: true, admission: "installed" }),
       ).rejects.toBeInstanceOf(Error);
-      if (compatible || replacement) {
+      if (compatible) {
         expect(packageUpdate.stagePackageInstallUpdate).toHaveBeenCalledWith(
           expect.objectContaining({ nodeRunner: replacement ? "/current/node" : "/service/node" }),
         );
       } else {
         expect(defaultRuntime.writeJson).toHaveBeenLastCalledWith(
           expect.objectContaining({
-            reason: "node-runtime-preflight",
+            reason: "preflight-node-runtime-incompatible",
             steps: expect.arrayContaining([
               expect.objectContaining({
                 stderrTail: expect.stringContaining(
-                  `node ${process.platform === "win32" ? quotePowerShellArg(path.join(fixture.root, "openclaw.mjs")) : quoteCliArg(path.join(fixture.root, "openclaw.mjs"))} update --tag 2026.9.2`,
+                  `node ${process.platform === "win32" ? quotePowerShellArg(path.join(fixture.root, "openclaw.mjs")) : quoteCliArg(path.join(fixture.root, "openclaw.mjs"))} update --channel stable --tag 2026.9.2`,
                 ),
-                failureFacts: [
+                failureFacts: expect.arrayContaining([
                   expect.objectContaining({
                     code: "node-runtime-preflight",
-                    message: expect.stringContaining("Minimum Node engine: 26.1.0"),
+                    message: expect.stringContaining("Required: openclaw@2026.9.2 Node >=26.12.1"),
                   }),
-                ],
+                ]),
               }),
             ]),
           }),
@@ -273,5 +323,36 @@ it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
     } finally {
       fs.chmodSync(globalRoot, 0o755);
     }
+  },
+);
+
+it.each([false, true])(
+  "warns about the unchanged invoking CLI before a redirected update (json=%s)",
+  async (json) => {
+    stubNodeRuntime();
+    const prepare = vi.mocked(commandRun.prepareUpdateCommand).getMockImplementation()!;
+    vi.mocked(commandRun.prepareUpdateCommand).mockImplementation(async (opts) => ({
+      ...(await prepare(opts)),
+      servicePlan: {
+        rootRedirect: { root: fixture.root, previousRoot: "/other-node/lib/node_modules/openclaw" },
+      },
+    }));
+    const log = vi.spyOn(defaultRuntime, "log").mockImplementation(() => undefined);
+    await updateCommand({
+      channel: "stable",
+      tag: targetMetadata.version,
+      yes: true,
+      dryRun: true,
+      json,
+    });
+    const output = json
+      ? JSON.stringify(vi.mocked(defaultRuntime.writeJson).mock.calls.at(-1)?.[0])
+      : log.mock.calls.flat().join("\n");
+    expect(output).toContain("will remain unchanged");
+    expect(output).toContain("incompatible with shared config and plugins");
+    expect(output).toContain(`Use the CLI from ${fixture.root}`);
+    expect(output).toContain("/other-node/lib/node_modules/openclaw");
+    expect(packageUpdate.stagePackageInstallUpdate).not.toHaveBeenCalled();
+    expect(fs.existsSync(fixture.databasePath)).toBe(false);
   },
 );

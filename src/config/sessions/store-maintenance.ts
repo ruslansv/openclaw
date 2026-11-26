@@ -1,4 +1,3 @@
-// Session store maintenance prunes stale entries, caps count, and handles quota TTL state.
 import {
   normalizeLowercaseStringOrEmpty,
   normalizeStringifiedOptionalString,
@@ -8,16 +7,20 @@ import { parseDurationMs } from "../../cli/parse-duration.js";
 import { createSubsystemLogger } from "../../logging/subsystem.js";
 import { parseSessionDeliveryRoute } from "../../routing/session-key.js";
 import {
-  isAcpSessionKey,
-  isCronSessionKey,
-  isSubagentSessionKey,
   parseAgentSessionKey,
   parseThreadSessionSuffix,
 } from "../../sessions/session-key-utils.js";
 import { sessionDeliveryOrigin } from "../../utils/delivery-context.read.js";
 import type { SessionMaintenanceConfig, SessionMaintenanceMode } from "../types.base.js";
+import { hasMainSessionRecoveryClaim } from "./restart-recovery-state.js";
 import { isPinnableSessionEntry } from "./session-pin-policy.js";
-import type { SessionEntry } from "./types.js";
+import {
+  getSessionMaintenanceActivityAt,
+  isGatewayModelRunSessionKey,
+  isRecentSessionMaintenanceEntry,
+  isSyntheticSessionMaintenanceKey,
+} from "./store-maintenance-activity.js";
+import type { InternalSessionEntry as SessionEntry } from "./types.js";
 
 const log = createSubsystemLogger("sessions/store");
 
@@ -127,10 +130,6 @@ function resolveHighWaterBytes(
   }
 }
 
-/**
- * Resolve maintenance settings from openclaw.json (`session.maintenance`).
- * Falls back to built-in defaults when config is missing or unset.
- */
 export function resolveMaintenanceConfigFromInput(
   maintenance?: SessionMaintenanceConfig,
 ): ResolvedSessionMaintenanceConfig {
@@ -214,12 +213,6 @@ export function shouldRunModelRunPrune(params: {
   });
 }
 
-function isGatewayModelRunSessionKey(sessionKey: string): boolean {
-  return /^agent:([^:\s]+):explicit:model-run-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
-    sessionKey,
-  );
-}
-
 /**
  * Archive stale durable entries in place; remove only disposable runtime entries.
  * Entries without `updatedAt` are kept (cannot determine staleness).
@@ -232,6 +225,7 @@ export function pruneStaleEntries(
     log?: boolean;
     onPruned?: (params: { key: string; entry: SessionEntry }) => void;
     onArchived?: (params: { key: string; entry: SessionEntry }) => void;
+    deferArchiving?: boolean;
     preserveKeys?: ReadonlySet<string>;
     preserveRecentMs?: number | null;
   } = {},
@@ -308,13 +302,12 @@ export function pruneStaleModelRunEntries(
   return pruned;
 }
 
-const DEFAULT_QUOTA_SUSPENSION_TTL_MS = 30 * 60 * 1000; // 30 minutes
+const DEFAULT_QUOTA_SUSPENSION_TTL_MS = 30 * 60 * 1000;
 const QUOTA_SUSPENSION_CLEANUP_FACTOR = 2; // entries beyond N*ttl are deleted outright
 
 type QuotaSuspensionEntryMaintenanceResult = {
   /** Patch to apply to the entry, or null when no TTL transition is due. */
   patch: Partial<SessionEntry> | null;
-  /** True when the quota-suspension marker should be removed. */
   cleared: boolean;
 };
 
@@ -348,19 +341,6 @@ export function resolveQuotaSuspensionEntryMaintenance(params: {
   return { patch: null, cleared: false };
 }
 
-export function getSessionMaintenanceActivityAt(
-  entry:
-    | Pick<SessionEntry, "updatedAt" | "lastInteractionAt" | "lastActivityAt" | "sessionStartedAt">
-    | undefined,
-): number {
-  return Math.max(
-    entry?.lastInteractionAt ?? 0,
-    entry?.lastActivityAt ?? 0,
-    entry?.sessionStartedAt ?? 0,
-    entry?.updatedAt ?? 0,
-  );
-}
-
 /** Archive inactive dashboard sessions while retaining runtime-owned or explicitly active keys. */
 export function archiveStaleDashboardEntries(
   store: Record<string, SessionEntry>,
@@ -369,6 +349,7 @@ export function archiveStaleDashboardEntries(
     log?: boolean;
     nowMs?: number;
     onArchived?: (params: { key: string; entry: SessionEntry }) => void;
+    deferArchiving?: boolean;
     preserveKeys?: ReadonlySet<string>;
     preserveRecentMs?: number | null;
   } = {},
@@ -401,38 +382,6 @@ export function archiveStaleDashboardEntries(
     log.info("archived stale dashboard session entries", { archived, archiveAfterMs });
   }
   return archived;
-}
-
-function isSyntheticSessionMaintenanceKey(sessionKey: string): boolean {
-  const parsed = parseAgentSessionKey(sessionKey);
-  const rest = normalizeLowercaseStringOrEmpty(parsed?.rest ?? sessionKey);
-  // ACP bridge sessions use normal model dispatch, but remain synthetic and disposable.
-  return (
-    isGatewayModelRunSessionKey(sessionKey) ||
-    isSubagentSessionKey(sessionKey) ||
-    isAcpSessionKey(sessionKey) ||
-    isCronSessionKey(sessionKey) ||
-    rest.startsWith("acp-bridge:") ||
-    rest.startsWith("hook:") ||
-    rest.startsWith("node:") ||
-    rest === "heartbeat" ||
-    rest.endsWith(":heartbeat") ||
-    rest.includes(":heartbeat:")
-  );
-}
-
-export function isRecentSessionMaintenanceEntry(params: {
-  key: string;
-  entry: SessionEntry | undefined;
-  preserveRecentMs?: number | null;
-  nowMs?: number;
-}): boolean {
-  if (params.preserveRecentMs == null || isSyntheticSessionMaintenanceKey(params.key)) {
-    return false;
-  }
-  const activityAt = getSessionMaintenanceActivityAt(params.entry);
-  const now = params.nowMs ?? Date.now();
-  return activityAt > 0 && now - activityAt <= params.preserveRecentMs;
 }
 
 function isProtectedExternalConversationSessionKey(sessionKey: string): boolean {
@@ -484,6 +433,7 @@ function isProtectedSessionMaintenanceEntry(
 type SessionMaintenanceEntryParams = {
   key: string;
   entry: SessionEntry | undefined;
+  deferArchiving?: boolean;
   preserveKeys?: ReadonlySet<string>;
   preserveRecentMs?: number | null;
 };
@@ -497,8 +447,8 @@ function shouldPreserveNonArchivedMaintenanceEntry(params: SessionMaintenanceEnt
   // the same conversation under an incompatible model, so pressure may exceed
   // configured retention limits while the lock remains.
   return (
+    (hasMainSessionRecoveryClaim(params.entry) && !params.entry?.mainRestartRecovery?.tombstone) ||
     params.entry?.modelSelectionLocked === true ||
-    params.entry?.status === "running" ||
     params.preserveKeys?.has(params.key) === true ||
     isRecentSessionMaintenanceEntry(params) ||
     isProtectedSessionMaintenanceEntry(params.key, params.entry)
@@ -509,7 +459,9 @@ export function shouldPreserveMaintenanceEntry(params: SessionMaintenanceEntryPa
   // Ordinary age/count maintenance never deletes an archived session. Disk-budget cleanup has a
   // separate positive eligibility check for rows that this product automatically archived.
   return (
-    params.entry?.archivedAt !== undefined || shouldPreserveNonArchivedMaintenanceEntry(params)
+    params.entry?.archivedAt !== undefined ||
+    (params.deferArchiving === true && !isSyntheticSessionMaintenanceKey(params.key)) ||
+    shouldPreserveNonArchivedMaintenanceEntry(params)
   );
 }
 
@@ -528,6 +480,7 @@ function selectSessionEntryCapVictims(
   maxEntries: number,
   preserveKeys?: ReadonlySet<string>,
   preserveRecentMs?: number | null,
+  deferArchiving?: boolean,
 ): string[] {
   const keys = Object.keys(store).filter((key) => store[key]?.archivedAt === undefined);
   const overflow = keys.length - Math.max(0, maxEntries);
@@ -545,6 +498,7 @@ function selectSessionEntryCapVictims(
         entry: store[key],
         preserveKeys,
         preserveRecentMs,
+        deferArchiving,
       }),
   );
   // Rank the whole eligible roster by its latest activity signal so the sessions untouched for
@@ -573,6 +527,7 @@ export function capEntryCount(
     log?: boolean;
     nowMs?: number;
     onArchived?: (params: { key: string; entry: SessionEntry }) => void;
+    deferArchiving?: boolean;
     onRemoved?: (params: { key: string; entry: SessionEntry }) => void;
     preserveKeys?: ReadonlySet<string>;
     preserveRecentMs?: number | null;
@@ -583,6 +538,7 @@ export function capEntryCount(
     maxEntries,
     opts.preserveKeys,
     opts.preserveRecentMs,
+    opts.deferArchiving,
   );
   if (victims.length === 0) {
     return 0;

@@ -92,7 +92,10 @@ export class AcpGatewayAgent implements Agent {
       this.sessionUpdates,
       sessionState,
       sessionCreateRateLimiter,
-      (session) => this.promptStream.cancelSessionWork(session),
+      async (session) => {
+        await this.promptStream.cancelSessionWork(session);
+        await this.promptStream.releaseSessionMessages(session.sessionId);
+      },
       this.log,
     );
     this.newSession = sessionLifecycle.newSession.bind(sessionLifecycle);
@@ -112,10 +115,11 @@ export class AcpGatewayAgent implements Agent {
   }
 
   async shutdown(): Promise<void> {
-    this.sessionUpdates.stop();
+    const updatesClosed = this.sessionUpdates.stop();
     try {
       await this.promptStream.shutdown();
     } finally {
+      await updatesClosed;
       this.ownedSessionStore?.dispose();
     }
   }

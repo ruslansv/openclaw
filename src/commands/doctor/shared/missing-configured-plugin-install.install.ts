@@ -45,7 +45,7 @@ import {
 } from "../../../plugins/installs.js";
 import { ManagedPluginLifecycleError } from "../../../plugins/management-lifecycle-error.js";
 import { resolveUserPath } from "../../../utils.js";
-import { resolveCompatibilityHostVersion } from "../../../version.js";
+import { resolveReleaseHostVersion } from "../../../version.js";
 import type { DownloadableInstallCandidate } from "./missing-configured-plugin-install.candidates.js";
 import { resolveLegacyNpmPackageInstallPath } from "./missing-configured-plugin-install.records.js";
 import {
@@ -56,16 +56,6 @@ import {
 export function isClawHubReviewNotice(message: string): boolean {
   const audit = stripAnsi(message);
   return audit.includes("ClawHub Security Audit") && audit.includes("Outcome: Review");
-}
-
-function formatInstalledConfiguredPluginChange(params: {
-  pluginId: string;
-  installSpec: string;
-  repairReason?: InstallCandidateRepairReason;
-}): string {
-  return params.repairReason === "stale-version-bound-runtime"
-    ? `Refreshed stale configured plugin "${params.pluginId}" from ${params.installSpec}.`
-    : `Installed missing configured plugin "${params.pluginId}" from ${params.installSpec}.`;
 }
 
 export async function installCandidate(params: {
@@ -151,7 +141,7 @@ async function installCandidatePackage(
         officialPackageName: candidate.trustedSourceLinkedOfficialInstall
           ? parseClawHubPluginSpec(candidate.clawhubSpec)?.name
           : undefined,
-        coreVersion: resolveCompatibilityHostVersion(params.env),
+        coreVersion: resolveReleaseHostVersion(params.env),
         versionBoundToCore: candidate.versionBoundToOpenClaw,
       })
     : null;
@@ -163,7 +153,7 @@ async function installCandidatePackage(
         officialPackageName: candidate.trustedSourceLinkedOfficialInstall
           ? parseRegistryNpmSpec(candidate.npmSpec)?.name
           : undefined,
-        coreVersion: resolveCompatibilityHostVersion(params.env),
+        coreVersion: resolveReleaseHostVersion(params.env),
         versionBoundToCore: candidate.versionBoundToOpenClaw,
       })
     : null;
@@ -278,7 +268,7 @@ async function installCandidatePackage(
               trustedSourceLinkedOfficialInstall: candidate.trustedSourceLinkedOfficialInstall,
             });
           let result = await install(mode);
-          if (!result.ok && mode === "install" && isPluginAlreadyExistsError(result.error)) {
+          if (!result.ok && mode === "install" && /\bplugin already exists:/.test(result.error)) {
             result = await install("update");
           }
           retainPluginInstallTransaction(params, result);
@@ -289,15 +279,11 @@ async function installCandidatePackage(
           (source.source === "npm"
             ? isUnavailableNpmTarget(attempt.result)
             : isUnavailableClawHubTarget(attempt.result)),
-        onFallback: (message) => {
-          channelNotices.push(message);
-        },
+        onFallback: (message) => void channelNotices.push(message),
       });
     },
     result: (attempt) => attempt.result,
-    onFallback: (message) => {
-      channelNotices.push(message);
-    },
+    onFallback: (message) => void channelNotices.push(message),
   });
   if (!installResult.ok) {
     return {
@@ -335,6 +321,9 @@ async function installCandidatePackage(
           version: installResult.version,
           ...buildNpmResolutionInstallFields(installResult.npmResolution),
         };
+  const installSpec =
+    (installedSource.source === "npm" ? npmSpecs : clawhubSpecs)?.installSpec ??
+    installedSource.spec;
   return {
     records: {
       ...params.records,
@@ -344,21 +333,13 @@ async function installCandidatePackage(
       }),
     },
     changes: [
-      formatInstalledConfiguredPluginChange({
-        pluginId,
-        installSpec:
-          (installedSource.source === "npm" ? npmSpecs : clawhubSpecs)?.installSpec ??
-          installedSource.spec,
-        repairReason: params.repairReason,
-      }),
+      staleRuntimeRepair
+        ? `Refreshed stale configured plugin "${pluginId}" from ${installSpec}.`
+        : `Installed missing configured plugin "${pluginId}" from ${installSpec}.`,
     ],
     notices: [...channelNotices, ...warnings],
     warnings: [],
   };
-}
-
-function isPluginAlreadyExistsError(error: string): boolean {
-  return /\bplugin already exists:/.test(error);
 }
 
 function resolveExistingCandidateNpmPackagePath(params: {

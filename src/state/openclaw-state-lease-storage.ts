@@ -1,10 +1,11 @@
-import path from "node:path";
-import type { DatabaseSync } from "node:sqlite";
 import { setTimeout as sleep } from "node:timers/promises";
 import { computeBackoff } from "../infra/backoff.js";
-import { runWithSqliteBusyTimeout } from "../infra/sqlite-busy-timeout.js";
+import { isStateDatabaseMaintenanceContention } from "../infra/gateway-state-owner-record.js";
+import type { EngineConnection } from "../infra/sql-connection.js";
 import { isSqliteLockError } from "../infra/sqlite-error-diagnostics.js";
 import { extractSqliteTableSchema } from "../infra/sqlite-schema-sql.js";
+import type { SqliteTransactionOptions } from "../infra/sqlite-transaction.js";
+import { OPENCLAW_SQLITE_BUSY_TIMEOUT_MS } from "./openclaw-state-db-contract.js";
 import { runExistingOpenClawStateWriteTransaction } from "./openclaw-state-db-existing-write.js";
 import { withOpenClawStateDatabaseReadOnly } from "./openclaw-state-db-readonly.js";
 import {
@@ -13,7 +14,7 @@ import {
   runWithOpenClawStateBusyTimeout,
   type OpenClawStateDatabaseOptions,
 } from "./openclaw-state-db.js";
-import { resolveOpenClawStateSqlitePath } from "./openclaw-state-db.paths.js";
+import { resolveDatabasePath } from "./openclaw-state-db.paths.js";
 import {
   createOpenClawStateLeaseLostError,
   toOpenClawStateLeaseVerificationError,
@@ -24,6 +25,7 @@ import {
 } from "./openclaw-state-lease-heartbeat-shared.js";
 import {
   readOpenClawStateLeaseExpiry,
+  readOpenClawStateLeaseLoss,
   releaseOpenClawStateLeaseInTransaction,
   renewOpenClawStateLeaseInTransaction,
 } from "./openclaw-state-lease-store.js";
@@ -53,12 +55,12 @@ export function prepareLeaseDatabase(database: OpenClawStateLeaseDatabase): void
 
 export function resolveLeaseDatabasePath(database: OpenClawStateLeaseDatabase): string {
   return database.schemaPolicy === "existing"
-    ? path.resolve(database.options?.path ?? resolveOpenClawStateSqlitePath(database.options?.env))
+    ? resolveDatabasePath(database.options)
     : openOpenClawStateDatabase(database.options).path;
 }
 function readLeaseDatabase<T>(
   database: OpenClawStateLeaseDatabase,
-  operation: (db: DatabaseSync) => T,
+  operation: (db: EngineConnection) => T,
 ): T {
   return database.schemaPolicy === "existing"
     ? withOpenClawStateDatabaseReadOnly(({ db }) => operation(db), database.options)
@@ -68,24 +70,27 @@ function readLeaseDatabase<T>(
 export function withLeaseWriteTransaction<T>(
   database: OpenClawStateLeaseDatabase,
   operationLabel: string,
-  operation: (db: DatabaseSync) => T,
+  operation: (db: EngineConnection) => T,
   busyTimeoutMs = 0,
 ): T {
+  const transactionOptions = {
+    operationLabel,
+    busyTimeoutMs,
+    beginLockFailureReporting: busyTimeoutMs === 0 ? "suppress" : undefined,
+  } satisfies SqliteTransactionOptions;
   if (database.schemaPolicy === "existing") {
     return runExistingOpenClawStateWriteTransaction(
       ({ db }) => operation(db),
       database.options ?? {},
-      { operationLabel, busyTimeoutMs, schemaSql: leaseSchema },
+      { ...transactionOptions, schemaSql: leaseSchema },
     );
   }
-  const stateDatabase = openOpenClawStateDatabase(database.options);
-  const run = () =>
-    runOpenClawStateWriteTransaction(
-      ({ db }) => operation(db),
-      { ...database.options, database: stateDatabase },
-      { operationLabel, busyTimeoutMs },
-    );
-  return runWithSqliteBusyTimeout(stateDatabase.db, busyTimeoutMs, run);
+  const stateDatabase = database.options?.database ?? openOpenClawStateDatabase(database.options);
+  return runOpenClawStateWriteTransaction(
+    ({ db }) => operation(db),
+    { ...database.options, database: stateDatabase },
+    transactionOptions,
+  );
 }
 
 export const STATE_LEASE_WRITE_BACKOFF = {
@@ -95,7 +100,22 @@ export const STATE_LEASE_WRITE_BACKOFF = {
   jitter: 0.25,
 } as const;
 
-export type OpenClawStateLeaseOwnerIdentity = OpenClawStateLeaseIdentity & { leaseLabel: string };
+export type OpenClawStateLeaseOwnerIdentity = OpenClawStateLeaseIdentity &
+  Parameters<typeof createOpenClawStateLeaseLostError>[0] & { leaseLabel: string };
+
+export function createOpenClawStateLeaseLostErrorFromDatabase(
+  identity: OpenClawStateLeaseOwnerIdentity,
+  database: OpenClawStateLeaseDatabase,
+  cause?: unknown,
+) {
+  let loss;
+  try {
+    loss = readLeaseDatabase(database, (db) => readOpenClawStateLeaseLoss(db, identity));
+  } catch {
+    // Expiry still fences the owner if storage or admission is unavailable.
+  }
+  return createOpenClawStateLeaseLostError(identity, cause, loss);
+}
 
 export function renewOpenClawStateLease(
   params: OpenClawStateLeaseOwnerIdentity & {
@@ -104,22 +124,34 @@ export function renewOpenClawStateLease(
     leaseMs: number;
   },
 ): number {
-  return withLeaseWriteTransaction(params.database, params.operationLabel, (db) => {
-    const expiresAt = renewOpenClawStateLeaseInTransaction(db, params, params.leaseMs);
-    if (expiresAt === undefined) {
-      throw createOpenClawStateLeaseLostError(params);
-    }
-    return expiresAt;
-  });
+  return withLeaseWriteTransaction(
+    params.database,
+    params.operationLabel === "state.lease" ? "state.lease.renew" : params.operationLabel,
+    (db) => {
+      const expiresAt = renewOpenClawStateLeaseInTransaction(db, params, params.leaseMs);
+      if (expiresAt === undefined) {
+        throw createOpenClawStateLeaseLostError(
+          params,
+          undefined,
+          readOpenClawStateLeaseLoss(db, params),
+        );
+      }
+      return expiresAt;
+    },
+  );
 }
 
 function assertOpenClawStateLeaseOwnedInDatabase(
-  database: DatabaseSync,
+  database: EngineConnection,
   params: OpenClawStateLeaseOwnerIdentity,
 ): number {
   const expiresAt = readOpenClawStateLeaseExpiry(database, params);
   if (expiresAt === undefined) {
-    throw createOpenClawStateLeaseLostError(params);
+    throw createOpenClawStateLeaseLostError(
+      params,
+      undefined,
+      readOpenClawStateLeaseLoss(database, params),
+    );
   }
   return expiresAt;
 }
@@ -127,7 +159,7 @@ function assertOpenClawStateLeaseOwnedInDatabase(
 export function verifyOpenClawStateLeaseOwnership(
   params: OpenClawStateLeaseOwnerIdentity & {
     database?: OpenClawStateLeaseDatabase;
-    transaction?: DatabaseSync;
+    transaction?: EngineConnection;
   },
 ): number {
   try {
@@ -151,8 +183,10 @@ export function releaseOpenClawStateLease(
     operationLabel: string;
   },
 ): void {
-  withLeaseWriteTransaction(params.database, params.operationLabel, (db) =>
-    releaseOpenClawStateLeaseInTransaction(db, params),
+  withLeaseWriteTransaction(
+    params.database,
+    params.operationLabel === "state.lease" ? "state.lease.release" : params.operationLabel,
+    (db) => releaseOpenClawStateLeaseInTransaction(db, params),
   );
 }
 
@@ -160,7 +194,7 @@ export async function releaseOpenClawStateLeaseBestEffort(
   params: Parameters<typeof releaseOpenClawStateLease>[0],
   execute?: () => Promise<void>,
 ): Promise<void> {
-  const deadline = performance.now() + LEASE_CONTENTION_RETRY_TIMEOUT_MS;
+  const startedAt = performance.now();
   let attempt = 0;
   while (true) {
     try {
@@ -172,9 +206,15 @@ export async function releaseOpenClawStateLeaseBestEffort(
       return;
     } catch (error) {
       const now = performance.now();
-      if (!isSqliteLockError(error) || now >= deadline) {
-        if (execute) {
-          // The async resource owner retains failed cleanup for exact-owner retry.
+      const lockContention = isSqliteLockError(error);
+      // Release should give a competing writer the same time as a normal state write.
+      const deadline =
+        startedAt +
+        (lockContention ? OPENCLAW_SQLITE_BUSY_TIMEOUT_MS : LEASE_CONTENTION_RETRY_TIMEOUT_MS);
+      if ((!lockContention && !isStateDatabaseMaintenanceContention(error)) || now >= deadline) {
+        if (execute || isStateDatabaseMaintenanceContention(error)) {
+          // Startup can fail before worker cleanup is available. Preserve maintenance
+          // refusal so the resource owner retries this exact lease after custody ends.
           throw error;
         }
         return;

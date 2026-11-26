@@ -15,6 +15,7 @@ import {
   recoverNodeRuntime,
 } from "../../node-runtime-recovery.mjs";
 import { SQLITE_CAPABILITY_PROBE } from "../../node-sqlite.mjs";
+import { awaitGateBeforeSettlement, createDeferred } from "../../test/helpers/promise.js";
 import { buildTaskScript } from "../daemon/schtasks-layout.js";
 import { resolveTestNodeExecPath } from "../test-utils/node-process.js";
 import { withTempDir } from "../test-utils/temp-dir.js";
@@ -72,6 +73,7 @@ const stdinTtyDescriptor = Object.getOwnPropertyDescriptor(process.stdin, "isTTY
 const stdoutTtyDescriptor = Object.getOwnPropertyDescriptor(process.stdout, "isTTY");
 // Exercise the Node-only recovery branch when Bun owns Vitest; process-boundary cases still launch Node.
 const bunVersionDescriptor = Object.getOwnPropertyDescriptor(process.versions, "bun");
+const nodeVersionDescriptor = Object.getOwnPropertyDescriptor(process.versions, "node")!;
 const execPathDescriptor = Object.getOwnPropertyDescriptor(process, "execPath")!;
 const testNodeExecPath = resolveTestNodeExecPath();
 const hostPlatform = process.platform;
@@ -81,14 +83,16 @@ const windowsPath = {
   dirname: path.win32.dirname.bind(path.win32),
   relative: (from: string, to: string) => path.win32.relative(from, to).replaceAll("\\", path.sep),
 };
-const exitSentinel = new Error("replacement exited");
 let child: ChildProcess;
-let exitSpy: MockInstance<typeof process.exit>;
+let originalExitCode: typeof process.exitCode;
+let spawned: ReturnType<typeof createDeferred<void>>;
+const recoveries: Array<ReturnType<typeof recoverNodeRuntime>> = [];
 let stderrSpy: MockInstance<typeof process.stderr.write>;
 
 beforeEach(() => {
   if (bunVersionDescriptor) {
     Object.defineProperty(process.versions, "bun", { value: undefined, configurable: true });
+    Object.defineProperty(process.versions, "node", { value: "26.12.1", configurable: true });
     Object.defineProperty(process, "execPath", { value: testNodeExecPath, configurable: true });
   }
   mockProcessPlatform("linux");
@@ -104,7 +108,7 @@ beforeEach(() => {
     signal: null,
     output: [],
     stdout: JSON.stringify({
-      version: "24.19.0",
+      version: "24.22.1",
       probe: {
         available: true,
         version: "3.51.3",
@@ -116,9 +120,12 @@ beforeEach(() => {
     stderr: "",
   }));
   child = new ChildProcess();
-  mocks.spawn.mockReturnValue(child);
-  exitSpy = vi.spyOn(process, "exit").mockImplementation(() => {
-    throw exitSentinel;
+  originalExitCode = process.exitCode;
+  process.exitCode = undefined;
+  spawned = createDeferred();
+  mocks.spawn.mockImplementation(() => {
+    spawned.resolve();
+    return child;
   });
   stderrSpy = vi.spyOn(process.stderr, "write").mockReturnValue(true);
   process.argv = [
@@ -141,10 +148,10 @@ beforeEach(() => {
   }
 });
 
-afterEach(() => {
-  if (child.listenerCount("exit")) {
-    expect(() => child.emit("exit", 0, null)).toThrow(exitSentinel);
-  }
+afterEach(async () => {
+  child.emit("close", 0, null);
+  await Promise.allSettled(recoveries.splice(0));
+  process.exitCode = originalExitCode;
   process.argv = originalArgv;
   process.execArgv = originalExecArgv;
   for (const [stream, descriptor] of [
@@ -159,6 +166,7 @@ afterEach(() => {
   }
   if (bunVersionDescriptor) {
     Object.defineProperty(process.versions, "bun", bunVersionDescriptor);
+    Object.defineProperty(process.versions, "node", nodeVersionDescriptor);
     Object.defineProperty(process, "execPath", execPathDescriptor);
   }
   vi.unstubAllEnvs();
@@ -183,12 +191,60 @@ async function withRecoveryHome(run: (home: string) => Promise<void>) {
   });
 }
 
-async function expectRecoveryStarted(home: string) {
-  void recoverNodeRuntime({ homeDir: home });
-  await vi.waitFor(() => expect(mocks.spawn).toHaveBeenCalledOnce());
+async function expectRecoveryStarted(options: Parameters<typeof recoverNodeRuntime>[0] = {}) {
+  const completion = recoverNodeRuntime(options);
+  recoveries.push(completion);
+  await awaitGateBeforeSettlement(
+    spawned.promise,
+    completion,
+    "recovery did not spawn a replacement",
+  );
+  expect(mocks.spawn).toHaveBeenCalledOnce();
+  return { completion };
 }
 
 describe("runtime recovery discovery", () => {
+  it.each([
+    { platform: "win32", quote: '"', relative: false, selected: true },
+    { platform: "win32", quote: "", relative: false, selected: true },
+    { platform: "win32", quote: '"', relative: true, selected: false },
+    { platform: "linux", quote: '"', relative: false, selected: false },
+  ] as const)(
+    "recovers from $platform PATH (quote=$quote, relative=$relative)",
+    async ({ platform, quote, relative, selected }) => {
+      await withRecoveryHome(async (home) => {
+        const candidate = await writeFixture(
+          path.join(home, "Node Runtime", platform === "win32" ? "node.exe" : "node"),
+        );
+        mockProcessPlatform(platform);
+        mocks.admissible.add(candidate);
+        // A simulated POSIX PATH must not contain a native Windows drive colon.
+        const directory = relative
+          ? "Node Runtime"
+          : platform === "linux" && hostPlatform === "win32"
+            ? "/fixture/Node Runtime"
+            : path.dirname(candidate);
+        if (platform === "linux" && hostPlatform === "win32") {
+          vi.spyOn(path, "isAbsolute").mockImplementation(path.posix.isAbsolute);
+          vi.spyOn(path, "join").mockImplementation(path.posix.join);
+          mocks.virtualPaths.set(path.posix.join(directory, "node"), candidate);
+        }
+        const env = {
+          HOME: home,
+          PATH: `${quote}${directory}${quote}${platform === "win32" ? ";" : ":"}`,
+        };
+
+        if (selected) {
+          await expectRecoveryStarted({ homeDir: home, env });
+          expect(mocks.spawn.mock.calls[0]?.[0]).toBe(candidate);
+        } else {
+          expect(await recoverNodeRuntime({ homeDir: home, env })).toBe(false);
+          expect(mocks.spawn).not.toHaveBeenCalled();
+        }
+      });
+    },
+  );
+
   it.each(["HOME", "OPENCLAW_HOME"])(
     "reuses a private runtime when cwd equals %s",
     async (homeVariable) => {
@@ -204,8 +260,7 @@ describe("runtime recovery discovery", () => {
         vi.spyOn(process, "cwd").mockReturnValue(home);
         mocks.admissible.add(candidate);
 
-        void recoverNodeRuntime();
-        await vi.waitFor(() => expect(mocks.spawn).toHaveBeenCalledOnce());
+        await expectRecoveryStarted();
         expect(mocks.spawn.mock.calls[0]?.[0]).toBe(candidate);
         expect(mocks.probe.mock.calls.map(([file]) => file)).toEqual([candidate]);
       });
@@ -221,7 +276,7 @@ describe("runtime recovery discovery", () => {
         vi.spyOn(process, "cwd").mockReturnValue(home);
         const workspaceNode = await writeFixture(path.join(home, "node"));
         const managerNode = await writeFixture(
-          path.join(home, ".nvm/versions/node/v24.19.0/bin/node"),
+          path.join(home, ".nvm/versions/node/v24.22.1/bin/node"),
         );
         const plantedNodes = [workspaceNode, managerNode, await fs.realpath(process.execPath)];
         await writeFixture(path.join(home, ".nvm/alias/default"), "24");
@@ -328,19 +383,19 @@ describe("runtime recovery discovery", () => {
         childProcess.spawnSync = (command) => {
           result.probes.push(command);
           return { status: [${JSON.stringify(installedNode)}, ${JSON.stringify(workspaceNode)}].includes(command) ? 0 : 1,
-            stdout: JSON.stringify({ version: "24.19.0", probe: { available: true, version: "3.53.4", text: true, blob: true, json: true } }) };
+            stdout: JSON.stringify({ version: "24.22.1", probe: { available: true, version: "3.53.4", text: true, blob: true, json: true } }) };
         };
         childProcess.spawn = (command) => {
           result.selected = command;
           const child = new EventEmitter();
           child.kill = () => true;
-          setImmediate(() => child.emit("exit", 23, null));
+          setImmediate(() => { child.emit("exit", 23, null); child.emit("close", 23, null); });
           return child;
         };
-        process.on("exit", () => fs.writeFileSync(${JSON.stringify(report)}, JSON.stringify(result)));
         syncBuiltinESMExports();
         const { recoverNodeRuntime } = await import(${JSON.stringify(new URL("../../node-runtime-recovery.mjs", import.meta.url).href)});
-        await recoverNodeRuntime();
+        result.handled = await recoverNodeRuntime();
+        fs.writeFileSync(${JSON.stringify(report)}, JSON.stringify(result));
       `,
       );
       const { spawnSync } =
@@ -373,9 +428,11 @@ describe("runtime recovery discovery", () => {
         expect(result.status, result.stderr).toBe(23);
         expect(observed.reads).toContain(homeScript);
         expect(observed.selected).toBe(installedNode);
+        expect(observed.handled).toBe(true);
       } else {
         expect(result.status, result.stderr).toBe(0);
         expect(observed.selected).toBeUndefined();
+        expect(observed.handled).toBe(false);
       }
     });
   });
@@ -408,14 +465,7 @@ describe("runtime recovery discovery", () => {
         vi.stubEnv("USERPROFILE", undefined);
       }
       mocks.admissible.add(candidate);
-      await expect(
-        Promise.race([
-          recoverNodeRuntime({ homeDir: home }),
-          vi.waitFor(() => {
-            expect(mocks.spawn).toHaveBeenCalledOnce();
-          }),
-        ]),
-      ).resolves.toBeUndefined();
+      await expectRecoveryStarted({ homeDir: home });
       expect(mocks.spawn.mock.calls[0]?.[0]).toBe(candidate);
       expect(account).toHaveBeenCalledTimes(hasHome ? 0 : 1);
     });
@@ -426,22 +476,22 @@ describe("runtime recovery discovery", () => {
       const root = path.join(home, "custom-manager");
       let candidate: string;
       if (manager === "nvm") {
-        candidate = await writeFixture(path.join(root, "versions/node/v24.19.0/bin/node"));
+        candidate = await writeFixture(path.join(root, "versions/node/v24.22.1/bin/node"));
         await writeFixture(path.join(root, "alias/default"), "24");
         vi.stubEnv("NVM_DIR", "~/custom-manager");
       } else if (manager === "fnm") {
         candidate = await writeFixture(path.join(root, "aliases/default/bin/node"));
         vi.stubEnv("FNM_DIR", "~/custom-manager");
       } else {
-        candidate = await writeFixture(path.join(root, "tools/image/node/24.19.0/bin/node"));
+        candidate = await writeFixture(path.join(root, "tools/image/node/24.22.1/bin/node"));
         await writeFixture(
           path.join(root, "tools/user/platform.json"),
-          JSON.stringify({ node: { runtime: "24.19.0" } }),
+          JSON.stringify({ node: { runtime: "24.22.1" } }),
         );
         vi.stubEnv("VOLTA_HOME", "~/custom-manager");
       }
       mocks.admissible.add(candidate);
-      await expectRecoveryStarted(home);
+      await expectRecoveryStarted({ homeDir: home });
       expect(mocks.spawn.mock.calls[0]?.[0]).toBe(candidate);
     });
   });
@@ -468,8 +518,7 @@ describe("runtime recovery discovery", () => {
         vi.stubEnv(key, "~/custom-home");
         mocks.admissible.add(candidate);
 
-        void recoverNodeRuntime();
-        await vi.waitFor(() => expect(mocks.spawn).toHaveBeenCalledOnce());
+        await expectRecoveryStarted();
         expect(mocks.spawn.mock.calls[0]?.[0]).toBe(candidate);
       });
     },
@@ -492,8 +541,7 @@ describe("runtime recovery discovery", () => {
       mocks.admissible.add(inheritedNode);
       mocks.admissible.add(workspaceNode);
 
-      void recoverNodeRuntime({ homeDir: home, env });
-      await vi.waitFor(() => expect(mocks.spawn).toHaveBeenCalledOnce());
+      await expectRecoveryStarted({ homeDir: home, env });
 
       expect(mocks.probe.mock.calls.map(([file]) => file)).toEqual([systemNode, inheritedNode]);
       expect(mocks.probe.mock.calls[0]?.[2].env).toMatchObject({ TEMP: home });
@@ -559,11 +607,11 @@ describe("runtime recovery discovery", () => {
           const fallback = await writeFixture(path.join(home, "fallback/bin/node.exe"));
           vi.stubEnv("PATH", path.dirname(fallback));
           mocks.admissible.add(fallback);
-          await expectRecoveryStarted(home);
+          await expectRecoveryStarted({ homeDir: home });
           expect(mocks.probe.mock.calls.map(([file]) => file)).toEqual([fallback]);
           expect(mocks.spawn.mock.calls[0]?.[0]).toBe(fallback);
         } else {
-          await expectRecoveryStarted(home);
+          await expectRecoveryStarted({ homeDir: home });
           expect(mocks.probe.mock.calls.map(([file]) => file)).toEqual([candidate]);
           expect(mocks.spawn.mock.calls[0]?.[0]).toBe(candidate);
         }
@@ -589,7 +637,7 @@ describe("runtime recovery discovery", () => {
     await withRecoveryHome(async (home) => {
       const cwd = path.join(home, "untrusted-checkout");
       const root = path.join(cwd, ".nvm");
-      const candidate = path.join(root, "versions/node/v24.19.0/bin/node");
+      const candidate = path.join(root, "versions/node/v24.22.1/bin/node");
       const target = await writeFixture(path.join(home, "outside/bin/node"));
       await writeFixture(path.join(root, "alias/default"), "24");
       await fs.mkdir(path.dirname(candidate), { recursive: true });
@@ -618,7 +666,7 @@ describe("runtime recovery discovery", () => {
         `[Service]\nExecStart="${candidate.replaceAll("\\", "\\\\")}" /fixture/dist/index.js gateway\n`,
       );
 
-      await expectRecoveryStarted(home);
+      await expectRecoveryStarted({ homeDir: home });
 
       expect(mocks.spawn.mock.calls[0]?.[0]).toBe(candidate);
       expect(stderrSpy).toHaveBeenCalledWith(expect.stringContaining("(PATH;"));
@@ -641,7 +689,7 @@ describe("runtime recovery discovery", () => {
       vi.stubEnv("PATH", path.dirname(candidate));
       mocks.admissible.add(candidate);
 
-      await expectRecoveryStarted(home);
+      await expectRecoveryStarted({ homeDir: home });
       expect(mocks.spawn.mock.calls[0]?.[0]).toBe(candidate);
       expect(stderrSpy).toHaveBeenCalledWith(expect.stringContaining("(PATH;"));
     });
@@ -675,19 +723,25 @@ describe("runtime recovery discovery", () => {
   );
 
   it.each([
-    [0, "cached OpenClaw runtime"],
-    [1, "managed Gateway service"],
-    [7, "Homebrew node@24"],
-  ] as const)("selects the first admissible runtime: %s %s", async (index, source) => {
+    [0, "cached OpenClaw runtime", undefined],
+    [1, "managed Gateway service", undefined],
+    [7, "Homebrew node@24", undefined],
+    ...(hostPlatform === "win32"
+      ? []
+      : ([
+          [1, "managed Gateway service", "/"],
+          [7, "Homebrew node@24", "/"],
+        ] as const)),
+  ] as const)("selects runtime %s: %s (cwd=%s)", async (index, source, cwd) => {
     await withRecoveryHome(async (home) => {
       const candidates = await Promise.all(
         [
           ".openclaw/tools/cli-node/tools/node/bin/node",
           "service/bin/node",
           "bin/node",
-          ".nvm/versions/node/v24.19.0/bin/node",
+          ".nvm/versions/node/v24.22.1/bin/node",
           ".fnm/aliases/default/bin/node",
-          ".volta/tools/image/node/24.19.0/bin/node",
+          ".volta/tools/image/node/24.22.1/bin/node",
           "brew26/bin/node",
           "brew24/bin/node",
         ].map((relative) => writeFixture(path.join(home, relative))),
@@ -700,7 +754,7 @@ describe("runtime recovery discovery", () => {
       await writeFixture(path.join(home, ".nvm/alias/lts/test"), "24\n");
       await writeFixture(
         path.join(home, ".volta/tools/user/platform.json"),
-        JSON.stringify({ node: { runtime: "24.19.0" } }),
+        JSON.stringify({ node: { runtime: "24.22.1" } }),
       );
       for (const prefix of ["/opt/homebrew", "/usr/local"]) {
         mocks.virtualPaths.set(
@@ -712,11 +766,14 @@ describe("runtime recovery discovery", () => {
           expectDefined(candidates[7], "Node 24 candidate"),
         );
       }
+      if (cwd) {
+        vi.spyOn(process, "cwd").mockReturnValue(cwd);
+      }
       for (const candidate of candidates.slice(index)) {
         mocks.admissible.add(candidate);
       }
 
-      await expectRecoveryStarted(home);
+      await expectRecoveryStarted({ homeDir: home });
 
       expect(mocks.probe.mock.calls.map(([filename]) => filename)).toEqual(
         candidates.slice(0, index + 1),
@@ -756,7 +813,7 @@ describe("runtime recovery discovery", () => {
           `<key>ProgramArguments</key><array>${args.map((arg) => `<string>${arg.replaceAll("&", "&amp;")}</string>`).join("")}</array>`,
         );
 
-        await expectRecoveryStarted(home);
+        await expectRecoveryStarted({ homeDir: home });
 
         expect(mocks.probe.mock.calls.map(([filename]) => filename)).toEqual([candidate]);
         expect(mocks.spawn.mock.calls[0]?.[0]).toBe(candidate);
@@ -851,7 +908,7 @@ describe("runtime recovery discovery", () => {
         const originalEnv = { ...process.env };
         const originalCwd = process.cwd();
 
-        await expectRecoveryStarted(home);
+        const { completion } = await expectRecoveryStarted({ homeDir: home });
 
         expect(mocks.spawn).toHaveBeenCalledExactlyOnceWith(
           candidate,
@@ -863,9 +920,12 @@ describe("runtime recovery discovery", () => {
           },
         );
         expect(process.cwd()).toBe(originalCwd);
-        expect(exitSpy).not.toHaveBeenCalled();
-        expect(() => child.emit("exit", exitCode, null)).toThrow(exitSentinel);
-        expect(exitSpy).toHaveBeenCalledExactlyOnceWith(exitCode);
+        expect(process.exitCode).toBeUndefined();
+        child.emit("exit", exitCode, null);
+        expect(process.exitCode).toBeUndefined();
+        child.emit("close", exitCode, null);
+        await expect(completion).resolves.toBe(true);
+        expect(process.exitCode).toBe(exitCode);
       });
     },
   );
@@ -936,7 +996,7 @@ describe("candidate admission probe", () => {
           failure === "malformed response"
             ? "not JSON"
             : JSON.stringify({
-                version: "24.19.0",
+                version: "24.22.1",
                 probe: { available: true, version: "3.51.3", text: true, blob: true, json: true },
               }),
         stderr: "",
@@ -972,7 +1032,7 @@ it("selects a target-compatible inherited runtime even when the current CLI is s
     mocks.probe.mockImplementation((filename, args, options) => {
       const result = probe(filename, args, options);
       const payload = JSON.parse(result.stdout);
-      payload.version = filename === newNode ? "26.8.1" : "24.19.0";
+      payload.version = filename === newNode ? "26.12.1" : "24.22.1";
       return { ...result, stdout: JSON.stringify(payload) };
     });
     const selected = await findUsableNodeRuntime({

@@ -1,5 +1,5 @@
-/** Materializes connected node-hosted plugin tools for agent runs. */
 import { isRecord } from "@openclaw/normalization-core/record-coerce";
+import { getAgentToolAssistantTurnId } from "../../packages/agent-core/src/tool-execution-context.js";
 import { listConnectedNodePluginTools } from "../gateway/node-plugin-tool-snapshot.js";
 import {
   NODE_MCP_TOOL_CALL_GATEWAY_TIMEOUT_MS,
@@ -8,10 +8,7 @@ import {
   NODE_PLUGIN_TOOL_CALL_GATEWAY_TIMEOUT_MS,
   NODE_PLUGIN_TOOL_CALL_TIMEOUT_MS,
 } from "../infra/node-commands.js";
-import {
-  createPluginToolAllowlist,
-  type PluginToolAllowlist,
-} from "../plugins/tool-grant-allowlist.js";
+import { createPluginToolAllowlist } from "../plugins/tool-grant-allowlist.js";
 import { setPluginToolMeta } from "../plugins/tool-metadata.js";
 import { sanitizeNodeIdFragment, sanitizeServerName } from "./agent-bundle-mcp-names.js";
 import { compileGlobPatterns, matchesAnyGlobPattern } from "./glob-pattern.js";
@@ -36,74 +33,6 @@ type MaterializedNodeToolEntry = ReturnType<typeof listConnectedNodePluginTools>
 
 function isAgentToolResult(value: unknown): value is AgentToolResult<unknown> {
   return isRecord(value) && Array.isArray(value.content);
-}
-
-function toolPolicyAllows(params: {
-  pluginId: string;
-  toolName: string;
-  exposedToolName?: string;
-  allowlist: PluginToolAllowlist;
-  denylist: ReturnType<typeof compileGlobPatterns>;
-  registered: boolean;
-}): boolean {
-  const pluginId = normalizeToolPolicyName(params.pluginId);
-  const toolName = normalizeToolPolicyName(params.toolName);
-  const exposedToolName = normalizeToolPolicyName(params.exposedToolName ?? params.toolName);
-  if (
-    matchesAnyGlobPattern(pluginId, params.denylist) ||
-    matchesAnyGlobPattern(toolName, params.denylist) ||
-    matchesAnyGlobPattern(exposedToolName, params.denylist) ||
-    matchesAnyGlobPattern("group:plugins", params.denylist)
-  ) {
-    return false;
-  }
-  if (params.allowlist.includesDefaults) {
-    return true;
-  }
-  // pluginId is node-supplied for unregistered descriptors, so it must not
-  // satisfy pluginId-scoped allowlist entries (a node could claim "github").
-  // The reserved node-mcp id is safe: real plugins can never register it.
-  const pluginIdTrusted = params.registered || pluginId === "node-mcp";
-  return (
-    (pluginIdTrusted && params.allowlist.allowsPlugin(pluginId)) ||
-    params.allowlist.allowsToolName(toolName) ||
-    params.allowlist.allowsToolName(exposedToolName)
-  );
-}
-
-function prependToolNameFragment(baseName: string, fragment: string, suffix: string): string {
-  const prefix = `${fragment}_`;
-  const maxBaseLength = Math.max(
-    1,
-    NODE_PLUGIN_TOOL_NAME_MAX_LENGTH - prefix.length - suffix.length,
-  );
-  return `${prefix}${baseName.slice(0, maxBaseLength)}${suffix}`;
-}
-
-function resolveUniqueToolName(params: {
-  baseName: string;
-  normalizedName: string;
-  duplicateCount: number;
-  nodeId: string;
-  existingNormalized: Set<string>;
-}): string | null {
-  if (params.duplicateCount === 1 && !params.existingNormalized.has(params.normalizedName)) {
-    return params.baseName;
-  }
-  const nodeFragment = sanitizeNodeIdFragment(params.nodeId);
-  for (let index = 0; index < 100; index += 1) {
-    const suffix = index === 0 ? "" : `_${index + 1}`;
-    const candidate = prependToolNameFragment(params.baseName, nodeFragment, suffix);
-    const normalized = normalizeToolPolicyName(candidate);
-    if (
-      NODE_PLUGIN_TOOL_NAME_RE.test(candidate) &&
-      normalized &&
-      !params.existingNormalized.has(normalized)
-    ) {
-      return candidate;
-    }
-  }
-  return null;
 }
 
 export function createNodePluginTools(params: {
@@ -136,30 +65,61 @@ export function createNodePluginTools(params: {
   const tools: AnyAgentTool[] = [];
   for (const entry of entries) {
     const descriptor = entry.descriptor;
-    const toolName = resolveUniqueToolName({
-      baseName: descriptor.name,
-      normalizedName: entry.normalizedName,
-      duplicateCount: nameCounts.get(entry.normalizedName) ?? 1,
-      nodeId: entry.nodeId,
-      existingNormalized,
-    });
+    let toolName: string | undefined = descriptor.name;
+    if (
+      (nameCounts.get(entry.normalizedName) ?? 1) !== 1 ||
+      existingNormalized.has(entry.normalizedName)
+    ) {
+      toolName = undefined;
+      const prefix = `${sanitizeNodeIdFragment(entry.nodeId)}_`;
+      for (let index = 0; index < 100; index += 1) {
+        const suffix = index === 0 ? "" : `_${index + 1}`;
+        const maxBaseLength = Math.max(
+          1,
+          NODE_PLUGIN_TOOL_NAME_MAX_LENGTH - prefix.length - suffix.length,
+        );
+        const candidate = `${prefix}${descriptor.name.slice(0, maxBaseLength)}${suffix}`;
+        const normalized = normalizeToolPolicyName(candidate);
+        if (
+          NODE_PLUGIN_TOOL_NAME_RE.test(candidate) &&
+          normalized &&
+          !existingNormalized.has(normalized)
+        ) {
+          toolName = candidate;
+          break;
+        }
+      }
+    }
     if (!toolName) {
       continue;
     }
+    const pluginId = normalizeToolPolicyName(descriptor.pluginId);
+    const originalToolName = normalizeToolPolicyName(descriptor.name);
+    const exposedToolName = normalizeToolPolicyName(toolName);
     if (
-      !toolPolicyAllows({
-        pluginId: descriptor.pluginId,
-        toolName: descriptor.name,
-        exposedToolName: toolName,
-        allowlist,
-        denylist,
-        registered: entry.registered,
-      })
+      matchesAnyGlobPattern(pluginId, denylist) ||
+      matchesAnyGlobPattern(originalToolName, denylist) ||
+      matchesAnyGlobPattern(exposedToolName, denylist) ||
+      matchesAnyGlobPattern("group:plugins", denylist)
+    ) {
+      continue;
+    }
+    const mcpTool = descriptor.command === NODE_MCP_TOOLS_CALL_COMMAND ? descriptor.mcp : undefined;
+    // Decide ownership once after normalizing the ID. The reserved exception
+    // requires the core MCP shape; every policy projection consumes this trust.
+    const isNodeMcp = pluginId === NODE_MCP_PLUGIN_ID && Boolean(mcpTool?.server && mcpTool.tool);
+    const pluginIdTrusted = entry.registered || isNodeMcp;
+    if (
+      !allowlist.includesDefaults &&
+      !(
+        (pluginIdTrusted && allowlist.allowsPlugin(pluginId)) ||
+        allowlist.allowsToolName(originalToolName) ||
+        allowlist.allowsToolName(exposedToolName)
+      )
     ) {
       continue;
     }
     existingNormalized.add(normalizeToolPolicyName(toolName));
-    const mcpTool = descriptor.command === NODE_MCP_TOOLS_CALL_COMMAND ? descriptor.mcp : undefined;
     const tool: AnyAgentTool = {
       name: toolName,
       label: toolName,
@@ -169,6 +129,7 @@ export function createNodePluginTools(params: {
         ? { executionMode: "sequential" as const, resultContentSource: "network" as const }
         : {}),
       execute: async (toolCallId, toolParams, signal) => {
+        const assistantTurnId = getAgentToolAssistantTurnId();
         const raw = await callGatewayTool(
           "node.invoke",
           {
@@ -187,7 +148,7 @@ export function createNodePluginTools(params: {
                 }
               : toolParams,
             timeoutMs: mcpTool ? NODE_MCP_TOOL_CALL_TIMEOUT_MS : NODE_PLUGIN_TOOL_CALL_TIMEOUT_MS,
-            idempotencyKey: toolCallId,
+            idempotencyKey: assistantTurnId ? `${assistantTurnId}:${toolCallId}` : toolCallId,
             ...(params.agentSessionKey ? { sessionKey: params.agentSessionKey } : {}),
           },
           { scopes: ["operator.write"], ...(signal ? { signal } : {}) },
@@ -208,6 +169,7 @@ export function createNodePluginTools(params: {
     setPluginToolMeta(tool, {
       pluginId: descriptor.pluginId,
       optional: false,
+      ...(pluginIdTrusted ? {} : { ownerUnverified: true }),
       ...(descriptor.mcp
         ? {
             mcp: {
@@ -215,7 +177,7 @@ export function createNodePluginTools(params: {
               safeServerName: sanitizeServerName(descriptor.mcp.server, new Set<string>()),
               toolName: descriptor.mcp.tool,
               operation: "tool",
-              ...(descriptor.pluginId === NODE_MCP_PLUGIN_ID && mcpTool
+              ...(isNodeMcp && mcpTool
                 ? {
                     node: {
                       id: entry.nodeId,

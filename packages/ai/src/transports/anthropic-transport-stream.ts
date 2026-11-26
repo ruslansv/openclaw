@@ -12,6 +12,8 @@ import {
 import {
   buildAnthropicClaudeCodeIdentity,
   prepareClaudeNoPrefillRequestContext,
+  raiseClaudeCodeVersionFloor,
+  readRequiredClaudeCodeVersion,
   supportsClaudeAdaptiveThinking,
   usesClaudeStreamingRefusalContract,
 } from "../providers/anthropic-model-contract.js";
@@ -20,6 +22,7 @@ import { createDeferredEventBuffer } from "../utils/deferred-event-buffer.js";
 import {
   isAnthropicReplayRejection,
   suppressAnthropicCompaction,
+  type AnthropicCompactionBlock,
 } from "./anthropic-compaction-replay.js";
 import { buildAnthropicRequest, prepareAnthropicRequest } from "./anthropic-messages.js";
 import {
@@ -43,9 +46,9 @@ import {
 } from "./transport-stream-shared.js";
 import {
   createAbortError as createNamedAbortError,
-  MALFORMED_STREAMING_FRAGMENT_ERROR_MESSAGE,
   readResponseTextSnippet,
   resolveModelHeaderSentinels,
+  streamFragmentError,
 } from "./transport-utils.js";
 
 const ANTHROPIC_MESSAGES_ERROR_BODY_MAX_BYTES = 8 * 1024;
@@ -152,10 +155,7 @@ function parseAnthropicSseEventData(data: string): Record<string, unknown> {
   try {
     return JSON.parse(data) as Record<string, unknown>;
   } catch (error) {
-    if (error instanceof SyntaxError) {
-      throw new Error(MALFORMED_STREAMING_FRAGMENT_ERROR_MESSAGE, { cause: error });
-    }
-    throw error;
+    throw streamFragmentError(error);
   }
 }
 
@@ -376,7 +376,7 @@ export function createAnthropicMessagesTransportStreamFn(): StreamFn {
       const refusalBuffer = usesClaudeStreamingRefusalContract(model)
         ? createDeferredEventBuffer<AssistantMessageEvent>(stream)
         : undefined;
-      let usedCompactionReplay = false;
+      let replayedCompaction: AnthropicCompactionBlock | undefined;
       try {
         const apiKey = options?.apiKey ?? getEnvApiKey(model.provider) ?? "";
         if (!apiKey) {
@@ -384,42 +384,67 @@ export function createAnthropicMessagesTransportStreamFn(): StreamFn {
         }
         const transportOptions = resolveAnthropicTransportOptions(model, options, apiKey);
         const requestContext = prepareClaudeNoPrefillRequestContext(model, context);
-        const { request, isOAuthToken, directApiKeyBetaHeader, claudeCodeVersion } =
-          createAnthropicTransportClient({
+        const send = async (
+          canRetry: boolean,
+        ): Promise<
+          Awaited<ReturnType<ReturnType<typeof createAnthropicTransportClient>["request"]>> & {
+            isOAuthToken: boolean;
+            builtParams: Awaited<ReturnType<typeof buildAnthropicRequest>>;
+          }
+        > => {
+          const { request, isOAuthToken, directApiKeyBetaHeader, claudeCodeVersion } =
+            createAnthropicTransportClient({
+              model,
+              context: requestContext,
+              apiKey,
+              options: transportOptions,
+            });
+          const builtParams = await buildAnthropicRequest(
             model,
-            context: requestContext,
-            apiKey,
-            options: transportOptions,
-          });
-        const builtParams = await buildAnthropicRequest(
-          model,
-          requestContext,
-          transportOptions,
-          "transport",
-          isOAuthToken,
-          !isOAuthToken && supportsAnthropicServerSideFallback(model),
-          claudeCodeVersion,
-        );
-        usedCompactionReplay = builtParams.usedCompactionReplay;
-        const { params, headers } = await prepareAnthropicRequest(
-          builtParams.params,
-          model,
-          transportOptions,
-          directApiKeyBetaHeader,
-        );
-        const { response, stream: anthropicStream } = await request(
-          { ...params, stream: true },
-          { signal: transportOptions.signal, headers },
-        );
-        await notifyProviderHttpResponse({ options: transportOptions, response, model });
-        if (!response.ok) {
-          const errorBody = await readAnthropicMessagesErrorBody(response);
-          throw Object.assign(new Error(`${response.status} status code (no body)`), {
-            status: response.status,
-            headers: response.headers,
-            errorBody,
-          });
-        }
+            requestContext,
+            transportOptions,
+            "transport",
+            isOAuthToken,
+            !isOAuthToken && supportsAnthropicServerSideFallback(model),
+            claudeCodeVersion,
+          );
+          replayedCompaction = builtParams.replayedCompaction;
+          const { params, headers } = await prepareAnthropicRequest(
+            builtParams.params,
+            model,
+            transportOptions,
+            directApiKeyBetaHeader,
+          );
+          try {
+            const result = await request(
+              { ...params, stream: true },
+              { signal: transportOptions.signal, headers },
+            );
+            const { response } = result;
+            await notifyProviderHttpResponse({ options: transportOptions, response, model });
+            if (!response.ok) {
+              const errorBody = await readAnthropicMessagesErrorBody(response);
+              throw Object.assign(new Error(`${response.status} status code (no body)`), {
+                status: response.status,
+                headers: response.headers,
+                errorBody,
+              });
+            }
+            return { ...result, isOAuthToken, builtParams };
+          } catch (error) {
+            const required = isOAuthToken ? readRequiredClaudeCodeVersion(error) : undefined;
+            if (canRetry && required && raiseClaudeCodeVersionFloor(required)) {
+              try {
+                transportOptions.onClaudeCodeVersionRequired?.(required);
+              } catch {
+                // Persistence is best effort; the process already uses the learned floor.
+              }
+              return send(false);
+            }
+            throw error;
+          }
+        };
+        const { stream: anthropicStream, isOAuthToken, builtParams } = await send(true);
         await consumeAnthropicStream({
           events: anthropicStream,
           model,
@@ -445,8 +470,8 @@ export function createAnthropicMessagesTransportStreamFn(): StreamFn {
             } else {
               output.content = output.content.filter((block) => block.type !== "toolCall");
             }
-            if (usedCompactionReplay && isAnthropicReplayRejection(output)) {
-              suppressAnthropicCompaction(output, model, options);
+            if (replayedCompaction && isAnthropicReplayRejection(output)) {
+              suppressAnthropicCompaction(output, model, options, replayedCompaction);
             }
             for (const block of output.content) {
               delete (block as AnthropicStreamBlock).index;

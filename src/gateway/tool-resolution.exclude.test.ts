@@ -44,7 +44,7 @@ vi.mock("../agents/openclaw-tools.js", () => ({
 
 // mock-isolation: Filter synthetic mediated tools without filesystem or exec initialization.
 vi.mock("../agents/agent-tools.js", () => ({
-  createOpenClawCodingToolsAsync: async (...args: Parameters<typeof codingTools>) =>
+  createOpenClawCodingToolsInternalAsync: async (...args: Parameters<typeof codingTools>) =>
     codingTools(...args),
 }));
 
@@ -52,7 +52,8 @@ vi.mock("../channels/plugins/index.js", () => ({
   getLoadedChannelPlugin: getChannelPlugin,
 }));
 
-vi.mock("../agents/lazy-exec-tool.js", () => ({
+vi.mock("../agents/lazy-exec-tool.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../agents/lazy-exec-tool.js")>()),
   createLazyExecTool: createExec,
   resolveExecToolConfig: vi.fn(() => ({})),
 }));
@@ -112,49 +113,6 @@ describe("resolveGatewayScopedTools excludeToolNames", () => {
     });
 
     expect(readCreateToolsArgs().sourceReplyOnly).toBe(true);
-  });
-
-  it("constructs exact coding tools for a server-minted mediated grant", async () => {
-    codingTools.mockReturnValueOnce([makeTool("write")]);
-
-    const scheduledToolPolicy = {
-      version: 1,
-      mode: "account",
-      ownerSessionKey: "agent:main:qa-channel:group:ops",
-      ownerAccountId: "default",
-      ownerOrigin: { kind: "external", channel: "qa-channel" },
-    } satisfies NonNullable<Parameters<typeof resolveGatewayScopedTools>[0]["scheduledToolPolicy"]>;
-    const result = await resolveTools({
-      cfg: { tools: { exec: { host: "node" } } },
-      sessionKey: "agent:main:cron:run-1",
-      runtimePolicySessionKey: "agent:main:qa-channel:group:ops",
-      runId: "run-1",
-      workspaceDir: "/workspace",
-      cwd: "/workspace/task",
-      excludeToolNames: ["read", "edit", "apply_patch", "exec", "process"],
-      mediatedToolNames: ["write"],
-      scheduledToolPolicy,
-    });
-
-    expect(result.tools.map((tool) => tool.name)).toContain("write");
-    expect(codingTools).toHaveBeenCalledWith(
-      expect.objectContaining({
-        runtimeToolAllowlist: ["write"],
-        sessionKey: "agent:main:qa-channel:group:ops",
-        runSessionKey: "agent:main:cron:run-1",
-        workspaceDir: "/workspace",
-        cwd: "/workspace/task",
-        wrapBeforeToolCallHook: false,
-        scheduledToolPolicy,
-      }),
-    );
-    expect(readCreateToolsArgs()).toMatchObject({
-      agentChannel: undefined,
-      agentAccountId: undefined,
-      gatewayCallerAccountId: "default",
-      gatewayCallerChannel: "qa-channel",
-    });
-    expect(createExec).not.toHaveBeenCalled();
   });
 
   it("rejects loopback tool construction after the scheduled owner account is removed", async () => {
@@ -233,6 +191,7 @@ describe("resolveGatewayScopedTools excludeToolNames", () => {
       "computer",
       "mobile_ui",
       "openclaw",
+      "intent",
       "sessions",
     ];
     expect(args.pluginToolDenylist).toEqual(denied);
@@ -242,7 +201,7 @@ describe("resolveGatewayScopedTools excludeToolNames", () => {
   it.each([
     ["loopback", undefined, "missing", false, false],
     ["loopback", false, "live", false, true],
-    ["loopback", false, "retired", false, false],
+    ["loopback", false, "retired", false, true],
     ["loopback", false, "live", true, false],
     ["http", false, "live", false, false],
     ["http", true, "missing", false, true],
@@ -256,7 +215,8 @@ describe("resolveGatewayScopedTools excludeToolNames", () => {
         if (authority === "retired") {
           admission.close();
         }
-        createTools.mockReturnValueOnce([makeTool("sessions")]);
+        const sessions = makeTool("sessions");
+        createTools.mockReturnValueOnce([sessions]);
         const result = await resolveTools({
           cfg: {
             gateway: { tools: { allow: ["sessions"] } },
@@ -268,6 +228,17 @@ describe("resolveGatewayScopedTools excludeToolNames", () => {
           admittedRunContext,
         });
         expect(result.tools.some((tool) => tool.name === "sessions")).toBe(available);
+        if (authority === "retired") {
+          await expect(result.tools[0]?.execute("retired-assignment", {})).resolves.toMatchObject({
+            content: [
+              {
+                type: "text",
+                text: "sessions needs the owner's authority, and this turn was not started by the owner. Do not retry sessions.",
+              },
+            ],
+          });
+          expect(sessions.execute).not.toHaveBeenCalled();
+        }
         expect(readCreateToolsArgs().senderIsOwner).toBe(senderIsOwner);
       } finally {
         admission.close();

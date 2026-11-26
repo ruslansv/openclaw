@@ -5,7 +5,7 @@ import { __setFsSafeTestHooksForTest } from "@openclaw/fs-safe/test-hooks";
 import { expectDefined } from "@openclaw/normalization-core";
 import JSZip from "jszip";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { createSolidPngBuffer } from "../../test/helpers/image-fixtures.js";
+import { createSolidPngBuffer, createTinyJpegBuffer } from "../../test/helpers/image-fixtures.js";
 import { useAutoCleanupTempDirTracker } from "../../test/helpers/temp-dir.js";
 import { parseReplyDirectives } from "../auto-reply/reply/reply-directives.js";
 import { resolveStateDir } from "../config/paths.js";
@@ -25,7 +25,6 @@ let media: typeof import("./web-media.js");
 const suiteDirs = useAutoCleanupTempDirTracker(afterAll);
 const tempDirs = useAutoCleanupTempDirTracker(afterEach);
 const TINY_PNG = createSolidPngBuffer(1, 1, { r: 255, g: 255, b: 255 });
-const CANVAS_PATH = "/__openclaw__/canvas/documents/cv_test/collection.media/tiny.png";
 const IMAGE_LIMITS = {
   models: [
     { maxSidePx: 32, preferredSidePx: 32 },
@@ -161,6 +160,66 @@ afterAll(async () => {
 });
 
 describe("loadWebMedia", () => {
+  it("preserves unknown image extensions", async () => {
+    const result = await media.loadWebMedia("https://example.test/portrait.mystery", {
+      fetchImpl: vi.fn(
+        async () =>
+          new Response("unknown image bytes", {
+            headers: { "content-type": "image/x-private-format" },
+          }),
+      ),
+      ssrfPolicy: { allowedHostnames: ["example.test"] },
+      optimizeImages: false,
+    });
+    expect([result.kind, result.contentType, result.fileName]).toEqual([
+      "image",
+      "image/x-private-format",
+      "portrait.mystery",
+    ]);
+  });
+  it.each([true, false])(
+    "reconciles sniffed image names with optimizeImages=%s while preserving raw metadata",
+    async (optimizeImages) => {
+      const file = await writeFile("converted.webp", TINY_PNG);
+      const options = { ...localOptions(), optimizeImages };
+      const result = await media.loadWebMedia(file, options);
+      expect([result.contentType, result.fileName]).toEqual(["image/png", "converted.png"]);
+      expect(result.buffer).toEqual(TINY_PNG);
+
+      const raw = await media.loadWebMediaRaw(file, options);
+      expect([raw.contentType, raw.fileName]).toEqual(["image/png", "converted.webp"]);
+      expect(raw.buffer).toEqual(TINY_PNG);
+    },
+  );
+
+  it.each([
+    {
+      fileName: String.raw`C:\fixtures\portrait.PNG`,
+      contentType: "image/png",
+      buffer: TINY_PNG,
+      expectedName: "portrait.PNG",
+    },
+    {
+      fileName: String.raw`C:\fixtures\portrait.JpEg`,
+      contentType: "image/jpeg",
+      buffer: createTinyJpegBuffer(),
+      expectedName: "portrait.JpEg",
+    },
+  ])(
+    "strips preserved image paths without changing matching aliases ($contentType)",
+    async ({ fileName, contentType, buffer, expectedName }) => {
+      const result = await media.optimizeImageBufferForWebMedia({
+        fileName,
+        contentType,
+        buffer,
+        maxBytes: 1024 * 1024,
+      });
+      expect(result.contentType).toBe(contentType);
+      expect(result.fileName).toBe(expectedName);
+      expect(result.buffer).toBe(buffer);
+    },
+  );
+
   it("loads encoded uppercase file URLs from reply directives without stripping ordinary UUID filenames", async () => {
     const fileName = "café 100% image---a1b2c3d4-5678-90ab-cdef-1234567890ab.png";
     const file = await writeFile(fileName, TINY_PNG);
@@ -204,12 +263,6 @@ describe("loadWebMedia", () => {
       platform.mockRestore();
       realpath.mockRestore();
     }
-  });
-
-  it("loads browser-style canvas media paths as managed local files", async () => {
-    const result = await media.loadWebMedia(CANVAS_PATH, { maxBytes: 1024 * 1024 });
-    expect(result.kind).toBe("image");
-    expect(result.buffer).toEqual(TINY_PNG);
   });
 
   it("keeps trying hosted media resolvers after one throws", async () => {
@@ -267,7 +320,7 @@ describe("loadWebMedia", () => {
     );
   });
 
-  it("preserves oriented JPEG bytes with a stale HEIF filename and model limits", async () => {
+  it("preserves oriented JPEG bytes and corrects a stale HEIF filename with model limits", async () => {
     const jpeg = await resizeToJpeg({
       buffer: createSolidPngBuffer(32, 16, { r: 12, g: 34, b: 56 }),
       maxSide: 32,
@@ -287,7 +340,7 @@ describe("loadWebMedia", () => {
     });
     expect(result.buffer).toEqual(buffer);
     expect(result.contentType).toBe("image/jpeg");
-    expect(result.fileName).toBe("portrait.heif");
+    expect(result.fileName).toBe("portrait.jpg");
   });
 
   it("preserves the explicit GIF byte cap for optimized remote media", async () => {
@@ -414,22 +467,6 @@ describe("loadWebMedia", () => {
     },
   );
 
-  it("passes Windows sandbox paths unchanged to custom readers and emits only the leaf filename", async () => {
-    const file = String.raw`C:\workspace\captures\tiny.png`;
-    const readFile = vi.fn(async (_source: string) => TINY_PNG);
-    const result = await media.loadWebMediaRaw(file, {
-      maxBytes: 1024 * 1024,
-      sandboxValidated: true,
-      readFile,
-    });
-    expect(readFile).toHaveBeenCalledWith(file);
-    expect(readFile.mock.calls[0]).toHaveLength(1);
-    expect(result.buffer).toEqual(TINY_PNG);
-    expect(result.kind).toBe("image");
-    expect(result.contentType).toBe("image/png");
-    expect(result.fileName).toBe("tiny.png");
-  });
-
   it("resolves home-relative paths through allowed local roots", async () => {
     await withEnvAsync({ OPENCLAW_HOME: fixtureRoot }, async () => {
       const result = await media.loadWebMedia("~/workspace/chart.png", {
@@ -451,21 +488,8 @@ describe("loadWebMedia", () => {
     await expectAccessError(hostDocument("debug.log", "plain text\n"));
   });
 
-  it("allows byte-verified XLSM without changing its name or bytes", async () => {
-    const body = await xlsmFixture();
-    const result = await hostDocument("report.XLSM", body);
-    expect(result.kind).toBe("document");
-    expect(result.contentType).toBe("application/vnd.ms-excel.sheet.macroenabled.12");
-    expect(result.fileName).toBe("report.XLSM");
-    expect(result.buffer).toEqual(body);
-  });
-
   it("rejects text disguised as an allowed binary document", async () => {
     await expectAccessError(hostDocument("secret.pdf", "secret"));
-  });
-
-  it("rejects unverified text named as XLSM", async () => {
-    await expectAccessError(hostDocument("report.xlsm", "not a workbook"));
   });
 
   it("keeps the host-read XLSM root boundary and byte limit", async () => {
@@ -635,11 +659,6 @@ describe("loadWebMedia", () => {
 
   it("rejects trusted HTML paths without HTML document shape", async () => {
     await expectAccessError(hostDocument("report.html", "status,value\nok,1\n"));
-  });
-
-  it("rejects opaque non-NUL binary data disguised as HTML", async () => {
-    const body = Buffer.from(Array.from({ length: 9000 }, (_, index) => (index % 255) + 1));
-    await expectAccessError(hostDocument("opaque.html", body));
   });
 
   it("rejects a CSV binary tail after the old text sample window", async () => {

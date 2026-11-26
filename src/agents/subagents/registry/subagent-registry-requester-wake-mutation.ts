@@ -1,10 +1,7 @@
 import { getGatewayContextResolver } from "../../../plugins/runtime/gateway-request-scope.js";
 import type { OpenClawStateWorkerContext } from "../../../state/openclaw-state-worker-context.types.js";
 import type { SubagentAnnounceDeliveryResult } from "../announce/subagent-announce-dispatch.js";
-import {
-  mutateRequesterSettleWakeBatch,
-  settleRequesterCompletionBatch,
-} from "../completion/subagent-completion-admission.store.js";
+import { mutateRequesterCompletionBatch } from "../completion/subagent-completion-admission.store.js";
 import type { RequesterWakeMutation } from "../completion/subagent-completion-mutation.types.js";
 import type {
   PendingRequesterSettleWakeCommit,
@@ -13,6 +10,7 @@ import type {
 import { assertSubagentRegistryWriteSourceCurrent } from "./subagent-registry-persistence.js";
 import { getPendingWakeCommit } from "./subagent-registry-requester-wake-commit.js";
 import type { SubagentRunRecord } from "./subagent-registry.types.js";
+import { hasSameRequesterWakePartition } from "./subagent-requester-settle-identity.js";
 import { getSubagentRunRuntimeKey, isSameSubagentRunOwner } from "./subagent-run-generation.js";
 
 export const isCurrentRequesterSettleWakeBatch = (
@@ -32,6 +30,8 @@ export const isCurrentRequesterSettleWakeBatch = (
           isSameSubagentRunOwner(current, entry) &&
           current?.requesterSettleWake !== undefined &&
           current.requesterSettleWake.rearmGeneration === rearmGeneration &&
+          (!entry.requesterSettleWake ||
+            hasSameRequesterWakePartition(current, entry.requesterSettleWake)) &&
           (current.requesterSettleWake.yieldedFinalDeliverable === true) ===
             (entry.requesterSettleWake?.yieldedFinalDeliverable === true)
         );
@@ -51,7 +51,7 @@ export const isCurrentRequesterSettleWakeBatch = (
   }
 };
 
-function assertRequesterWakeCommitCurrent(
+export function assertRequesterWakeCommitCurrent(
   context: SubagentLifecycleWakeContext,
   entries: readonly SubagentRunRecord[],
   stateContext: OpenClawStateWorkerContext,
@@ -112,16 +112,6 @@ export async function commitRequesterSettleWakeMutation(
       onPublished?.(published);
     },
   };
-  const result = await (operation.kind === "settle"
-    ? settleRequesterCompletionBatch({
-        ...options,
-        entries: entries.map((subagent) => ({ subagent })),
-        outcome: operation.outcome,
-        isCurrent: () => {
-          assertCurrent();
-          return true;
-        },
-      })
-    : mutateRequesterSettleWakeBatch({ ...options, entries, operation }));
+  const result = await mutateRequesterCompletionBatch({ ...options, entries, operation });
   return result.applied === true && result.publication === "published";
 }

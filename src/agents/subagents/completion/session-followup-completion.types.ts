@@ -9,6 +9,7 @@ type FollowupCustody = {
   release(): void;
 };
 export type FollowupRequesterAuthority = {
+  bind(params: { entry: SubagentRunRecord; runs: ReadonlyMap<string, SubagentRunRecord> }): void;
   release(): void;
   run<T>(runId: string, run: () => Promise<T>): Promise<T>;
 };
@@ -57,5 +58,6 @@ export interface FollowupCompletionOwner {
   ): Promise<FollowupSettlement>;
   take(timeoutMs?: number): Promise<FollowupReply | undefined>;
   replaceCohortEntry(previous: SubagentRunRecord, next: SubagentRunRecord): void;
+  settlePartition(entries: readonly SubagentRunRecord[], generation: number | undefined): void;
   close(error?: unknown): void;
 }

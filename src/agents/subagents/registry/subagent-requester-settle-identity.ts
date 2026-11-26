@@ -1,11 +1,54 @@
 import { isDeepStrictEqual } from "node:util";
 import { buildAnnounceIdempotencyKey } from "../../announce-idempotency.js";
-import type { SubagentRunRecord } from "./subagent-registry.types.js";
+import type { RequesterSettleWakeState, SubagentRunRecord } from "./subagent-registry.types.js";
 import {
   compareSubagentRunGeneration,
   isSameSubagentRun,
   isSameSubagentRunOwner,
 } from "./subagent-run-generation.js";
+import { isRequesterSettleMemberReady } from "./subagent-run-liveness.js";
+
+/** Select at most one offered set, scoped to the exact surviving requester cohort. */
+export function selectFrozenRequesterSettlePartition(
+  source: SubagentRunRecord,
+  get: (runId: string) => SubagentRunRecord | undefined,
+  selectAuthority: (entries: SubagentRunRecord[], anchor: SubagentRunRecord) => SubagentRunRecord[],
+) {
+  const wake = source.requesterSettleWake;
+  if (!wake?.batchRunIds?.includes(source.runId)) {
+    return undefined;
+  }
+  const cohort = wake.batchRunIds
+    .map(get)
+    .filter(
+      (entry): entry is SubagentRunRecord =>
+        hasSameRequesterWakeCohort(entry, wake) &&
+        entry.requesterSessionKey === source.requesterSessionKey &&
+        entry.requesterAgentId === source.requesterAgentId &&
+        entry.requesterStorePath === source.requesterStorePath &&
+        isDeepStrictEqual(entry.requesterSettleWake?.batchRunIds, wake.batchRunIds),
+    );
+  if (!wake.partitionRunIds && cohort.some((entry) => entry.requesterSettleWake?.partitionRunIds)) {
+    return { ready: [], pending: cohort };
+  }
+  const ready = wake.partitionRunIds
+    ? cohort.filter((entry) => hasSameRequesterWakePartition(entry, wake))
+    : wake.attemptCount > 0
+      ? cohort
+      : selectAuthority(
+          cohort.filter((entry) => (entry.requesterSettleWake?.attemptCount ?? 0) === 0),
+          source,
+        ).filter(isRequesterSettleMemberReady);
+  if (
+    !ready.every(isRequesterSettleMemberReady) ||
+    !ready.some((entry) => isSameSubagentRunOwner(entry, source))
+  ) {
+    // Never repartition an already admitted legacy wake or an offered input.
+    return { ready: [], pending: cohort };
+  }
+  const readyIds = new Set(ready.map((entry) => entry.runId));
+  return { ready, pending: cohort.filter((entry) => !readyIds.has(entry.runId)) };
+}
 
 export function buildRequesterSettleWakeIdentity(params: {
   requesterSessionKey: string;
@@ -49,15 +92,27 @@ export function isRequesterSettleWakeForRun(params: {
 }): boolean {
   const { entry, requesterSessionKey, requesterAgentId } = params;
   const wake = entry.requesterSettleWake;
-  const pauseNotice = entry.pauseReason === "sessions_yield" && wake?.pauseNotice;
-  const batchRunIds = pauseNotice ? [entry.runId] : wake?.batchRunIds;
+  if (!wake) {
+    return false;
+  }
+  const pauseNotice = entry.pauseReason === "sessions_yield" && wake.pauseNotice;
+  // Dispatch selects the surviving members of its frozen generation. Retired
+  // rows no longer contribute to the admitted wake's identity.
+  const batch = (pauseNotice ? [entry.runId] : (wake.partitionRunIds ?? wake.batchRunIds ?? []))
+    .map((id) => params.runsById.get(id))
+    .filter((member): member is SubagentRunRecord =>
+      pauseNotice
+        ? member?.requesterSettleWake !== undefined &&
+          member.requesterSettleWake.rearmGeneration === wake.rearmGeneration
+        : hasSameRequesterWakePartition(member, wake),
+    );
+  const batchRunIds = batch.map((member) => member.runId);
   if (
     entry.requesterSessionKey !== requesterSessionKey ||
     (entry.requesterAgentId && entry.requesterAgentId !== requesterAgentId) ||
-    !wake ||
     wake.attemptCount < 1 ||
     !isSameSubagentRun(params.runsById.get(entry.runId), entry) ||
-    !batchRunIds?.includes(entry.runId)
+    !batchRunIds.includes(entry.runId)
   ) {
     return false;
   }
@@ -65,16 +120,12 @@ export function isRequesterSettleWakeForRun(params: {
   // admitted as deliverable retries under fresh keys like any public batch.
   const sharedAttemptKey =
     wake.yieldedFinalDeliverable !== true &&
-    batchRunIds.some((runId) => {
-      const member = params.runsById.get(runId);
-      return (
-        member?.requesterSessionKey === requesterSessionKey &&
+    batch.some(
+      (member) =>
+        member.requesterSessionKey === requesterSessionKey &&
         (!member.requesterAgentId || member.requesterAgentId === requesterAgentId) &&
-        member.requesterSettleWake !== undefined &&
-        member.requesterSettleWake.rearmGeneration === wake.rearmGeneration &&
-        member.completionTarget === "parent"
-      );
-    });
+        member.completionTarget === "parent",
+    );
   // Pending backoff still belongs to the last admitted attempt, not its next retry.
   return (
     params.runId ===
@@ -111,6 +162,16 @@ export function captureRequesterSettleRunIdentity(entry: SubagentRunRecord) {
   };
 }
 
+export function sameRequesterSettleRunIdentity(
+  left: SubagentRunRecord,
+  right: SubagentRunRecord,
+): boolean {
+  return isDeepStrictEqual(
+    captureRequesterSettleRunIdentity(left),
+    captureRequesterSettleRunIdentity(right),
+  );
+}
+
 /** Wake decisions retain their observed progress; retirement/presentation metadata is carried forward. */
 export function captureRequesterSettleWakeProgress(entry: SubagentRunRecord) {
   const wake = entry.requesterSettleWake;
@@ -123,28 +184,13 @@ export function captureRequesterSettleWakeProgress(entry: SubagentRunRecord) {
       nextAttemptAt: wake.nextAttemptAt,
       lastError: wake.lastError,
       batchRunIds: wake.batchRunIds?.toSorted(),
+      partitionRunIds: wake.partitionRunIds,
       rearmGeneration: wake.rearmGeneration,
       requesterYieldBatch: wake.requesterYieldBatch === true,
       afterRequesterYield: wake.afterRequesterYield === true,
       yieldedFinalDeliverable: wake.yieldedFinalDeliverable === true,
       pauseNotice: wake.pauseNotice,
     }
-  );
-}
-
-/** A retained delivery callback cannot adopt another requester claim or frozen reply policy. */
-function isRequesterSettleRunBindingCurrent(
-  current: SubagentRunRecord,
-  expected: SubagentRunRecord,
-): boolean {
-  return (
-    isSameSubagentRunOwner(current, expected) &&
-    isDeepStrictEqual(
-      captureRequesterSettleRunIdentity(current),
-      captureRequesterSettleRunIdentity(expected),
-    ) &&
-    (current.requesterSettleWake?.yieldedFinalDeliverable === true) ===
-      (expected.requesterSettleWake?.yieldedFinalDeliverable === true)
   );
 }
 
@@ -208,6 +254,7 @@ const requesterRetirementCustody = (current: SubagentRunRecord) => ({
     suppressTaskDelivery: current.killReconciliation.suppressTaskDelivery === true,
   },
   batchRunIds: current.requesterSettleWake?.batchRunIds?.toSorted(),
+  partitionRunIds: current.requesterSettleWake?.partitionRunIds,
   rearmGeneration: current.requesterSettleWake?.rearmGeneration,
   requesterYieldBatch: current.requesterSettleWake?.requesterYieldBatch === true,
   yieldedFinalDeliverable: current.requesterSettleWake?.yieldedFinalDeliverable === true,
@@ -267,9 +314,14 @@ export function resolveCurrentRequesterSettleWakeBatch(params: {
     if (
       !entry ||
       (entry.expectsCompletionMessage === true && entry.requesterTurnRunId) ||
-      !isRequesterSettleRunBindingCurrent(entry, observed) ||
+      !sameRequesterSettleRunIdentity(entry, observed) ||
+      (wake?.yieldedFinalDeliverable === true) !==
+        (observed.requesterSettleWake?.yieldedFinalDeliverable === true) ||
       !wake ||
       wake.rearmGeneration !== params.rearmGeneration ||
+      (!params.pause &&
+        observed.requesterSettleWake &&
+        !hasSameRequesterWakePartition(entry, observed.requesterSettleWake)) ||
       (params.pause
         ? entry.pauseReason !== "sessions_yield" || !wake.pauseNotice
         : entry.pauseReason === "sessions_yield") ||
@@ -298,5 +350,34 @@ export function isRequesterYieldCohortMember(
     wake.rearmGeneration === rearmGeneration &&
     wake.batchRunIds?.length === batchRunIds.length &&
     wake.batchRunIds.every((runId, index) => runId === batchRunIds[index])
+  );
+}
+
+/** Generations are local to the selected rows, not unique among requester wakes. */
+export function hasSameRequesterWakeCohort(
+  entry: SubagentRunRecord | null | undefined,
+  wake: RequesterSettleWakeState,
+): entry is SubagentRunRecord {
+  if (!entry?.requesterSettleWake) {
+    return false;
+  }
+  if (wake.requesterYieldBatch && wake.batchRunIds?.length) {
+    return isRequesterYieldCohortMember(entry, wake.batchRunIds, wake.rearmGeneration);
+  }
+  const current = entry.requesterSettleWake;
+  return (
+    current.rearmGeneration === wake.rearmGeneration &&
+    Boolean(current.requesterYieldBatch) === Boolean(wake.requesterYieldBatch)
+  );
+}
+
+/** An admitted result partition has its own identity inside the retained cohort. */
+export function hasSameRequesterWakePartition(
+  entry: SubagentRunRecord | null | undefined,
+  wake: RequesterSettleWakeState,
+): entry is SubagentRunRecord {
+  return (
+    hasSameRequesterWakeCohort(entry, wake) &&
+    isDeepStrictEqual(entry.requesterSettleWake?.partitionRunIds, wake.partitionRunIds)
   );
 }

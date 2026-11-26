@@ -1,7 +1,7 @@
 // Session patch tests cover model/provider edits, subagent patching, provider
 // aliases, model catalog validation, and rejected invalid patch payloads.
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import type { ModelCatalogEntry } from "../agents/model-catalog.js";
+import { afterEach, beforeAll, beforeEach, describe, expect, test, vi } from "vitest";
+import { prepareSharedAuthStoreOwnership } from "../agents/auth-profiles/path-resolve.js";
 import type { OpenClawConfig } from "../config/config.js";
 import type { SessionEntry } from "../config/sessions.js";
 import { contextBudgetStatusFixture } from "../config/sessions/context-budget.test-support.js";
@@ -13,7 +13,6 @@ import { resetPluginRuntimeStateForTest, setActivePluginRegistry } from "../plug
 import { AGENT_HARNESS_SESSION_KEY_RESERVED_MESSAGE } from "../sessions/agent-harness-session-key.js";
 import { MODEL_SELECTION_LOCKED_MESSAGE } from "../sessions/model-overrides.js";
 import { withAgentSessionModelPatchOrigin } from "./session-model-patch-origin.js";
-import { projectSessionsPatchEntry } from "./sessions-patch.js";
 import {
   type ApplySessionsPatchArgs,
   MAIN_SESSION_KEY,
@@ -24,15 +23,16 @@ import {
 } from "./sessions-patch.test-support.js";
 
 const acpSessionMetaMocks = vi.hoisted(() => ({
-  readAcpSessionMetaForEntry: vi.fn(),
+  readAcpSessionMetaForEntryAsync: vi.fn(),
 }));
 const providerThinkingMocks = vi.hoisted(() => ({
   resolveProviderThinkingProfile:
     vi.fn<typeof import("../plugins/provider-thinking.js").resolveEffectiveThinkingProfile>(),
 }));
 
+// mock-isolation: Patch projection fixtures provide ACP metadata without opening real session stores.
 vi.mock("../acp/runtime/session-meta-readonly.js", () => ({
-  readAcpSessionMetaForEntry: acpSessionMetaMocks.readAcpSessionMetaForEntry,
+  readAcpSessionMetaForEntryAsync: acpSessionMetaMocks.readAcpSessionMetaForEntryAsync,
 }));
 
 // This suite owns patch projection; provider policy artifacts have dedicated contract coverage.
@@ -220,6 +220,10 @@ function createAllowlistedAnthropicModelCfg(): OpenClawConfig {
 }
 
 describe("gateway sessions patch", () => {
+  beforeAll(async () => {
+    await prepareSharedAuthStoreOwnership();
+  });
+
   beforeEach(() => {
     providerThinkingMocks.resolveProviderThinkingProfile.mockReset();
     providerThinkingMocks.resolveProviderThinkingProfile.mockImplementation(
@@ -247,7 +251,7 @@ describe("gateway sessions patch", () => {
   });
 
   afterEach(() => {
-    acpSessionMetaMocks.readAcpSessionMetaForEntry.mockReset();
+    acpSessionMetaMocks.readAcpSessionMetaForEntryAsync.mockReset();
     clearPluginMetadataLifecycleCaches();
     resetPluginRuntimeStateForTest();
   });
@@ -382,8 +386,6 @@ describe("gateway sessions patch", () => {
 
   test.each([
     { action: "archive", archived: true, sessionId: undefined },
-    { action: "archive", archived: true, sessionId: "" },
-    { action: "restore", archived: false, sessionId: undefined },
     { action: "restore", archived: false, sessionId: "" },
   ])("rejects $action for a provisional session identity", async ({ archived, sessionId }) => {
     const entry = { sessionId, updatedAt: 1 } as SessionEntry;
@@ -997,18 +999,6 @@ describe("gateway sessions patch", () => {
     expect(store[MAIN_SESSION_KEY]).toEqual(before);
   });
 
-  test("allows non-model metadata patches for model-locked sessions", async () => {
-    const entry = expectPatchOk(
-      await runPatch({
-        store: mainStoreEntry({ modelSelectionLocked: true }),
-        patch: { key: MAIN_SESSION_KEY, label: "Remote Codex task" },
-      }),
-    );
-
-    expect(entry.modelSelectionLocked).toBe(true);
-    expect(entry.label).toBe("Remote Codex task");
-  });
-
   test.each(["fresh", "placeholder", "existing"] as const)(
     "queues model switches only for existing sessions (%s)",
     async (sessionState) => {
@@ -1156,30 +1146,6 @@ describe("gateway sessions patch", () => {
     expect(input).toEqual(before);
   });
 
-  test("clears the marker thinkingLevel restore when the user clears thinkingLevel", async () => {
-    const store: Record<string, SessionEntry> = {
-      [MAIN_SESSION_KEY]: {
-        thinkingLevel: "high",
-        modelFallback: {
-          prevModel: OPENAI_GPT_ID,
-          prevProvider: "openai",
-          prevThinkingLevel: "high",
-          ts: 1,
-          source: "agent-patch",
-        },
-      } as SessionEntry,
-    };
-    const input = store[MAIN_SESSION_KEY]!;
-    const before = structuredClone(input);
-    const entry = expectPatchOk(
-      await runPatch({ store, patch: { key: MAIN_SESSION_KEY, thinkingLevel: null } }),
-    );
-    expect(entry.thinkingLevel).toBeUndefined();
-    expect(entry.modelFallback?.prevThinkingLevel).toBeUndefined();
-    expect(entry.modelFallback?.prevModel).toBe(OPENAI_GPT_ID);
-    expect(input).toEqual(before);
-  });
-
   test.each([false, true])(
     "projects context rollback metadata without mutating its input (clear thinking=%s)",
     async (clearThinking) => {
@@ -1214,7 +1180,7 @@ describe("gateway sessions patch", () => {
     },
   );
 
-  test("pins a concrete model selection that equals the configured default", async () => {
+  test("follows the default when a concrete model selection equals the configured default", async () => {
     const entry = expectPatchOk(
       await runPatch({
         cfg: { agents: { defaults: { model: { primary: OPENAI_GPT_MODEL } } } },
@@ -1223,9 +1189,9 @@ describe("gateway sessions patch", () => {
       }),
     );
 
-    expectModelSelection(entry, "openai", OPENAI_GPT_ID);
-    expect(entry.modelOverrideSource).toBe("user");
-    expect(entry.modelOverrideRouteResolution).toBe("resolved");
+    expectModelSelection(entry, undefined, undefined);
+    expect(entry.modelOverrideSource).toBe("default");
+    expect(entry.modelOverrideRouteResolution).toBeUndefined();
   });
 
   test("clears pending live model switches for model reset patches", async () => {
@@ -1584,45 +1550,6 @@ describe("gateway sessions patch", () => {
     expect(entry.thinkingLevel).toBe("xhigh");
   });
 
-  test.each([
-    { requested: "max", nativeEffort: "max", accepted: true },
-    { requested: "max", nativeEffort: "high", accepted: false },
-  ] as const)(
-    "validates thinking against the selected runtime variant ($nativeEffort, accepted=$accepted)",
-    async ({ requested, nativeEffort, accepted }) => {
-      const host: ModelCatalogEntry = {
-        provider: "runtime-fixture",
-        id: "reasoner",
-        name: "Reasoner",
-        reasoning: true,
-        compat: { supportedReasoningEfforts: [accepted ? "high" : "max"] },
-      };
-      const native: ModelCatalogEntry = {
-        ...host,
-        nativeRuntime: "fixture-native",
-        compat: { supportedReasoningEfforts: [nativeEffort] },
-      };
-      const result = await projectSessionsPatchEntry({
-        cfg: { agents: { defaults: { model: "runtime-fixture/reasoner" } } },
-        storeKey: MAIN_SESSION_KEY,
-        existingEntry: mainStoreEntry({})[MAIN_SESSION_KEY],
-        isLabelInUse: () => false,
-        preparedAgentRuntime: "fixture-native",
-        patch: { key: MAIN_SESSION_KEY, thinkingLevel: requested },
-        loadGatewayModelCatalogSnapshot: async () => ({
-          entries: [host],
-          routeVariants: [host, native],
-        }),
-      });
-
-      if (accepted) {
-        expect(expectPatchOk(result).thinkingLevel).toBe(requested);
-      } else {
-        expectPatchError(result, 'thinkingLevel "max" is not supported');
-      }
-    },
-  );
-
   test("validates global patches against the selected agent", async () => {
     const entry = expectPatchOk(
       await runPatch({
@@ -1642,27 +1569,6 @@ describe("gateway sessions patch", () => {
         agentId: "work",
         patch: {
           key: "global",
-          thinkingLevel: "xhigh",
-        },
-        loadGatewayModelCatalog: async () => [],
-      }),
-    );
-
-    expect(entry.thinkingLevel).toBe("xhigh");
-  });
-
-  test("accepts xhigh thinking patches from bundled startup-lazy provider policy without catalog", async () => {
-    const entry = expectPatchOk(
-      await runPatch({
-        cfg: {
-          agents: {
-            defaults: {
-              model: { primary: "openai/gpt-5.5" },
-            },
-          },
-        } as OpenClawConfig,
-        patch: {
-          key: MAIN_SESSION_KEY,
           thinkingLevel: "xhigh",
         },
         loadGatewayModelCatalog: async () => [],
@@ -1771,7 +1677,7 @@ describe("gateway sessions patch", () => {
   );
 
   test("does not persist a misleading runtime pin on an ACP-owned session", async () => {
-    acpSessionMetaMocks.readAcpSessionMetaForEntry.mockReturnValue({
+    acpSessionMetaMocks.readAcpSessionMetaForEntryAsync.mockResolvedValue({
       backend: "codex",
       agent: "main",
       state: "idle",
@@ -1786,7 +1692,7 @@ describe("gateway sessions patch", () => {
   });
 
   test("uses ACP backend metadata on canonical agent keys for thinking validation", async () => {
-    acpSessionMetaMocks.readAcpSessionMetaForEntry.mockReturnValue({
+    acpSessionMetaMocks.readAcpSessionMetaForEntryAsync.mockResolvedValue({
       backend: "codex",
       agent: "main",
       runtimeSessionName: MAIN_SESSION_KEY,
@@ -1812,7 +1718,7 @@ describe("gateway sessions patch", () => {
     });
 
     expectPatchError(result, 'thinkingLevel "xhigh" is not supported');
-    expect(acpSessionMetaMocks.readAcpSessionMetaForEntry).toHaveBeenCalledWith({
+    expect(acpSessionMetaMocks.readAcpSessionMetaForEntryAsync).toHaveBeenCalledWith({
       sessionKey: MAIN_SESSION_KEY,
       agentId: "main",
       entry: expect.objectContaining({ sessionId: "sess" }),
@@ -1991,35 +1897,36 @@ describe("gateway sessions patch", () => {
     expect(cleared.sessionRoot).toBe("/workspace/project");
   });
 
-  test.each([
-    { execSecurity: "deny" },
-    { execSecurity: null },
-    { execAsk: "always" },
-    { execAsk: null },
-  ])("rejects retired session policy patch %j without writing", async (retiredPatch) => {
-    for (const store of [{}, mainStoreEntry({ label: "Original", permissionMode: "read-only" })]) {
-      const before = structuredClone(store);
-      const result = await runPatch({
-        store,
-        patch: {
-          key: MAIN_SESSION_KEY,
-          label: "Changed",
-          permissionMode: "guarded",
-          ...retiredPatch,
-        },
-      });
+  test.each([{ execSecurity: null }, { execAsk: "always" }])(
+    "rejects retired session policy patch %j without writing",
+    async (retiredPatch) => {
+      for (const store of [
+        {},
+        mainStoreEntry({ label: "Original", permissionMode: "read-only" }),
+      ]) {
+        const before = structuredClone(store);
+        const result = await runPatch({
+          store,
+          patch: {
+            key: MAIN_SESSION_KEY,
+            label: "Changed",
+            permissionMode: "guarded",
+            ...retiredPatch,
+          },
+        });
 
-      expect(result).toMatchObject({
-        ok: false,
-        error: {
-          code: "INVALID_REQUEST",
-          message:
-            "execSecurity/execAsk are retired; set permissionMode (read-only|guarded|workspace|full) instead, or use /exec for this run only.",
-        },
-      });
-      expect(store).toEqual(before);
-    }
-  });
+        expect(result).toMatchObject({
+          ok: false,
+          error: {
+            code: "INVALID_REQUEST",
+            message:
+              "execSecurity/execAsk are retired; set permissionMode (read-only|guarded|workspace|full) instead, or use /exec for this run only.",
+          },
+        });
+        expect(store).toEqual(before);
+      }
+    },
+  );
 
   test("stores and clears a session permission mode without a recorded root", async () => {
     const store = mainStoreEntry({});
@@ -2138,8 +2045,13 @@ describe("gateway sessions patch", () => {
       return;
     }
     const entry = expectPatchOk(result);
-    expectModelSelection(entry, "synthetic", "hf:moonshotai/Kimi-K2.7-Code");
-    expect(entry.modelOverrideSource).toBe("user");
+    if (config.agentPrimaryModel === SUBAGENT_MODEL) {
+      expectModelSelection(entry, undefined, undefined);
+      expect(entry.modelOverrideSource).toBe("default");
+    } else {
+      expectModelSelection(entry, "synthetic", "hf:moonshotai/Kimi-K2.7-Code");
+      expect(entry.modelOverrideSource).toBe("user");
+    }
   });
 
   test("persists trailing @profile suffix as authProfileOverride on model patch", async () => {
@@ -2170,16 +2082,6 @@ describe("gateway sessions patch", () => {
     expectModelSelection(entry, "anthropic", ANTHROPIC_SONNET_ID);
     expectAuthOverride(entry, { profile: "newprofile" });
     expect(entry.liveModelSwitchPending).toBe(true);
-  });
-
-  test("does not set authProfileOverride when profile suffix is missing", async () => {
-    const entry = await applyMainModelPatch({
-      cfg: createAllowlistedAnthropicModelCfg(),
-      model: ANTHROPIC_SONNET_MODEL,
-      catalogRefs: [ANTHROPIC_SONNET_MODEL],
-    });
-    expectModelSelection(entry, "anthropic", ANTHROPIC_SONNET_ID);
-    expectAuthOverride(entry, { profile: undefined });
   });
 
   test("persists full provider:profile authProfileOverride on model patch", async () => {

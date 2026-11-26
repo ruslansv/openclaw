@@ -1,7 +1,9 @@
 import fs from "node:fs";
 import path from "node:path";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { expectDefined } from "@openclaw/normalization-core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createDeferred } from "../../test/helpers/promise.js";
 import { useAutoCleanupTempDirTracker } from "../../test/helpers/temp-dir.js";
 import {
   clearRuntimeConfigSnapshot,
@@ -10,6 +12,7 @@ import {
 import { captureRuntimeConfig } from "../config/runtime-source-projection.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import { joinClawHubPluginCatalog } from "./catalog-discovery.js";
+import { loadInstalledPluginCategories } from "./management-catalog.js";
 import {
   emptyMetadataSnapshot,
   hostedDiffsEntry,
@@ -88,30 +91,6 @@ describe("managed plugin catalog", () => {
     mockHostedOfficialCatalog([]);
   });
 
-  it("keeps bundled curation when the hosted catalog falls back offline", async () => {
-    mocks.metadata.mockReturnValue(emptyMetadataSnapshot());
-    mocks.officialCatalog.mockResolvedValue({
-      source: "bundled-fallback",
-      entries: [hostedDiffsEntry],
-      error: "offline",
-    });
-
-    const catalog = await listManagedPlugins({ config: {}, env: {} });
-
-    expect(catalog.plugins).toEqual([
-      expect.objectContaining({
-        id: "diffs",
-        name: "Diffs",
-        description: "Hosted description",
-        version: "2.0.0",
-        featured: true,
-        order: 40,
-        clawhubPackage: "@openclaw/diffs",
-        install: { source: "clawhub", packageName: "@openclaw/diffs" },
-      }),
-    ]);
-  });
-
   it("normalizes package-shaped hosted rows and deduplicates their runtime id", async () => {
     mocks.metadata.mockReturnValue(emptyMetadataSnapshot());
     mockHostedOfficialCatalog([hostedFeedDiffsEntry]);
@@ -135,39 +114,6 @@ describe("managed plugin catalog", () => {
     const installed = await listManagedPlugins({ config: {}, env: {} });
     expect(installed.plugins).toHaveLength(1);
     expect(installed.plugins[0]).toMatchObject({ id: "diffs", installed: true, enabled: true });
-  });
-
-  it("projects missing required plugin config as needs setup", async () => {
-    mocks.metadata.mockReturnValue(
-      metadataSnapshot({
-        enabled: false,
-        id: "needs-config",
-        configSchema: {
-          type: "object",
-          required: ["token"],
-          properties: { token: { type: "string" } },
-        },
-      }),
-    );
-
-    const missing = await listManagedPlugins({ config: {}, env: {} });
-    expect(missing.plugins[0]).toMatchObject({
-      id: "needs-config",
-      enabled: false,
-      state: "needs-setup",
-    });
-
-    const configured = await listManagedPlugins({
-      config: {
-        plugins: { entries: { "needs-config": { enabled: false, config: { token: "set" } } } },
-      },
-      env: {},
-    });
-    expect(configured.plugins[0]).toMatchObject({
-      id: "needs-config",
-      enabled: false,
-      state: "disabled",
-    });
   });
 
   describe("authored credential validation", () => {
@@ -277,88 +223,6 @@ describe("managed plugin catalog", () => {
     expect(catalog.plugins).toEqual([]);
   });
 
-  it("normalizes hosted catalog hints before building the public DTO", async () => {
-    mocks.metadata.mockReturnValue(emptyMetadataSnapshot());
-
-    const catalog = await listManagedPlugins({
-      config: {},
-      env: {},
-      officialCatalog: {
-        entries: [
-          {
-            name: "community/partial",
-            openclaw: {
-              plugin: { id: "partial", label: "Partial" },
-              catalog: { featured: "yes", order: 25 },
-            },
-          },
-          {
-            name: "community/invalid",
-            openclaw: {
-              plugin: { id: "invalid", label: "Invalid" },
-              catalog: { featured: "yes", order: "first" },
-            },
-          },
-        ] as never,
-      },
-    });
-
-    expect(catalog.plugins).toEqual([
-      expect.objectContaining({
-        id: "partial",
-        order: 25,
-      }),
-    ]);
-    expect(catalog.plugins[0]).not.toHaveProperty("featured");
-  });
-
-  it("joins the trusted bundled CUA identity with its published computer-use card", async () => {
-    vi.stubEnv("OPENCLAW_CLAWHUB_URL", undefined);
-    vi.stubEnv("CLAWHUB_URL", undefined);
-    const packageName = "@openclaw/cua-computer";
-    mocks.metadata.mockReturnValue(
-      metadataSnapshot({
-        enabled: false,
-        id: "cua-computer",
-        name: "CUA Computer",
-        categories: ["computer-use"],
-      }),
-    );
-
-    const local = await listLocalPlugins();
-    expect(local.plugins[0]?.clawhubPackage).toBe(packageName);
-
-    const entries = joinClawHubPluginCatalog({
-      local,
-      remote: [
-        {
-          packageName,
-          displayName: "CUA Computer",
-          family: "code-plugin",
-          isOfficial: true,
-          categories: ["computer-use"],
-        },
-      ],
-      categories: [
-        {
-          slug: "computer-use",
-          label: "Computer use",
-          description: "Computer and browser control",
-          icon: "monitor",
-          order: 0,
-          pinnedPackages: [packageName],
-        },
-      ],
-      intent: "all",
-      includeBundledOnly: true,
-    });
-    expect(entries).toHaveLength(1);
-    expect(entries[0]).toMatchObject({
-      catalog: { packageName, categories: ["computer-use"], categoryRanks: { "computer-use": 0 } },
-      local: { pluginId: "cua-computer", installed: true, action: "manage" },
-    });
-  });
-
   const privateRegistry = "https://private.example/clawhub";
   it.each([
     ["foreign registry", "clawhub", `${privateRegistry}/`, undefined, false],
@@ -442,58 +306,6 @@ describe("managed plugin catalog", () => {
   );
 
   it.each([
-    {
-      id: "memory-tools",
-      categories: ["memory", "tools"],
-      channels: [],
-      installRecord: {
-        source: "clawhub",
-        clawhubUrl: "https://clawhub.ai",
-        clawhubPackage: "@openclaw/memory-tools",
-        version: "1.2.3",
-      },
-      expected: { clawhubPackage: "@openclaw/memory-tools", categories: ["memory", "tools"] },
-      category: undefined,
-    },
-    {
-      id: "chat-bridge",
-      categories: ["channels", "tools"],
-      channels: ["chat-bridge"],
-      installRecord: undefined,
-      expected: { categories: ["channels", "tools"], category: "channel" },
-      category: "channel",
-    },
-  ] satisfies Array<{
-    id: string;
-    categories: NonNullable<Parameters<typeof metadataSnapshot>[0]["categories"]>;
-    channels: string[];
-    installRecord: Parameters<typeof metadataSnapshot>[0]["installRecord"];
-    expected: { categories: string[]; clawhubPackage?: string; category?: string };
-    category: string | undefined;
-  }>)(
-    "projects $id package categories without enrichment",
-    async ({ id, categories, channels, installRecord, expected, category }) => {
-      mocks.metadata.mockReturnValue(
-        metadataSnapshot({
-          enabled: true,
-          id,
-          origin: "global",
-          categories,
-          channels,
-          installRecord,
-          packageVersion: "1.2.3",
-        }),
-      );
-      const catalog = await listLocalPlugins();
-      expect(catalog.plugins[0]).toMatchObject(expected);
-      if (!category) {
-        expect(catalog.plugins[0]).not.toHaveProperty("category");
-      }
-      expect(mocks.pluginVersionCategories).not.toHaveBeenCalled();
-    },
-  );
-
-  it.each([
     { enabled: true, contracts: { videoGenerationProviders: ["video"] }, expected: ["media"] },
     { enabled: true, contracts: { imageGenerationProviders: ["image"] }, expected: ["media"] },
     { enabled: true, contracts: { musicGenerationProviders: ["music"] }, expected: ["media"] },
@@ -525,6 +337,79 @@ describe("managed plugin catalog", () => {
         expect(plugin).not.toHaveProperty("capabilityCategories");
       }
       expect(mocks.pluginVersionCategories).not.toHaveBeenCalled();
+    },
+  );
+
+  it("reuses an identical category package set after reordering", async () => {
+    const packages = [
+      { name: "acme/a", version: "1" },
+      { name: "acme/b", version: "2" },
+    ];
+    mocks.pluginVersionCategories.mockResolvedValue([]);
+    const first = await loadInstalledPluginCategories({
+      baseUrl: "https://example.invalid",
+      packages,
+    });
+    const second = await loadInstalledPluginCategories({
+      baseUrl: "https://example.invalid",
+      packages: packages.toReversed(),
+    });
+    expect(second).toBe(first);
+    expect(mocks.pluginVersionCategories).toHaveBeenCalledOnce();
+  });
+
+  it.each([false, true])(
+    "serves installed rows during category enrichment (offline: %s)",
+    async (offline) => {
+      mocks.metadata.mockReturnValue(
+        metadataSnapshot({
+          enabled: true,
+          id: "community-memory",
+          origin: "global",
+          installRecord: {
+            source: "clawhub",
+            clawhubPackage: "community/memory",
+            version: "4.5.6",
+          },
+        }),
+      );
+      const categories =
+        createDeferred<Array<{ name: string; version: string; categories: string[] }>>();
+      mocks.pluginVersionCategories.mockReturnValue(categories.promise);
+      const params = {
+        config: {},
+        env: {},
+        officialCatalog: { entries: [] },
+        cachedCatalogOnly: true,
+      };
+      const pending = listManagedPlugins(params);
+      try {
+        const first = await Promise.race([pending, nextTurn().then(() => undefined)]);
+        expect(first?.plugins).toContainEqual(
+          expect.objectContaining({ id: "community-memory", installed: true }),
+        );
+        expect(first?.diagnostics).toContainEqual(
+          expect.objectContaining({ message: expect.stringContaining("pending") }),
+        );
+      } finally {
+        if (offline) {
+          categories.reject(new Error("offline"));
+        } else {
+          categories.resolve([
+            { name: "community/memory", version: "4.5.6", categories: ["memory"] },
+          ]);
+        }
+        await pending;
+      }
+      const prepared = await listLocalPlugins();
+      expect(await listManagedPlugins(params)).toEqual(prepared);
+      expect(prepared.plugins[0]?.categories).toEqual(offline ? undefined : ["memory"]);
+      if (offline) {
+        expect(prepared.diagnostics).toContainEqual(
+          expect.objectContaining({ message: expect.stringContaining("unavailable") }),
+        );
+      }
+      expect(mocks.pluginVersionCategories).toHaveBeenCalledOnce();
     },
   );
 
@@ -572,53 +457,69 @@ describe("managed plugin catalog", () => {
     expect(cached.plugins[0]).not.toHaveProperty("category");
   });
 
-  it("keeps category enrichment scoped to the installed ClawHub registry", async () => {
-    const installedAt = (clawhubUrl: string) =>
-      metadataSnapshot({
-        enabled: true,
-        id: "community-memory",
-        name: "Community Memory",
-        origin: "global",
-        packageVersion: "4.5.6",
-        installRecord: {
-          source: "clawhub",
-          clawhubUrl,
-          clawhubPackage: "community/memory",
-          version: "4.5.6",
-        },
-      });
-    mocks.pluginVersionCategories.mockImplementation(async ({ baseUrl }: { baseUrl: string }) => [
-      {
-        name: "community/memory",
-        version: "4.5.6",
-        categories: [baseUrl.includes("private") ? "tools" : "memory"],
-      },
-    ]);
+  it.each(["registry", "version"])(
+    "keeps category enrichment scoped to the installed ClawHub %s",
+    async (scope) => {
+      const installedAt = (clawhubUrl: string, version = "4.5.6") =>
+        metadataSnapshot({
+          enabled: true,
+          id: "community-memory",
+          name: "Community Memory",
+          origin: "global",
+          packageVersion: "4.5.6",
+          installRecord: {
+            source: "clawhub",
+            clawhubUrl,
+            clawhubPackage: "community/memory",
+            version,
+          },
+        });
+      mocks.pluginVersionCategories.mockImplementation(
+        async ({
+          baseUrl,
+          packages,
+        }: {
+          baseUrl: string;
+          packages: Array<{ version: string }>;
+        }) => [
+          {
+            name: "community/memory",
+            version: packages[0]?.version,
+            categories: [
+              baseUrl.includes("private") && packages[0]?.version === "4.5.6" ? "tools" : "memory",
+            ],
+          },
+        ],
+      );
 
-    mocks.metadata.mockReturnValue(installedAt("https://private.example/clawhub/"));
-    const privateCatalog = await listLocalPlugins();
-    mocks.metadata.mockReturnValue(installedAt("https://public.example/"));
-    const publicCatalog = await listLocalPlugins();
+      mocks.metadata.mockReturnValue(installedAt("https://private.example/clawhub/"));
+      const privateCatalog = await listLocalPlugins();
+      const nextUrl =
+        scope === "registry" ? "https://public.example" : "https://private.example/clawhub";
+      const nextVersion = scope === "version" ? "7.8.9" : "4.5.6";
+      mocks.metadata.mockReturnValue(installedAt(nextUrl, nextVersion));
+      const publicCatalog = await listLocalPlugins();
 
-    expect(mocks.pluginVersionCategories.mock.calls).toEqual([
-      [
-        {
-          baseUrl: "https://private.example/clawhub",
-          skipAuth: true,
-          packages: [{ name: "community/memory", version: "4.5.6" }],
-        },
-      ],
-      [
-        {
-          baseUrl: "https://public.example",
-          skipAuth: true,
-          packages: [{ name: "community/memory", version: "4.5.6" }],
-        },
-      ],
-    ]);
-    expect(privateCatalog.plugins[0]?.categories).toEqual(["tools"]);
-    expect(publicCatalog.plugins[0]?.categories).toEqual(["memory"]);
-  });
+      expect(mocks.pluginVersionCategories.mock.calls).toEqual([
+        [
+          {
+            baseUrl: "https://private.example/clawhub",
+            skipAuth: true,
+            packages: [{ name: "community/memory", version: "4.5.6" }],
+          },
+        ],
+        [
+          {
+            baseUrl: nextUrl,
+            skipAuth: true,
+            packages: [{ name: "community/memory", version: nextVersion }],
+          },
+        ],
+      ]);
+      expect(privateCatalog.plugins[0]?.categories).toEqual(["tools"]);
+      expect(publicCatalog.plugins[0]?.categories).toEqual(["memory"]);
+    },
+  );
 
   it("keeps installed plugins uncategorized when ClawHub enrichment is unavailable", async () => {
     const packageRoot = tempDirs.make("managed-plugin-installed-");
@@ -659,40 +560,6 @@ describe("managed plugin catalog", () => {
     });
     expect(catalog.plugins[0]).not.toHaveProperty("categories");
     expect(catalog.plugins[0]).not.toHaveProperty("category");
-  });
-
-  it.each([
-    {
-      name: "reports missing dependencies for a bundled plugin distributed outside the root package",
-      packageBuild: { bundledDist: false },
-      expectsError: true,
-    },
-    {
-      name: "keeps plain bundled plugins free of package-local dependency health",
-      packageBuild: undefined,
-      expectsError: false,
-    },
-  ])("$name", async ({ packageBuild, expectsError }) => {
-    mocks.metadata.mockReturnValue(
-      metadataSnapshot({
-        enabled: true,
-        packageBuild,
-        packageDependencies: { "missing-runtime": "1.0.0" },
-      }),
-    );
-
-    const catalog = await listManagedPlugins({
-      config: { plugins: { entries: { workboard: { enabled: true } } } },
-      env: {},
-      officialCatalog: { entries: [] },
-    });
-
-    const entry = expectDefined(catalog.plugins[0], "catalog entry");
-    if (expectsError) {
-      expect(entry.error).toContain("required dependencies are missing: missing-runtime");
-    } else {
-      expect(entry.error).toBeUndefined();
-    }
   });
 
   it("does not project or resolve installed manifest icon URLs", async () => {

@@ -422,7 +422,7 @@ describe("provider local service", () => {
     await expect(
       ensureModelProviderLocalService(model, { Authorization: `Bearer ${unknown}` }),
     ).rejects.toThrow(
-      `Secret sentinel ${unknown} is not registered in this process; refusing to probe local model provider health`,
+      `Secret sentinel ${unknown} is not registered in this process; refusing to check local model provider health`,
     );
   });
 
@@ -804,10 +804,10 @@ describe("provider local service", () => {
       `import { ensureProviderLocalService } from ${JSON.stringify(moduleUrl.href)};`,
       `if (!process.send) throw new Error("missing one-shot host IPC");`,
       `process.on("disconnect", () => {});`,
-      `const realNow = Date.now.bind(Date);`,
+      `const realNow = performance.now.bind(performance);`,
       `const realSetTimeout = globalThis.setTimeout.bind(globalThis);`,
       `let clockOffsetMs = 0;`,
-      `Date.now = () => realNow() + clockOffsetMs;`,
+      `performance.now = () => realNow() + clockOffsetMs;`,
       `globalThis.setTimeout = (callback, delay, ...args) => {`,
       `  if (clockOffsetMs === 0 && fs.existsSync(${JSON.stringify(servicePidPath)})) {`,
       `    return realSetTimeout(() => {`,

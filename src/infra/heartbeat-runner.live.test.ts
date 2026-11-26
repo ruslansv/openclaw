@@ -1,11 +1,11 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { asOptionalRecord } from "@openclaw/normalization-core/record-coerce";
 import { describe, expect, it, vi } from "vitest";
 import { assertGatewayAgentsAdmitted } from "../../test/helpers/gateway-agent-admission.js";
 import { createOpenClawTestInstance } from "../../test/helpers/openclaw-test-instance.js";
-import { isLiveTestEnabled } from "../agents/live-test-helpers.js";
+import { isLiveTestEnabled, useLiveTestRuntimeConfig } from "../agents/live-test-helpers.js";
 import { mergeWorkspaceSetupState } from "../agents/workspace-state-store.js";
 import { ensureAgentWorkspace } from "../agents/workspace.js";
 import type { OpenClawConfig } from "../config/config.js";
@@ -15,7 +15,7 @@ import {
   ensurePairedTestGatewayClientIdentity,
 } from "../gateway/gateway-cli-backend.live-helpers.js";
 import { readSessionMessagesAsync } from "../gateway/session-transcript-readers.js";
-import { loadGatewaySessionEntryReadOnly } from "../gateway/session-utils.js";
+import { loadGatewaySessionEntryReadOnlyInWorker } from "../gateway/session-utils-store-worker.js";
 import { listKnownProviderAuthEnvVarNamesCore } from "../secrets/provider-env-vars.js";
 
 const enabled = isLiveTestEnabled() && process.env.OPENCLAW_LIVE_SESSION_EVENT_WAKE === "1";
@@ -23,8 +23,13 @@ const describeLive = enabled ? describe : describe.skip;
 const TURN_TIMEOUT_MS = 180_000;
 const MODEL = "openai/gpt-5.6-luna";
 
-async function readMessages(sessionKey: string): Promise<unknown[]> {
-  const { storePath, entry } = loadGatewaySessionEntryReadOnly(sessionKey);
+async function readMessages(config: OpenClawConfig, sessionKey: string): Promise<unknown[]> {
+  const { storePath, entry } = await loadGatewaySessionEntryReadOnlyInWorker({
+    cfg: config,
+    key: sessionKey,
+    // The child Gateway's writes cannot invalidate this process's retained exact-row facts.
+    exactRead: false,
+  });
   if (!entry?.sessionId) {
     return [];
   }
@@ -38,18 +43,87 @@ function messagesWithRole(messages: unknown[], role: string): string {
   return JSON.stringify(messages.filter((message) => asOptionalRecord(message)?.role === role));
 }
 
+// Code Mode carries nested exec receipts in its value or JSON text output.
+// Project only lifecycle scalars, never the command, output, or error message.
+function summarizeToolResult(value: unknown, depth = 0): unknown {
+  if (depth > 5) {
+    return undefined;
+  }
+  if (typeof value === "string") {
+    try {
+      return summarizeToolResult(JSON.parse(value), depth + 1);
+    } catch {
+      return undefined;
+    }
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => summarizeToolResult(item, depth + 1));
+  }
+  const result = asOptionalRecord(value);
+  if (!result) {
+    return undefined;
+  }
+  return {
+    status: typeof result.status === "string" ? result.status : undefined,
+    exitCode: typeof result.exitCode === "number" ? result.exitCode : undefined,
+    durationMs: typeof result.durationMs === "number" ? result.durationMs : undefined,
+    value: summarizeToolResult(result.value, depth + 1),
+    output: summarizeToolResult(result.output, depth + 1),
+    text: summarizeToolResult(result.text, depth + 1),
+  };
+}
+
+// Keep failure evidence structural: never emit prompts, reasoning, or tool output.
+function summarizeMessages(messages: unknown[]) {
+  return messages.map((value) => {
+    const message = asOptionalRecord(value);
+    const content = Array.isArray(message?.content) ? message.content : [];
+    const usage = asOptionalRecord(message?.usage);
+    return {
+      role: message?.role,
+      timestamp: message?.timestamp,
+      stopReason: message?.stopReason,
+      contentTypes: content.map((block) => asOptionalRecord(block)?.type),
+      usage: usage
+        ? Object.fromEntries(
+            Object.entries(usage).filter(([, amount]) => typeof amount === "number"),
+          )
+        : undefined,
+      isError: message?.isError,
+      toolResult:
+        message?.role === "toolResult"
+          ? summarizeToolResult(message.details ?? message.content)
+          : undefined,
+    };
+  });
+}
+
 async function sendChatTurn(client: GatewayClient, sessionKey: string, message: string) {
+  const submittedAt = Date.now();
   const started = await client.request<{ runId: string }>("chat.send", {
     sessionKey,
     idempotencyKey: randomUUID(),
     timeoutMs: 170_000,
     message,
   });
-  return client.request<{ status: string }>(
+  const waitStartedAt = Date.now();
+  const result = await client.request<{ status: string; startedAt?: number; endedAt?: number }>(
     "agent.wait",
     { runId: started.runId, timeoutMs: TURN_TIMEOUT_MS },
     { timeoutMs: TURN_TIMEOUT_MS + 5_000 },
   );
+  console.info(
+    "[session-event-wake] agent.wait",
+    JSON.stringify({
+      submittedAt,
+      waitStartedAt,
+      settledAt: Date.now(),
+      status: result.status,
+      startedAt: result.startedAt,
+      endedAt: result.endedAt,
+    }),
+  );
+  return result;
 }
 
 async function writeGateFixture(workspace: string, name: string, output: string, exitCode: number) {
@@ -108,10 +182,10 @@ describeLive("session event wake through a live Gateway", () => {
       const sessionKey = `agent:main:dashboard:${randomUUID()}`;
       const siblingSessionKey = `agent:main:dashboard:${randomUUID()}`;
       const mainSessionKey = "agent:main:main";
-      const nonce = randomUUID();
+      const nonce = randomBytes(8).toString("hex").toUpperCase();
       const startedReply = `STARTED-${nonce}`;
       const completionReply = `${exitCode === 0 ? "COMPLETION" : "WATCHER-FAILED"}-${nonce}`;
-      const followupReply = busySibling ? `${completionReply} | code ${exitCode}` : "NO_REPLY";
+      const followupReply = busySibling ? `${completionReply} | code ${exitCode}` : completionReply;
       const siblingReply = `SIBLING-FINISHED-${nonce}`;
       const monitorReply = `MAIN-MONITOR-${nonce}`;
       const workspace = instance.state.workspaceDir;
@@ -124,7 +198,7 @@ describeLive("session event wake through a live Gateway", () => {
         await mergeWorkspaceSetupState(workspace, { setupCompletedAt: new Date().toISOString() });
         await fs.writeFile(
           path.join(workspace, "AGENTS.md"),
-          "Follow exact reply instructions. This workspace contains only synthetic live-test data.\n",
+          "Follow exact reply instructions. Reply markers are opaque identifiers: copy every character verbatim without shortening or changing case. This workspace contains only synthetic live-test data.\n",
         );
         // The external gate establishes foreground-final-before-process-exit ordering.
         await writeGateFixture(workspace, "completion", completionReply, exitCode);
@@ -163,7 +237,7 @@ describeLive("session event wake through a live Gateway", () => {
               heartbeat: {
                 every: "24h",
                 target: busySibling ? "last" : "none",
-                prompt: `Call heartbeat_respond with outcome progress, notify false, summary ${monitorReply}. Do no other work.`,
+                prompt: `Reply exactly ${monitorReply}. Do no other work.`,
               },
             },
           },
@@ -173,6 +247,7 @@ describeLive("session event wake through a live Gateway", () => {
           },
         };
         await instance.state.writeConfig(config);
+        using _ = useLiveTestRuntimeConfig(config);
         const deviceIdentity = await ensurePairedTestGatewayClientIdentity({
           displayName: "live-session-event-wake",
         });
@@ -196,23 +271,38 @@ describeLive("session event wake through a live Gateway", () => {
           [
             "Start the existing completion-gate.cjs fixture using the shell exec tool, command node completion-gate.cjs, with background true and timeoutSeconds 180.",
             "Use Code Mode to invoke the shell exec tool. Do not read, modify, or run any other file. Do not poll or wait for the process.",
-            `Once exec returns its running session, reply exactly ${startedReply} and end this turn.`,
+            `Once exec returns its running session, copy the entire following marker verbatim as your only reply, preserving every character and case, then end this turn:\n${startedReply}`,
             busySibling
-              ? "When its later completion arrives, reply exactly with the output marker followed by ' | code ' and its reported numeric exit code. Do not call any tools for that completion."
-              : "Handle its later completion silently with NO_REPLY; this fixture disables notification delivery.",
+              ? "When its later completion arrives, copy the entire output marker verbatim, preserving every character and its case. Append ' | code ' and the reported numeric exit code. Return only that single line; do not shorten the marker, add explanations, or call any tools for that completion."
+              : "When its later completion arrives, copy the entire output marker verbatim as your only reply, preserving every character and case. Do not call any tools for that completion.",
           ].join("\n"),
         );
         expect(response.status).toBe("ok");
-        expect(loadGatewaySessionEntryReadOnly(sessionKey).entry).toMatchObject({
+        expect(
+          (
+            await loadGatewaySessionEntryReadOnlyInWorker({
+              cfg: config,
+              key: sessionKey,
+            })
+          ).entry,
+        ).toMatchObject({
           createdVia: "operator",
           delivery: { kind: "internal" },
         });
         expect(await fs.readFile(path.join(workspace, "completion-started"), "utf8")).toBe(
           "started",
         );
-        const foregroundMessages = await readMessages(sessionKey);
-        expect(messagesWithRole(foregroundMessages, "assistant")).toContain(startedReply);
-        expect(messagesWithRole(foregroundMessages, "assistant")).not.toContain(completionReply);
+        const foregroundMessages = await readMessages(config, sessionKey);
+        const foregroundSummary = JSON.stringify(summarizeMessages(foregroundMessages));
+        // Assert booleans so Vitest cannot dump reasoning/tool payloads on failure.
+        expect(
+          messagesWithRole(foregroundMessages, "assistant").includes(startedReply),
+          foregroundSummary,
+        ).toBe(true);
+        expect(
+          messagesWithRole(foregroundMessages, "assistant").includes(completionReply),
+          foregroundSummary,
+        ).toBe(false);
         await expect(fs.access(path.join(workspace, "completion-completed"))).rejects.toThrow();
 
         if (busySibling) {
@@ -253,49 +343,56 @@ describeLive("session event wake through a live Gateway", () => {
         await vi.waitFor(
           async () => {
             expect(instance.logs()).not.toContain("Async work scope is closed");
-            const continued = (await readMessages(sessionKey)).slice(foregroundMessages.length);
-            expect(continued).toEqual(
-              expect.arrayContaining([
-                expect.objectContaining({
-                  role: "assistant",
-                  provider: "openai",
-                  stopReason: "stop",
-                  content: expect.arrayContaining([
-                    expect.objectContaining({ type: "text", text: followupReply }),
-                  ]),
-                }),
-              ]),
+            // Internal sessions require a result; a persisted reply alone can
+            // precede finalization or recovery and is not a settled snapshot.
+            const described = await client!.request<{ session: { hasActiveRun: boolean } }>(
+              "sessions.describe",
+              { key: sessionKey },
             );
+            expect(described.session.hasActiveRun).toBe(false);
+            const continued = (await readMessages(config, sessionKey)).slice(
+              foregroundMessages.length,
+            );
+            expect(continued.at(-1)).toMatchObject({
+              role: "assistant",
+              provider: "openai",
+              stopReason: "stop",
+              content: expect.arrayContaining([
+                expect.objectContaining({ type: "text", text: followupReply }),
+              ]),
+            });
           },
           { timeout: TURN_TIMEOUT_MS, interval: 1_000 },
         );
-        const completedMessages = await readMessages(sessionKey);
+        const completedMessages = await readMessages(config, sessionKey);
         const completionUsers = messagesWithRole(
           completedMessages.slice(foregroundMessages.length),
           "user",
         );
-        expect(completionUsers).toContain("[OpenClaw exec completion]");
+        expect(completionUsers).toMatch(
+          new RegExp(`Exec completed \\([^)]*, code ${exitCode}\\) :: ${completionReply}`),
+        );
         expect(completionUsers).not.toContain("[OpenClaw heartbeat poll]");
         expect(await fs.readFile(path.join(workspace, "completion-completed"), "utf8")).toBe(
           "completed",
         );
-        expect(await readMessages(mainSessionKey)).toEqual([]);
+        expect(await readMessages(config, mainSessionKey)).toEqual([]);
 
         if (siblingRun) {
           expect(siblingSettled).toBe(false);
           await expect(fs.access(path.join(workspace, "sibling-completed"))).rejects.toThrow();
-          expect(messagesWithRole(await readMessages(siblingSessionKey), "user")).not.toContain(
-            completionReply,
-          );
+          expect(
+            messagesWithRole(await readMessages(config, siblingSessionKey), "user"),
+          ).not.toContain(completionReply);
           await fs.writeFile(siblingGatePath, "release");
           const siblingResponse = await siblingRun;
           expect(siblingResponse.status).toBe("ok");
-          expect(messagesWithRole(await readMessages(siblingSessionKey), "assistant")).toContain(
-            siblingReply,
-          );
+          expect(
+            messagesWithRole(await readMessages(config, siblingSessionKey), "assistant"),
+          ).toContain(siblingReply);
         }
 
-        // The silent-success case also exercises scheduled monitoring; target:last
+        // The success case also exercises scheduled monitoring; target:last
         // on the failure case's untouched main session has no delivery route.
         if (!busySibling) {
           const jobs = await client.request<{
@@ -318,14 +415,14 @@ describeLive("session event wake through a live Gateway", () => {
           expect(forced.ok).toBe(true);
           await vi.waitFor(
             async () => {
-              const mainMessages = await readMessages(mainSessionKey);
+              const mainMessages = await readMessages(config, mainSessionKey);
               expect(messagesWithRole(mainMessages, "user")).toContain("[OpenClaw heartbeat poll]");
               expect(messagesWithRole(mainMessages, "assistant")).toContain(monitorReply);
             },
             { timeout: TURN_TIMEOUT_MS, interval: 1_000 },
           );
         }
-        expect(await readMessages(sessionKey)).toEqual(completedMessages);
+        expect(await readMessages(config, sessionKey)).toEqual(completedMessages);
         expect(instance.logs()).not.toContain("Async work scope is closed");
       } finally {
         try {

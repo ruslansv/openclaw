@@ -1,5 +1,16 @@
 import { isRecord } from "@openclaw/normalization-core/record-coerce";
-import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from "vitest";
+import { Value } from "typebox/value";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+  type Mock,
+  type MockInstance,
+} from "vitest";
+import { awaitGateBeforeSettlement } from "../../../test/helpers/promise.js";
 import { createReplyTurnParticipants } from "../../auto-reply/reply/reply-run-registry.tool-authority.js";
 import { setRuntimeConfigSnapshot } from "../../config/config.js";
 import { replaceSessionEntry } from "../../config/sessions/session-accessor.js";
@@ -15,6 +26,8 @@ import {
   createContext,
   createOperatorClient,
 } from "../../gateway/server-plugin-in-process-dispatch.test-support.js";
+import { createDiagnosticToolExecutionLiveness } from "../../infra/diagnostic-tool-execution-liveness.js";
+import { drainSystemEvents, peekSystemEvents } from "../../infra/system-events.js";
 import { setActivePluginRegistry } from "../../plugins/runtime.js";
 import {
   getPluginRuntimeGatewayRequestScope,
@@ -43,6 +56,7 @@ import * as inProcessGateway from "./in-process-gateway.js";
 import type { AgentToolGatewayRequestCaller } from "./in-process-gateway.js";
 import * as sessionsSendFollowup from "./sessions-send-followup-custody.js";
 import { runSessionsSendA2AFlow } from "./sessions-send-tool.a2a.js";
+import * as sessionsSendDelivery from "./sessions-send-tool.delivery.js";
 import { createSessionsSendTool } from "./sessions-send-tool.js";
 
 vi.mock("./sessions-send-tool.a2a.js", () => ({
@@ -102,6 +116,257 @@ describe("sessions_send dispatch admission", () => {
     await state.cleanup();
   });
 
+  it.each(["admission", "reply", "materialization"] as const)(
+    "bounds a stalled %s",
+    async (phase) => {
+      vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+      const liveness = createDiagnosticToolExecutionLiveness();
+      const admitting = createDeferredCore();
+      const admit = createDeferredCore();
+      const attempted = createDeferredCore();
+      const waiting = createDeferredCore();
+      const reply = createDeferredCore();
+      let started = false;
+      let result: unknown;
+      const callGateway: Mock = vi.fn(
+        async (request: Parameters<AgentToolGatewayRequestCaller>[0]) => {
+          switch (request.method) {
+            case "sessions.resolve":
+              return { key: targetSessionKey, agentId: "main" };
+            case "sessions.list":
+              return { sessions: [{ key: targetSessionKey, agentId: "main", kind: "direct" }] };
+            case "agent":
+              admitting.resolve();
+              await admit.promise;
+              try {
+                request.assertDispatchCurrent?.();
+                request.sessionMutationCommitGuard?.();
+                started = true;
+              } finally {
+                attempted.resolve();
+              }
+              return { runId, status: "accepted" };
+            case "agent.wait":
+              if (phase === "materialization") {
+                return {
+                  status: "ok",
+                  terminalReply: { disposition: "visible", text: "Task complete…" },
+                };
+              }
+              waiting.resolve();
+              await reply.promise;
+              return { status: "ok", terminalReply: { disposition: "empty" } };
+            case "chat.history":
+              waiting.resolve();
+              await reply.promise;
+              return { messages: [] };
+            default:
+              throw new Error("Unexpected Gateway method: " + request.method);
+          }
+        },
+      );
+      const timeoutSeconds = phase === "admission" ? 30 : 1;
+      const deadline = Date.now() + 30_000 + timeoutSeconds * 1000;
+      const tool = createSessionsSendTool({
+        agentSessionKey: requesterSessionKey,
+        config,
+        callGateway,
+        idempotencyKey: runId,
+      });
+      const pending = liveness
+        .run(() =>
+          tool.execute("stalled-send", {
+            sessionKey: targetSessionKey,
+            message: "Continue the task",
+            mode: "followup",
+            timeoutSeconds,
+          }),
+        )
+        .then((value) => {
+          result = value.details;
+          return value;
+        });
+      try {
+        await awaitGateBeforeSettlement(
+          admitting.promise,
+          pending.then(() => {}),
+          "Send never entered admission",
+        );
+        expect.soft(liveness.view.deadlineAtMs).toBe(deadline);
+        if (phase === "admission") {
+          await vi.advanceTimersByTimeAsync(30_000);
+          expect.soft(result).toMatchObject({
+            status: "error",
+            runId,
+            sessionKey: targetSessionKey,
+            error: expect.stringMatching(/timed out.*inspect the target before retrying/i),
+          });
+          expect.soft(Value.Check(tool.outputSchema!, result)).toBe(true);
+          admit.resolve();
+          await attempted.promise;
+          expect.soft(started).toBe(false);
+          expect.soft(runSessionsSendA2AFlow).not.toHaveBeenCalled();
+        } else {
+          await vi.advanceTimersByTimeAsync(29_000);
+          admit.resolve();
+          await awaitGateBeforeSettlement(
+            waiting.promise,
+            pending.then(() => {}),
+            "Send never began waiting for a reply",
+          );
+          await vi.advanceTimersByTimeAsync(999);
+          expect(result).toBeUndefined();
+          expect(runSessionsSendA2AFlow).not.toHaveBeenCalled();
+          await vi.advanceTimersByTimeAsync(1);
+          expect
+            .soft(result)
+            .toMatchObject({ status: "accepted", runId, delivery: { status: "pending" } });
+          expect.soft(runSessionsSendA2AFlow).toHaveBeenCalledExactlyOnceWith(
+            expect.objectContaining({
+              runId,
+              targetSessionKey,
+              reply:
+                phase === "materialization"
+                  ? expect.objectContaining({ replyText: "Task complete…" })
+                  : undefined,
+            }),
+          );
+        }
+        expect.soft(liveness.view.deadlineAtMs).toBeUndefined();
+      } finally {
+        admit.resolve();
+        reply.resolve();
+        vi.useRealTimers();
+        await pending;
+        liveness.close();
+      }
+    },
+  );
+
+  it("preserves a receipt confirmed just as the caller is revoked", async () => {
+    const controller = new AbortController();
+    const callGateway: Mock = vi.fn(
+      async (request: Parameters<AgentToolGatewayRequestCaller>[0]) => {
+        switch (request.method) {
+          case "sessions.resolve":
+            return { key: targetSessionKey, agentId: "main" };
+          case "sessions.list":
+            return { sessions: [{ key: targetSessionKey, agentId: "main", kind: "direct" }] };
+          case "agent":
+            request.assertDispatchCurrent?.();
+            request.sessionMutationCommitGuard?.();
+            controller.abort(new Error("Caller revoked after acceptance"));
+            return { runId, status: "accepted" };
+          default:
+            throw new Error("Unexpected Gateway method: " + request.method);
+        }
+      },
+    );
+    const result = await createSessionsSendTool({
+      agentSessionKey: requesterSessionKey,
+      config,
+      callGateway,
+      idempotencyKey: runId,
+      signal: controller.signal,
+    }).execute("accept-before-revocation", {
+      sessionKey: targetSessionKey,
+      message: "Continue the task",
+      mode: "followup",
+      timeoutSeconds: 0,
+    });
+    expect(result.details).toMatchObject({
+      status: "accepted",
+      runId,
+      sessionKey: targetSessionKey,
+    });
+    expect(callGateway.mock.calls.filter(([request]) => request.method === "agent")).toHaveLength(
+      1,
+    );
+  });
+
+  it("applies peer preferences to new notifications without revoking accepted events", async () => {
+    const callGateway = vi.fn();
+    callGateway.mockResolvedValue({ key: targetSessionKey, agentId: "main" });
+    const tool = createSessionsSendTool({
+      agentSessionKey: requesterSessionKey,
+      config,
+      callGateway,
+      idempotencyKey: runId,
+    });
+    const first = await tool.execute("notify-peer", {
+      sessionKey: targetSessionKey,
+      message: "accepted notice",
+      mode: "notify",
+    });
+    expect(first.details).toMatchObject({
+      status: "queued",
+      durability: "process",
+      runStarted: false,
+    });
+    await replaceSessionEntry(
+      { agentId: "main", sessionKey: targetSessionKey },
+      { sessionId: "target-session", updatedAt: 2, communication: { receive: "never" } },
+    );
+    expect(peekSystemEvents(targetSessionKey)).toHaveLength(1);
+    const second = await tool.execute("notify-denied", {
+      sessionKey: targetSessionKey,
+      message: "unaccepted notice",
+      mode: "notify",
+    });
+    expect(second.details).toMatchObject({ status: "forbidden" });
+    const consumed = drainSystemEvents(targetSessionKey);
+    expect(consumed).toHaveLength(1);
+    expect(consumed[0]).toContain("accepted notice");
+    expect(consumed[0]).not.toContain("unaccepted notice");
+    expect(runSessionsSendA2AFlow).not.toHaveBeenCalled();
+  });
+
+  it.each(["send", "receive"] as const)(
+    "rechecks an in-place default %s policy publication at final input admission",
+    async (direction) => {
+      const currentConfig: OpenClawConfig = {
+        ...config,
+        session: { ...config.session, communication: { send: "always", receive: "always" } },
+      };
+      setRuntimeConfigSnapshot(currentConfig);
+      let admitted = false;
+      const callGateway = vi.fn();
+      callGateway.mockImplementation(
+        async (request: Parameters<AgentToolGatewayRequestCaller>[0]) => {
+          if (request.method === "sessions.resolve") {
+            return { key: targetSessionKey, agentId: "main" };
+          }
+          if (request.method === "agent") {
+            currentConfig.session!.communication![direction] = "never";
+            setRuntimeConfigSnapshot(currentConfig);
+            request.assertDispatchCurrent?.();
+            request.sessionMutationCommitGuard?.();
+            admitted = true;
+            return { runId, status: "accepted" };
+          }
+          throw new Error(`Unexpected Gateway method: ${request.method}`);
+        },
+      );
+      const result = await createSessionsSendTool({
+        agentSessionKey: requesterSessionKey,
+        config: currentConfig,
+        callGateway,
+        idempotencyKey: runId,
+      }).execute("revoked-default", {
+        sessionKey: targetSessionKey,
+        message: "Must not enter the target after policy revocation",
+        mode: "followup",
+        timeoutSeconds: 0,
+      });
+      expect(admitted).toBe(false);
+      expect(result.details).toMatchObject({
+        status: "error",
+        error: expect.stringContaining("communication"),
+      });
+      expect(runSessionsSendA2AFlow).not.toHaveBeenCalled();
+    },
+  );
+
   const callerKeys = [requesterSessionKey, "agent:main:telegram:direct:peer-1"];
   it.each(callerKeys)("retains accepted reply source (%s)", async (sourceKey) => {
     if (sourceKey !== requesterSessionKey) {
@@ -115,6 +380,8 @@ describe("sessions_send dispatch admission", () => {
       );
     }
     const context = createContext();
+    // The admitted Gateway owns one current snapshot, not the factory's fresh {} per read.
+    context.getRuntimeConfig = () => config;
     const owner = createOperatorClient({ profileName: "send-owner", scopes: ["operator.write"] });
     const source = captureGatewayDeviceRevocation(
       context,
@@ -212,7 +479,15 @@ describe("sessions_send dispatch admission", () => {
             },
           ),
       );
-      await capturing.promise;
+      await awaitGateBeforeSettlement(
+        capturing.promise,
+        pending.then((result) => {
+          throw new Error(
+            `Send settled before reply-source capture: ${JSON.stringify(result.details)}`,
+          );
+        }),
+        "Send completed without reaching reply-source capture",
+      );
       vi.useFakeTimers();
       await vi.advanceTimersByTimeAsync(0);
       vi.useRealTimers();
@@ -247,7 +522,6 @@ describe("sessions_send dispatch admission", () => {
       sourceKey: requesterSessionKey,
       threadId: 42,
     },
-    { name: "direct", accountId: "direct", sourceKey: requesterSessionKey, threadId: "42" },
     {
       name: "exact legacy DM",
       accountId: "default",
@@ -315,6 +589,9 @@ describe("sessions_send dispatch admission", () => {
       const gateway = vi
         .spyOn(inProcessGateway, "callAgentToolGatewayRequest")
         .mockImplementation(callGateway);
+      const mutation = vi
+        .spyOn(sessionsSendDelivery, "callSessionsSendGateway")
+        .mockImplementation(callGateway);
       // This routing fixture supplies a run-scoped Gateway, not a native task
       // receipt. Keep its real A2A/route assertions at that explicit boundary;
       // retained core authority and custody have separate owner/integration proof.
@@ -369,6 +646,7 @@ describe("sessions_send dispatch admission", () => {
       } finally {
         prepareFollowup.mockRestore();
         gateway.mockRestore();
+        mutation.mockRestore();
       }
     },
   );
@@ -422,6 +700,9 @@ describe("sessions_send dispatch admission", () => {
     const gateway = vi
       .spyOn(inProcessGateway, "callAgentToolGatewayRequest")
       .mockImplementation(callGateway);
+    const mutation = vi
+      .spyOn(sessionsSendDelivery, "callSessionsSendGateway")
+      .mockImplementation(callGateway);
     try {
       const tool = createOpenClawTools({
         agentSessionKey: sessionKey,
@@ -474,6 +755,7 @@ describe("sessions_send dispatch admission", () => {
       expect(sendParams).not.toHaveProperty("sessionGeneration");
     } finally {
       gateway.mockRestore();
+      mutation.mockRestore();
     }
   });
 

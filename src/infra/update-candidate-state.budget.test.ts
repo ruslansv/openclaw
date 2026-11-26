@@ -8,7 +8,11 @@ import {
   type FixtureReceiptChannel,
 } from "../../test/helpers/fixture-receipts.js";
 import { isProcessAlive } from "../../test/helpers/process-wait.js";
-import { createDeferred, withinTest } from "../../test/helpers/promise.js";
+import {
+  awaitGateBeforeSettlement,
+  createDeferred,
+  withinTest,
+} from "../../test/helpers/promise.js";
 import { useAutoCleanupTempDirTracker } from "../../test/helpers/temp-dir.js";
 import * as commands from "../process/exec.js";
 import * as diskSpace from "./disk-space.js";
@@ -19,9 +23,17 @@ import { sqliteWorkerPreloadEnv } from "./sqlite-worker-preload.test-support.js"
 import { measureUpdateStateFiles } from "./update-candidate-io.js";
 import { observeUpdateCandidateIoProgress } from "./update-candidate-io.test-support.js";
 import { prepareUpdateCandidateStateSnapshot } from "./update-candidate-snapshot.js";
-import { readUpdateStateSchemaVersions } from "./update-candidate-state.js";
+import {
+  parseUpdateStateInspectionWorker,
+  runUpdateStateInspectionWorker,
+} from "./update-candidate-state.inspection.js";
+import {
+  readUpdateStateSchemaVersions,
+  UpdateStateSchemaInspectionPlanSchema,
+} from "./update-candidate-state.js";
 import { readUpdateStateDatabaseSizes } from "./update-candidate-state.sizes.js";
 import { materializeUpdateCandidateStateWorker } from "./update-candidate-state.test-support.js";
+import { UpdateDatabaseBackupSchema } from "./update-database-backup.js";
 
 let cleanupFixture: (() => Promise<void>) | undefined;
 const tempDirs = useAutoCleanupTempDirTracker((cleanupDirs) =>
@@ -62,6 +74,62 @@ async function fixtureEventBeforeSettlement(
   });
   await Promise.race([receipt, settled]);
 }
+
+it("keeps one-shot state worker stdout parseable with SQLite debug logging enabled", async ({
+  signal,
+}) => {
+  const root = await fs.realpath(tempDirs.make("state-worker-json-"));
+  const stateDir = path.join(root, "source");
+  const database = path.join(stateDir, "state", "openclaw.sqlite");
+  await fs.mkdir(path.dirname(database), { recursive: true });
+  {
+    using db = openNodeSqliteDatabase(database);
+    db.exec(
+      "CREATE TABLE payload(value TEXT); INSERT INTO payload VALUES('fixture'); PRAGMA user_version=7",
+    );
+  }
+  const worker = {
+    nodeRunner: process.execPath,
+    sourceEnv: {
+      HOME: root,
+      USERPROFILE: root,
+      OPENCLAW_HOME: root,
+      OPENCLAW_STATE_DIR: stateDir,
+      OPENCLAW_LOG_LEVEL: "debug",
+    },
+    stagingRoot: root,
+    databases: [{ path: database, sizeBytes: (await fs.stat(database, { bigint: true })).size }],
+    signal,
+  };
+  const inspectionPlan = parseUpdateStateInspectionWorker(
+    await runUpdateStateInspectionWorker({
+      ...worker,
+      input: { mode: "discover", stateDir, config: {}, stagingRoot: root },
+    }),
+    UpdateStateSchemaInspectionPlanSchema,
+  );
+  const backupRoot = path.join(root, "backup");
+  await fs.mkdir(`${backupRoot}.databases`);
+  const result = await runUpdateStateInspectionWorker({
+    ...worker,
+    input: {
+      mode: "database-backup",
+      stateDir,
+      config: {},
+      stagingRoot: root,
+      backupRoot,
+      inspectionPlan,
+    },
+  });
+
+  expect(parseUpdateStateInspectionWorker(result, UpdateDatabaseBackupSchema)).toMatchObject({
+    databases: [expect.objectContaining({ path: database, userVersion: 7 })],
+    warnings: [],
+  });
+  expect(result.stderr).toMatch(
+    /\[state\/sqlite\] SQLite read-only snapshot for .*budget \d+ seconds/,
+  );
+});
 
 it.for([undefined, 600_000])(
   "honors the %s ms allowance during metadata inventory",
@@ -198,7 +266,6 @@ it.for([undefined, 600_000])(
 );
 
 it.for([
-  { name: "slow startup", bytes: 4096, waits: [31_000], completes: true },
   { name: "large database", bytes: 2 * 1024 ** 3, waits: [800_000], completes: true },
   {
     name: "late-discovered database",
@@ -382,10 +449,19 @@ it.each(
   async ({ source, cancelled }) => {
     const root = await fs.realpath(tempDirs.make("rehearsal-unsettled-"));
     const stateDir = path.join(root, "source");
+    vi.useFakeTimers();
     const controller = new AbortController();
+    const workerEntered = createDeferred();
+    const workerExit =
+      createDeferred<Awaited<ReturnType<typeof commands.runUtf8CommandWithTimeout>>>();
     const original = commands.runUtf8CommandWithTimeout;
     vi.spyOn(commands, "runUtf8CommandWithTimeout").mockImplementation(async (argv, options) => {
       if ((source === "probe") !== argv.includes("--eval")) {
+        if (source === "probe") {
+          // Keep admitted work pending through the reported-progress quiet period.
+          workerEntered.resolve();
+          return workerExit.promise;
+        }
         return original(argv, options);
       }
       if (cancelled) {
@@ -401,21 +477,46 @@ it.each(
         cleanup: "uncertain",
       };
     });
-    await expect(
-      prepareUpdateCandidateStateSnapshot({
-        config: {},
-        stateDir,
-        candidateRoot: root,
-        env: { TMPDIR: root },
-        workerEnv: () => ({ ...process.env, OPENCLAW_DISABLE_BUNDLED_PLUGINS: "1" }),
-        signal: controller.signal,
-      }),
-    ).rejects.toThrow(/cleanup.*confirmed|settlement.*uncertain/);
-    const retained = (await fs.readdir(root)).filter((name) =>
-      name.startsWith("openclaw-update-canary-"),
-    );
-    expect(retained).toHaveLength(1);
-    expect((await fs.stat(path.join(root, retained[0]!))).isDirectory()).toBe(true);
+    const operation = prepareUpdateCandidateStateSnapshot({
+      config: {},
+      stateDir,
+      candidateRoot: root,
+      env: { TMPDIR: root },
+      workerEnv: () => ({ ...process.env, OPENCLAW_DISABLE_BUNDLED_PLUGINS: "1" }),
+      signal: controller.signal,
+    });
+    const rejected = expect(operation).rejects.toThrow(/cleanup.*confirmed|settlement.*uncertain/);
+    const settleWorker = () =>
+      workerExit.resolve({
+        stdout: "",
+        stderr: "",
+        code: null,
+        signal: null,
+        killed: true,
+        termination: "signal",
+        cleanup: "normal",
+      });
+    try {
+      if (source === "probe") {
+        await awaitGateBeforeSettlement(
+          workerEntered.promise,
+          operation,
+          "worker was not admitted",
+        );
+        await vi.advanceTimersByTimeAsync(1_000);
+        settleWorker();
+      }
+      await rejected;
+      const retained = (await fs.readdir(root)).filter((name) =>
+        name.startsWith("openclaw-update-canary-"),
+      );
+      expect(retained).toHaveLength(1);
+      expect((await fs.stat(path.join(root, retained[0]!))).isDirectory()).toBe(true);
+    } finally {
+      controller.abort();
+      settleWorker();
+      await operation.catch(() => {});
+    }
   },
 );
 

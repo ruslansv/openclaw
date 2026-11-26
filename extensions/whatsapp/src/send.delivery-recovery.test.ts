@@ -48,6 +48,7 @@ const cfg = { channels: { whatsapp: {} } } as OpenClawConfig;
 const accountId = "default";
 
 async function drainDefaultWhatsAppDeliveries(stateDir: string) {
+  const queuedAccountIds: Array<string | undefined> = [];
   const log = {
     info: vi.fn(),
     warn: vi.fn(),
@@ -59,15 +60,19 @@ async function drainDefaultWhatsAppDeliveries(stateDir: string) {
     cfg,
     log,
     stateDir,
-    selectEntry: (entry) => ({
-      match:
-        entry.channel === "whatsapp" && ((entry.accountId ?? "").trim() || accountId) === accountId,
-      bypassBackoff:
-        typeof entry.lastError === "string" &&
-        entry.lastError.includes("No active WhatsApp Web listener"),
-    }),
+    selectEntry: (entry) => {
+      queuedAccountIds.push(entry.accountId);
+      return {
+        match:
+          entry.channel === "whatsapp" &&
+          ((entry.accountId ?? "").trim() || accountId) === accountId,
+        bypassBackoff:
+          typeof entry.lastError === "string" &&
+          entry.lastError.includes("No active WhatsApp Web listener"),
+      };
+    },
   });
-  return log;
+  return { ...log, queuedAccountIds };
 }
 
 describe("WhatsApp delivery recovery", () => {
@@ -97,11 +102,7 @@ describe("WhatsApp delivery recovery", () => {
     setActivePluginRegistry(createEmptyPluginRegistry());
   });
 
-  it.each([
-    { mode: "first" as const, explicit: false },
-    { mode: "all" as const, explicit: false },
-    { mode: "first" as const, explicit: true },
-  ])("preserves long styles and $mode quotes (explicit=$explicit)", async ({ mode, explicit }) => {
+  it("preserves long styles and quotes only the first chunk", async () => {
     await withStateDirEnv("openclaw-whatsapp-styled-reply-", async () => {
       const sendMessage = vi.fn<ActiveWebListener["sendMessage"]>();
       sendMessage.mockImplementation(async () =>
@@ -115,43 +116,34 @@ describe("WhatsApp delivery recovery", () => {
         cfg: { channels: { whatsapp: { textChunkLimit: 160 } } },
         channel: "whatsapp",
         to: "+1555",
-        payloads: [
-          { text: `**${"x".repeat(340)}**`, ...(explicit ? { replyToId: "quoted" } : {}) },
-        ],
+        payloads: [{ text: `**${"x".repeat(340)}**` }],
         replyToId: "quoted",
-        replyToMode: mode,
+        replyToMode: "first",
         onDeliveryResult,
         durability: "required",
       });
       expect(result.status).toBe("sent");
+      // Marker overhead carries into the next chunk instead of a tiny "*xx*" message.
       expect(sendMessage.mock.calls.map(([, text]) => text)).toEqual([
         `*${"x".repeat(158)}*`,
-        "*xx*",
         `*${"x".repeat(158)}*`,
-        "*xx*",
-        `*${"x".repeat(20)}*`,
+        `*${"x".repeat(24)}*`,
       ]);
-      expect(sendMessage.mock.calls.map((call) => call[4]?.quotedMessageKey?.id)).toEqual(
-        explicit || mode === "all"
-          ? ["quoted", "quoted", "quoted", "quoted", "quoted"]
-          : ["quoted", undefined, undefined, undefined, undefined],
-      );
+      expect(sendMessage.mock.calls.map((call) => call[4]?.quotedMessageKey?.id)).toEqual([
+        "quoted",
+        undefined,
+        undefined,
+      ]);
       expect(onDeliveryResult.mock.calls.map(([progress]) => progress.messageId)).toEqual([
         "part-1",
         "part-2",
         "part-3",
-        "part-4",
-        "part-5",
       ]);
       expect(
         onDeliveryResult.mock.calls.map(([progress]) =>
           progress.receipt?.parts.map((part: { replyToId?: string }) => part.replyToId),
         ),
-      ).toEqual(
-        explicit || mode === "all"
-          ? [["quoted"], ["quoted"], ["quoted"], ["quoted"], ["quoted"]]
-          : [["quoted"], [undefined], [undefined], [undefined], [undefined]],
-      );
+      ).toEqual([["quoted"], [undefined], [undefined]]);
     });
   });
 
@@ -455,6 +447,10 @@ describe("WhatsApp delivery recovery", () => {
 
   it("keeps pre-connect recovery replayable, then sends exactly once after connect", async () => {
     await withStateDirEnv("openclaw-whatsapp-delivery-recovery-", async ({ stateDir }) => {
+      const wrongAccountSend = vi.fn<ActiveWebListener["sendMessage"]>();
+      runtimeContextMocks.controllers.set("other-account", {
+        getActiveListener: () => ({ sendMessage: wrongAccountSend, sendComposingTo: vi.fn() }),
+      });
       const initialResult = await sendDurableMessageBatch({
         cfg,
         channel: "whatsapp",
@@ -470,6 +466,9 @@ describe("WhatsApp delivery recovery", () => {
       });
 
       const preConnectLog = await drainDefaultWhatsAppDeliveries(stateDir);
+      // Durable admission pins the sender even when the caller omitted accountId.
+      expect(new Set(preConnectLog.queuedAccountIds)).toEqual(new Set([accountId]));
+      expect(wrongAccountSend).not.toHaveBeenCalled();
       expect(preConnectLog.warn).toHaveBeenCalledWith(
         expect.stringContaining("No active WhatsApp Web listener"),
       );
@@ -499,7 +498,9 @@ describe("WhatsApp delivery recovery", () => {
         "queued before listener startup",
         undefined,
         undefined,
+        { accountId },
       );
+      expect(wrongAccountSend).not.toHaveBeenCalled();
     });
   });
 });

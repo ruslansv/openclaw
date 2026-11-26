@@ -24,6 +24,7 @@ const commandTransport = vi.hoisted(() => ({
   hostCwd: process.cwd(),
   npmPrefix: "",
 }));
+export const sqliteHostPlatform = commandTransport.hostPlatform;
 
 const isMacosAclInspection = vi.hoisted(
   () => (command: string, args: readonly string[]) =>
@@ -44,7 +45,6 @@ const isPlistStdinConversion = vi.hoisted(
     args[5] === "-",
 );
 
-const sqliteHostPlatform = process.platform;
 const existingHostUri = nodeSqlite.resolveExistingSqliteFileUri;
 const immutableHostUri = nodeSqlite.resolveImmutableSqliteFileUri;
 
@@ -88,7 +88,8 @@ const sourceRuntimeCompletion = vi.hoisted(() =>
   vi.fn<typeof import("./update-cli/update-command-runtime.js").completeSourceUpdateRuntime>(),
 );
 const pluginAvailabilityPreflight = vi.hoisted(() => vi.fn());
-vi.mock("../daemon/service-process-membership.js", () => ({
+vi.mock("../daemon/service-process-membership.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../daemon/service-process-membership.js")>()),
   inspectServiceProcessMembershipSync: vi.fn(() => "outside"),
 }));
 
@@ -189,6 +190,11 @@ vi.mock("../infra/update-repair-agent.js", () => ({
 }));
 vi.mock("../infra/update-candidate-canary.js", () => ({
   validateUpdateCandidateCanary: candidateValidation,
+}));
+// The activated-release boot is a process boundary like the canary above.
+vi.mock(import("../infra/update-activated-gateway-check.js"), async (original) => ({
+  ...(await original()),
+  checkActivatedGatewayStartup: async ({ result }) => result,
 }));
 // Runtime retention and publication have real owner/process coverage; CLI
 // orchestration must not copy or rebuild the checkout behind its simulated updater.
@@ -446,8 +452,8 @@ vi.mock("../process/exec.js", async (importOriginal) => {
   const transport = await import("./update-cli/update-command-transport.test-support.js");
   const actual = await importOriginal<typeof import("../process/exec.js")>();
   return {
-    isPlainCommandExitFailure: actual.isPlainCommandExitFailure,
-    runCommandBuffered: transport.runUpdateStateSnapshotFixture,
+    ...actual,
+    runCommandBuffered: transport.runUpdateBufferedCommandFixture,
     runCommandWithTimeout: await transport.createUpdateCommandTransportFixture({
       ...commandTransport,
       get npmPrefix() {
@@ -635,6 +641,12 @@ vi.mock("../gateway/call.js", async (importOriginal) => ({
   callGateway: (opts: CallGatewayOptions) => callGateway(opts),
 }));
 
+// These cases simulate a ready Gateway; no listener is started for HTTP startup probes.
+vi.mock("./daemon-cli/restart-health-probe.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./daemon-cli/restart-health-probe.js")>()),
+  readGatewayStartupPhase: vi.fn(async () => undefined),
+}));
+
 vi.mock("./daemon-cli/restart-health.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./daemon-cli/restart-health.js")>();
   return {
@@ -742,7 +754,6 @@ export {
   serviceStop,
   sourceRuntimeCompletion,
   spawn,
-  sqliteHostPlatform,
   stateSchemaVersions,
   suspendScheduledTaskAutoStartForUpdate,
   syncPluginsForUpdateChannel,

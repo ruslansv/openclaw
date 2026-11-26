@@ -1,6 +1,6 @@
 import {
   logInboundDrop,
-  resolveChannelInboundRouteEnvelope,
+  createChannelInboundEnvelopeBuilderAsync,
 } from "openclaw/plugin-sdk/channel-inbound";
 import { channelIngressRoutes } from "openclaw/plugin-sdk/channel-ingress-runtime";
 import {
@@ -13,6 +13,7 @@ import {
   deliverFormattedTextWithAttachments,
   type OutboundReplyPayload,
 } from "openclaw/plugin-sdk/reply-payload";
+import { resolveAgentRoute } from "openclaw/plugin-sdk/routing";
 import type { RuntimeEnv } from "openclaw/plugin-sdk/runtime";
 import {
   GROUP_POLICY_BLOCKED_LABEL,
@@ -63,40 +64,6 @@ function buildIrcNickMentionPattern(value: string): string {
 
 function hasEntries(entries: Array<string | number> | undefined): boolean {
   return normalizeStringEntries(entries).some((entry) => normalizeIrcAllowEntry(entry));
-}
-
-function routeDescriptorsForIrcGroup(params: {
-  isGroup: boolean;
-  groupPolicy: IrcGroupPolicy;
-  groupAllowed: boolean;
-  hasConfiguredGroups: boolean;
-  groupEnabled: boolean;
-  routeGroupAllowFrom: string[];
-}) {
-  if (!params.isGroup) {
-    return [];
-  }
-  return channelIngressRoutes(
-    params.groupPolicy === "allowlist" && {
-      id: "irc:channel",
-      allowed: params.hasConfiguredGroups && params.groupAllowed,
-      precedence: 0,
-      matchId: "irc-channel",
-      blockReason: "channel_not_allowlisted",
-    },
-    !params.groupEnabled && {
-      id: "irc:channel-enabled",
-      enabled: false,
-      precedence: 10,
-      blockReason: "channel_disabled",
-    },
-    hasEntries(params.routeGroupAllowFrom) && {
-      id: "irc:channel-sender",
-      precedence: 20,
-      senderPolicy: "replace",
-      senderAllowFrom: params.routeGroupAllowFrom,
-    },
-  );
 }
 
 async function deliverIrcReply(params: {
@@ -204,14 +171,11 @@ export async function handleIrcInbound(params: {
   const requireMention = message.isGroup
     ? resolveIrcGroupRequireMention({ groups: account.config.groups, target: message.target })
     : false;
-  const routeGroupAllowFrom = normalizeStringEntries(
-    groupMatch.groupConfig?.allowFrom?.length
-      ? groupMatch.groupConfig.allowFrom
-      : groupMatch.wildcardConfig?.allowFrom,
-  );
+  const routeGroupAllowFrom =
+    groupMatch.groupConfig?.allowFrom ?? groupMatch.wildcardConfig?.allowFrom;
   const accessGroupPolicy: IrcGroupPolicy =
     groupPolicy === "open" &&
-    (hasEntries(account.config.groupAllowFrom) || hasEntries(routeGroupAllowFrom))
+    (hasEntries(account.config.groupAllowFrom) || routeGroupAllowFrom !== undefined)
       ? "allowlist"
       : groupPolicy;
   const channelTarget =
@@ -219,7 +183,7 @@ export async function handleIrcInbound(params: {
       ? message.target
       : `#${message.target}`;
   const peerId = message.isGroup ? channelTarget : message.senderNick;
-  const { route, buildEnvelope } = resolveChannelInboundRouteEnvelope({
+  const route = resolveAgentRoute({
     cfg: config,
     channel: CHANNEL_ID,
     accountId: account.accountId,
@@ -248,15 +212,30 @@ export async function handleIrcInbound(params: {
         ...(message.messageId ? { messageId: message.messageId } : {}),
         inboundEventKind: "user_request",
       },
-      route: routeDescriptorsForIrcGroup({
-        isGroup: message.isGroup,
-        groupPolicy,
-        groupAllowed: groupMatch.allowed,
-        hasConfiguredGroups: groupMatch.hasConfiguredGroups,
-        groupEnabled:
-          groupMatch.groupConfig?.enabled !== false && groupMatch.wildcardConfig?.enabled !== false,
-        routeGroupAllowFrom,
-      }),
+      route: message.isGroup
+        ? channelIngressRoutes(
+            groupPolicy === "allowlist" && {
+              id: "irc:channel",
+              allowed: groupMatch.hasConfiguredGroups && groupMatch.allowed,
+              precedence: 0,
+              matchId: "irc-channel",
+              blockReason: "channel_not_allowlisted",
+            },
+            (groupMatch.groupConfig?.enabled === false ||
+              groupMatch.wildcardConfig?.enabled === false) && {
+              id: "irc:channel-enabled",
+              enabled: false,
+              precedence: 10,
+              blockReason: "channel_disabled",
+            },
+            routeGroupAllowFrom !== undefined && {
+              id: "irc:channel-sender",
+              precedence: 20,
+              senderPolicy: "replace",
+              senderAllowFrom: routeGroupAllowFrom,
+            },
+          )
+        : [],
       mentionFacts: message.isGroup
         ? {
             canDetectMention: true,
@@ -345,6 +324,7 @@ export async function handleIrcInbound(params: {
   }
 
   const fromLabel = message.isGroup ? message.target : senderDisplay;
+  const buildEnvelope = await createChannelInboundEnvelopeBuilderAsync({ cfg: config, route });
   const body = buildEnvelope({
     channel: "IRC",
     from: fromLabel,

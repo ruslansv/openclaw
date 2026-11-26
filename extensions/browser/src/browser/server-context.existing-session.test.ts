@@ -67,16 +67,6 @@ vi.mock("./chrome-mcp.js", () => chromeMcpMock);
 const { createBrowserRouteContext } = await import("./server-context.js");
 const chromeMcp = chromeMcpMock;
 
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (reason?: unknown) => void;
-  const promise = new Promise<T>((resolvePromise, rejectPromise) => {
-    resolve = resolvePromise;
-    reject = rejectPromise;
-  });
-  return { promise, resolve, reject };
-}
-
 function tab(targetId: string, url: string, title = "") {
   return { targetId, title, url, type: "page" as const };
 }
@@ -158,6 +148,20 @@ describe("browser server-context existing-session profile", () => {
     expect(chromeMcp.ensureChromeMcpAvailable).not.toHaveBeenCalled();
   });
 
+  it("refuses strict-policy network tabs because Chrome MCP cannot fence redirect hops", async () => {
+    const state = makeState();
+    state.resolved.ssrfPolicy = { dangerouslyAllowPrivateNetwork: false };
+    const live = createBrowserRouteContext({ getState: () => state }).forProfile("chrome-live");
+
+    await expect(live.openTab("http://93.184.216.34/redirect")).rejects.toThrow(
+      /requires redirect-hop inspection.*existing-session/,
+    );
+    expect(chromeMcp.openChromeMcpTab).not.toHaveBeenCalled();
+
+    await expect(live.openTab("about:blank")).resolves.toMatchObject({ targetId: "8" });
+    expect(chromeMcp.openChromeMcpTab).toHaveBeenCalledTimes(1);
+  });
+
   it("reports endpoint cdpUrl for existing-session profiles", async () => {
     const state = makeState();
     const chromeLiveProfile = expectDefined(
@@ -185,8 +189,8 @@ describe("browser server-context existing-session profile", () => {
   });
 
   it("eagerly closes MCP while attach readiness is pending and prevents retry", async () => {
-    const readinessEntered = deferred<void>();
-    const readiness = deferred<never>();
+    const readinessEntered = Promise.withResolvers<void>();
+    const readiness = Promise.withResolvers<never>();
     vi.mocked(chromeMcp.listChromeMcpTabs).mockImplementationOnce(async () => {
       readinessEntered.resolve();
       return await readiness.promise;
@@ -222,8 +226,8 @@ describe("browser server-context existing-session profile", () => {
   });
 
   it("drains an admitted MCP tab open before the final session sweep", async () => {
-    const openEntered = deferred<void>();
-    const opened = deferred<{
+    const openEntered = Promise.withResolvers<void>();
+    const opened = Promise.withResolvers<{
       targetId: string;
       title: string;
       url: string;

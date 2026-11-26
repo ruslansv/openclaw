@@ -1,11 +1,10 @@
 import type { AgentToolResult } from "openclaw/plugin-sdk/agent-core";
-import { isToolResultError, sanitizeToolResult } from "openclaw/plugin-sdk/agent-harness-runtime";
+import { isToolResultError } from "openclaw/plugin-sdk/agent-harness-runtime";
 import { sanitizeInlineImageDataUrl } from "openclaw/plugin-sdk/inline-image-data-url-runtime";
 import type { ImageContent, TextContent } from "openclaw/plugin-sdk/llm";
 import {
   estimateToolResultTextChars,
   sliceToolResultTextToBudget,
-  sliceUtf16Safe,
 } from "openclaw/plugin-sdk/text-utility-runtime";
 import { failedToolResult } from "./dynamic-tool-response-state.js";
 import { CODEX_IMAGE_BATCH_MAX_BYTES, codexInlineImageBytes } from "./image-budget.js";
@@ -20,7 +19,7 @@ export function enforceWholeSkillResult(
   if (toolName !== "skills_read" || isToolResultError(result)) {
     return result;
   }
-  const budget = sanitizeToolTextRuns(result.content).reduce(
+  const budget = result.content.reduce(
     (total, item) => total + (item.type === "text" ? estimateToolResultTextChars(item.text) : 0),
     0,
   );
@@ -31,45 +30,6 @@ export function enforceWholeSkillResult(
       );
 }
 
-function sanitizeToolTextRuns(
-  rawContent: Array<TextContent | ImageContent>,
-): Array<TextContent | ImageContent> {
-  const content: Array<TextContent | ImageContent> = [];
-  for (let index = 0; index < rawContent.length;) {
-    const item = rawContent[index]!;
-    if (item.type !== "text") {
-      content.push(item);
-      index += 1;
-      continue;
-    }
-
-    const textRun: TextContent[] = [];
-    while (index < rawContent.length) {
-      const next = rawContent[index]!;
-      if (next.type !== "text") {
-        break;
-      }
-      textRun.push(next);
-      index += 1;
-    }
-
-    const sanitizedText = sanitizeToolResult(textRun.map((entry) => entry.text).join(""));
-    let offset = 0;
-    content.push(
-      ...textRun.map((entry, runIndex) => {
-        const targetEnd =
-          runIndex === textRun.length - 1
-            ? sanitizedText.length
-            : Math.min(sanitizedText.length, offset + entry.text.length);
-        const text = sliceUtf16Safe(sanitizedText, offset, targetEnd);
-        const sanitized = Object.assign({}, entry, { text });
-        offset += text.length;
-        return sanitized;
-      }),
-    );
-  }
-  return content;
-}
 export function convertToolContents(
   rawContent: Array<TextContent | ImageContent>,
   maxChars: number,
@@ -77,7 +37,7 @@ export function convertToolContents(
   // Keep accepted image bytes intact; whole-result storage sanitation would drop them.
   let imageBytes = 0;
   let omittedImages = 0;
-  const boundedContent = rawContent.filter((item) => {
+  const content = rawContent.filter((item) => {
     if (item.type !== "image") {
       return true;
     }
@@ -91,12 +51,11 @@ export function convertToolContents(
   });
   if (omittedImages) {
     // Keep the omission notice ahead of text truncation so its disposition remains visible.
-    boundedContent.unshift({
+    content.unshift({
       type: "text",
       text: `[OpenClaw omitted ${omittedImages} tool image(s): the 8 MiB image budget was exceeded. Use narrower, read-only image inspection; do not repeat completed actions.]`,
     });
   }
-  const content = sanitizeToolTextRuns(boundedContent);
   const totalTextChars = content.reduce(
     (total, item) => total + (item.type === "text" ? item.text.length : 0),
     0,

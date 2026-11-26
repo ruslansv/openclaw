@@ -22,6 +22,7 @@ type Scenario = {
   sourcePlugin?: boolean;
   helpFailure?: "exit" | "timeout";
   failProbe?: number;
+  doctorExitCode?: number;
   dirtyState?: boolean;
 };
 
@@ -79,6 +80,7 @@ function runScenario(scenario: Scenario = {}) {
   const bin = join(root, "bin");
   const packageRoot = join(root, "package");
   const eventsPath = join(root, "events.jsonl");
+  const redactorPath = join(root, "redactor.mjs");
   const channel = scenario.channel ?? "telegram";
   const bundled = scenario.bundled ?? channel === "telegram";
   mkdirSync(bin);
@@ -89,15 +91,26 @@ function runScenario(scenario: Scenario = {}) {
   }
   mkdirSync(packageRoot);
   writeFileSync(eventsPath, "");
+  writeFileSync(
+    redactorPath,
+    'export const redactSensitiveText = (text) => text.replaceAll("synthetic-private-doctor", "[redacted]");\n',
+  );
   if (bundled) {
     mkdirSync(join(packageRoot, "dist/extensions", channel), { recursive: true });
   }
   const cli = join(bin, "openclaw");
+  const cliModule = join(bin, "openclaw.mjs");
   writeFileSync(
     cli,
-    `#!/usr/bin/env node
-const fs = require("node:fs");
-const path = require("node:path");
+    `#!/bin/bash
+exec "$REAL_NODE" "$FIXTURE_CLI_MODULE" "$@"
+`,
+    { mode: 0o755 },
+  );
+  writeFileSync(
+    cliModule,
+    `import fs from "node:fs";
+import path from "node:path";
 const args = process.argv.slice(2);
 const env = process.env;
 fs.appendFileSync(env.EVENTS, JSON.stringify(args) + "\\n");
@@ -131,6 +144,9 @@ if (help) {
   if (!current) installChannelDependency();
 } else if (args[0] === "identity") {
   console.log("execution-fixture");
+} else if (args[0] === "doctor" && env.DOCTOR_EXIT_CODE) {
+  console.error("doctor fixture stopped: synthetic-private-doctor");
+  process.exit(Number(env.DOCTOR_EXIT_CODE));
 }
 function dependencyPath() {
   const dep = { telegram: "grammy", discord: "discord-api-types", slack: "@slack/bolt" }[env.OPENCLAW_NPM_ONBOARD_CHANNEL];
@@ -148,14 +164,14 @@ function installChannelDependency() {
     join(bin, "node"),
     `#!/bin/bash
 if [ "$1" = scripts/e2e/lib/npm-onboard-channel-agent/assertions.mjs ]; then
-  exec "$REAL_NODE" "$FIXTURE_CLI" assertion "\${@:2}"
+  exec "$REAL_NODE" "$FIXTURE_CLI_MODULE" assertion "\${@:2}"
 fi
 if [ "$1" = scripts/e2e/lib/npm-onboard-channel-agent/execution-identity.mjs ]; then
   if [ "$2" = clean-home ]; then exec "$REAL_NODE" "$@"; fi
   if [ "$2" = run-id ]; then printf '%s' admitted-run-fixture; exit 0; fi
   # Projection/storage assertions have their own real SQLite support tests.
   [ "$2" = verify ] || exit 0
-  exec "$REAL_NODE" "$FIXTURE_CLI" identity "\${@:2}"
+  exec "$REAL_NODE" "$FIXTURE_CLI_MODULE" identity "\${@:2}"
 fi
 exec "$REAL_NODE" "$@"
 `,
@@ -180,7 +196,14 @@ openclaw_e2e_start_mock_openai() { :; }
 openclaw_e2e_wait_mock_openai() { :; }
 openclaw_e2e_start_gateway() { "$FIXTURE_CLI" gateway-start; printf '%s' fixture-gateway; }
 openclaw_e2e_wait_gateway_ready() { :; }
-openclaw_e2e_stop_process() { if [ -n "$1" ]; then "$FIXTURE_CLI" gateway-stop; fi; }
+openclaw_e2e_stop_process() {
+  if [ "$1" = fixture-gateway ]; then
+    "$FIXTURE_CLI" gateway-stop
+  elif [ -n "$1" ]; then
+    kill "$1" >/dev/null 2>&1 || true
+    wait "$1" >/dev/null 2>&1 || true
+  fi
+}
 `;
   const registryEnv = scenario.registry ? registryFixture(root, scenario) : {};
   if (scenario.corruptRegistry) {
@@ -200,12 +223,15 @@ openclaw_e2e_stop_process() { if [ -n "$1" ]; then "$FIXTURE_CLI" gateway-stop; 
       TMPDIR: root,
       REAL_NODE: testNodeExecPath,
       FIXTURE_CLI: cli,
+      FIXTURE_CLI_MODULE: cliModule,
       PACKAGE_ROOT: packageRoot,
       EVENTS: eventsPath,
       CONSENT: scenario.consent === false ? "0" : "1",
       BUNDLED: bundled ? "1" : "0",
       HELP_FAILURE: scenario.helpFailure ?? "",
       FAIL_PROBE: scenario.helpFailure ? String(scenario.failProbe ?? 1) : "0",
+      DOCTOR_EXIT_CODE: scenario.doctorExitCode ? String(scenario.doctorExitCode) : "",
+      OPENCLAW_E2E_REDACTOR_MODULE: redactorPath,
       OPENCLAW_E2E_COMMAND_TIMEOUT: scenario.helpFailure === "timeout" ? "1s" : "5s",
       OPENCLAW_E2E_TIMEOUT_KILL_GRACE_MS: "10",
       OPENCLAW_NPM_ONBOARD_CHANNEL: channel,
@@ -230,6 +256,14 @@ openclaw_e2e_stop_process() { if [ -n "$1" ]; then "$FIXTURE_CLI" gateway-stop; 
 }
 
 describe("npm onboarding fixture consent", () => {
+  it.each([124, 137])("publishes redirected Doctor diagnostics with exit status %s", (status) => {
+    const { result, events } = runScenario({ doctorExitCode: status });
+    expect(result.status).toBe(status);
+    expect(`${result.stdout}\n${result.stderr}`).toContain("doctor fixture stopped: [redacted]");
+    expect(`${result.stdout}\n${result.stderr}`).not.toContain("synthetic-private-doctor");
+    expect(events.some((args) => args[0] === "agent")).toBe(false);
+  });
+
   it("does not load the redactor for empty failure logs", () => {
     const root = tempDirs.make("openclaw-onboard-empty-log-");
     const logPath = join(root, "onboard.json");
@@ -322,7 +356,6 @@ describe("npm onboarding fixture consent", () => {
         ["gateway-start"],
         ["audit", "--execution", "execution-fixture"],
         ["gateway-stop"],
-        ...(registry ? [["gateway-stop"]] : []),
       ]);
     },
   );

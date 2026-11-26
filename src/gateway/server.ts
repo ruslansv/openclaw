@@ -5,6 +5,7 @@
  * server types and helpers without paying the full startup dependency graph.
  */
 import { measureGatewayBootstrapStep } from "../cli/startup-trace.js";
+import { supportsSpawnBrokerCommandTransport } from "../process/spawn-broker/pipe.js";
 import { resolveOpenClawStateSqlitePath } from "../state/openclaw-state-db.paths.js";
 import type { GatewayServer, GatewayServerOptions } from "./server-public.js";
 import { GatewayStartupCleanupError, rethrowGatewayStartupError } from "./server-shutdown.js";
@@ -85,14 +86,18 @@ async function startGatewayServerWithRuntime(
 ): ReturnType<typeof import("./server-start.js").startGatewayServerCore> {
   const startupStartedAt = opts.startupStartedAt ?? Date.now();
   let stopDatabaseAdmission: (() => Promise<void>) | undefined;
+  const { createSqliteReadOnlyWorkerScope, closeSqliteReadOnlyWorkersForBroker } =
+    await import("../infra/sqlite-readonly-worker.js");
   const start = async () => {
-    const { createSqliteReadOnlyWorkerScope } = await import("../infra/sqlite-readonly-worker.js");
     const readOnlyWorkers = createSqliteReadOnlyWorkerScope();
     const { withAgentDatabaseStartupAdmission } =
       await import("../state/agent-database-startup.js");
     try {
-      const server = await readOnlyWorkers.run(() =>
-        withAgentDatabaseStartupAdmission(
+      const { bindAuthProfileFileObservationReaders } =
+        await import("../agents/auth-profiles/file-state.js");
+      const server = await readOnlyWorkers.run(() => {
+        bindAuthProfileFileObservationReaders();
+        return withAgentDatabaseStartupAdmission(
           async (admission) => {
             stopDatabaseAdmission = () => admission.stop();
             const mod = await loadServerStart();
@@ -100,8 +105,8 @@ async function startGatewayServerWithRuntime(
             return mod.startGatewayServerCore(port, { ...opts, startupStartedAt });
           },
           { deferInspections: !opts.updateCanary },
-        ),
-      );
+        );
+      });
       return {
         ...server,
         close: (closeOptions: Parameters<typeof server.close>[0]) =>
@@ -117,12 +122,16 @@ async function startGatewayServerWithRuntime(
       return await rethrowGatewayStartupError(error, () => readOnlyWorkers.close());
     }
   };
-  // Transferable stdio sockets are a Node contract; Bun keeps its native transport.
-  if (process.platform !== "linux" || process.versions.bun) {
+  // Gateway brokerage targets Linux's page-table copy cost.
+  if (process.platform !== "linux" || !supportsSpawnBrokerCommandTransport()) {
     return await start();
   }
-  const { startGatewaySpawnBroker, runWithSpawnBroker } =
-    await import("../process/spawn-broker/context.js");
+  // An update can replace chunks before the broker's shutdown callbacks run.
+  const [{ startGatewaySpawnBroker, runWithSpawnBroker }, { shutdownProcessSupervisor }] =
+    await Promise.all([
+      import("../process/spawn-broker/context.js"),
+      import("../process/supervisor/index.js"),
+    ]);
   let logger: { info: (message: string) => void } | undefined;
   const broker = await startGatewaySpawnBroker({
     onReady(pid, restarted) {
@@ -139,9 +148,17 @@ async function startGatewayServerWithRuntime(
     return await start();
   }
   const closeBroker = async () => {
+    // Required core cleanup can reject before singleton retirement. Keep command
+    // outcomes and final output reachable until the existing supervisor joins.
+    await shutdownProcessSupervisor();
     // A failed required core join can stop before the admission sidecar runs.
     await stopDatabaseAdmission?.();
-    await broker.close();
+    try {
+      await closeSqliteReadOnlyWorkersForBroker(broker);
+    } finally {
+      // Readers that did not close remain attached children for broker termination.
+      await broker.close();
+    }
   };
   try {
     const { createSubsystemLogger } = await import("../logging/subsystem.js");

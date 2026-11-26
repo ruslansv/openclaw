@@ -28,7 +28,11 @@ function jsonDigest(value: unknown) {
   return digest(JSON.stringify(canonicalizeJsonValue(value)));
 }
 
-async function fixture(role = "normalCi", dispatchInputs?: Record<string, string>) {
+async function fixture(
+  role = "normalCi",
+  dispatchInputs?: Record<string, string>,
+  workflowSha = TOOLING,
+) {
   const { workflow, suffix, displayName } = releaseChildSpec(role);
   const dispatchId = `full-release-validation-77-1${suffix}`;
   const inputs: Record<string, string> =
@@ -39,7 +43,7 @@ async function fixture(role = "normalCi", dispatchInputs?: Record<string, string
   const request = {
     repository: REPOSITORY,
     targetSha: TARGET,
-    workflowSha: TOOLING,
+    workflowSha,
     role,
     inputs,
   };
@@ -50,7 +54,7 @@ async function fixture(role = "normalCi", dispatchInputs?: Record<string, string
     path: `.github/workflows/${workflow}@refs/heads/main`,
     display_title: `${displayName} ${dispatchId}`,
     head_branch: "main",
-    head_sha: TOOLING,
+    head_sha: workflowSha,
     status: "completed",
     conclusion: "success",
     repository: { full_name: REPOSITORY, id: 1 },
@@ -70,7 +74,7 @@ async function fixture(role = "normalCi", dispatchInputs?: Record<string, string
     name,
     run_id: 101,
     run_attempt: 1,
-    head_sha: TOOLING,
+    head_sha: workflowSha,
     status: "completed",
     conclusion: "success",
     started_at: "2026-09-23T00:00:00Z",
@@ -102,7 +106,7 @@ async function fixture(role = "normalCi", dispatchInputs?: Record<string, string
     repository: REPOSITORY,
     role,
     targetSha: TARGET,
-    workflowSha: TOOLING,
+    workflowSha,
     workflowRef: "main",
     workflowPath: `.github/workflows/${workflow}`,
     displayTitle: run.display_title,
@@ -127,7 +131,7 @@ async function fixture(role = "normalCi", dispatchInputs?: Record<string, string
     expired: false,
     expires_at: "2026-10-01T00:00:00Z",
     size_in_bytes: 0,
-    workflow_run: { id: 101, head_sha: TOOLING, repository_id: 1, head_repository_id: 1 },
+    workflow_run: { id: 101, head_sha: workflowSha, repository_id: 1, head_repository_id: 1 },
   };
   let archiveBytes: Buffer;
   async function seal() {
@@ -142,7 +146,7 @@ async function fixture(role = "normalCi", dispatchInputs?: Record<string, string
     artifact.size_in_bytes = archiveBytes.length;
   }
   await seal();
-  const lineage = { status: "ahead", merge_base_commit: { sha: TOOLING } };
+  const lineage = { status: "ahead", merge_base_commit: { sha: workflowSha } };
   const runInventory = [run];
   const attempts = [jobs];
   const reads: string[] = [];
@@ -161,7 +165,7 @@ async function fixture(role = "normalCi", dispatchInputs?: Record<string, string
       if (endpoint === "actions/runs/101") {
         return run;
       }
-      if (endpoint === `compare/${TOOLING}...main?per_page=1`) {
+      if (endpoint === `compare/${workflowSha}...main?per_page=1`) {
         return lineage;
       }
       if (endpoint === "actions/artifacts/301") {
@@ -205,6 +209,59 @@ async function fixture(role = "normalCi", dispatchInputs?: Record<string, string
 }
 
 describe("independent release child reuse", () => {
+  it("reuses sealed C-owned child evidence across changed qualification tooling", async () => {
+    const data = await fixture("normalCi", undefined, TARGET);
+    data.request.workflowSha = "c".repeat(40);
+    const selection = await discoverReusableReleaseChild(data.request, data.deps);
+    expect(selection).toMatchObject({
+      workflowSha: TARGET,
+      runId: "101",
+      receiptSha256: data.receipt.sha256,
+    });
+    await expect(
+      validateReusableReleaseChild(selection, data.request, data.deps),
+    ).resolves.toMatchObject({
+      receipt: { workflowSha: TARGET, targetSha: TARGET },
+    });
+    // Reuse never permits changing the target or normalized child inputs.
+    await expect(
+      validateReusableReleaseChild(selection, { ...data.request, targetSha: TOOLING }, data.deps),
+    ).rejects.toThrow("selection identity");
+    await expect(
+      validateReusableReleaseChild(
+        selection,
+        { ...data.request, inputs: { ...data.request.inputs, release_scope: "changed" } },
+        data.deps,
+      ),
+    ).rejects.toThrow("selection identity");
+  });
+
+  it("accepts candidate-owned evidence outside main ancestry", async () => {
+    const data = await fixture();
+    const workflowRef = `release-ci/${TARGET.slice(0, 12)}-123`;
+    data.request.workflowSha = TARGET;
+    data.run.head_sha = TARGET;
+    data.run.head_branch = workflowRef;
+    data.run.path = `${data.run.path.split("@", 1)[0]}@refs/heads/${workflowRef}`;
+    data.parent.head_sha = TARGET;
+    data.parent.head_branch = workflowRef;
+    for (const job of data.jobs) {
+      job.head_sha = TARGET;
+    }
+    data.receipt.workflowSha = TARGET;
+    data.receipt.workflowRef = workflowRef;
+    data.artifact.workflow_run.head_sha = TARGET;
+    data.lineage.status = "diverged";
+    await data.seal();
+
+    const selection = await discoverReusableReleaseChild(data.request, data.deps);
+    expect(selection).not.toBeNull();
+    await expect(
+      validateReusableReleaseChild(selection!, data.request, data.deps),
+    ).resolves.toMatchObject({ receipt: { workflowSha: TARGET, workflowRef } });
+    expect(data.reads).not.toContain(`compare/${TARGET}...main?per_page=1`);
+  });
+
   it.each([
     {
       role: "productPerformance",
@@ -245,29 +302,15 @@ describe("independent release child reuse", () => {
     expect(await discoverReusableReleaseChild(data.request, data.deps)).not.toBeNull();
   });
 
-  it.each([
-    { workflowSha: "", reason: "current parent workflow SHA is invalid" },
-    { workflowSha: "c".repeat(40), reason: "same tooling is required" },
-  ])("rejects invalid current-parent tooling: $reason", async ({ workflowSha, reason }) => {
+  it("rejects an invalid current-parent workflow SHA", async () => {
     const data = await fixture();
     const selection = await discoverReusableReleaseChild(data.request, data.deps);
-    data.request.workflowSha = workflowSha;
+    data.request.workflowSha = "";
+    const reason = "current parent workflow SHA is invalid";
     await expect(validateReusableReleaseChild(selection, data.request, data.deps)).rejects.toThrow(
       reason,
     );
-    if (!workflowSha) {
-      await expect(discoverReusableReleaseChild(data.request, data.deps)).rejects.toThrow(reason);
-      return;
-    }
-    expect(await discoverReusableReleaseChild(data.request, data.deps)).toBeNull();
-    expect(data.deps.report).toHaveBeenCalledWith(
-      expect.stringContaining(
-        `run 101 ${data.run.display_title}: rejected: tooling ${TOOLING} differs from current parent ${"c".repeat(40)}`,
-      ),
-    );
-    expect(data.deps.report).toHaveBeenCalledWith(
-      expect.stringContaining('evaluated 0; dispatching fresh work; skipped {"other tooling":1}'),
-    );
+    await expect(discoverReusableReleaseChild(data.request, data.deps)).rejects.toThrow(reason);
   });
 
   it("finds the target after other-target runs without spending full validations", async () => {

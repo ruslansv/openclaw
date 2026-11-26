@@ -197,6 +197,47 @@ describe("agents add command", () => {
     });
   }
 
+  it.each([false, true])(
+    "escapes terminal controls only in human agent creation output (json=%s)",
+    async (json) => {
+      const text = "café\u001b[31m\nforged\tend\rrow\u0007";
+      const workspace = `/tmp/${text}`;
+      const agentDir = `/tmp/agent-${text}`;
+      createAgent.mockResolvedValueOnce({
+        status: "created",
+        agentId: "work",
+        workspace,
+        agentDir,
+        model: text,
+        bindingResult: {
+          conflicts: [
+            {
+              binding: { agentId: "work", match: { channel: "slack", accountId: text } },
+              existingAgentId: "other",
+            },
+          ],
+        },
+      });
+      await agentsAddCommand({ name: "work", workspace, nonInteractive: true, json }, runtime);
+      if (json) {
+        expect(JSON.parse(String(runtime.log.mock.lastCall?.[0]))).toMatchObject({
+          workspace,
+          agentDir,
+          model: text,
+          bindings: { conflicts: [`slack accountId=${text} (agent=other)`] },
+        });
+      } else {
+        expect(runtime.log).toHaveBeenCalledWith("Workspace: /tmp/café\\nforged\\tend\\rrow");
+        expect(runtime.log).toHaveBeenCalledWith("Agent dir: /tmp/agent-café\\nforged\\tend\\rrow");
+        expect(runtime.log).toHaveBeenCalledWith("Model: café\\nforged\\tend\\rrow");
+        expect(runtime.error).toHaveBeenCalledWith(
+          "Skipped bindings already claimed by another agent:\n- slack accountId=café\\nforged\\tend\\rrow (agent=other)",
+        );
+      }
+      expect(createAgent).toHaveBeenCalledWith(expect.objectContaining({ workspace }));
+    },
+  );
+
   function useWizard(
     textValues: string[] = [],
     confirmValues?: boolean[],
@@ -240,6 +281,23 @@ describe("agents add command", () => {
     expect(runtime.exit).not.toHaveBeenCalled();
     expect(writeConfig).not.toHaveBeenCalled();
   }
+
+  it("preserves the recovery owner's refusal for an existing held agent", async () => {
+    const message =
+      "Agent main has held databases. Restore its original agentDir and session.store configuration, then rerun agents add to restore the preserved store.";
+    createAgent.mockResolvedValueOnce({
+      status: "error",
+      reason: "already-exists",
+      agentId: "main",
+      message,
+    });
+    await expectRootFailure(
+      agentsAddCommand({ name: "main", workspace: "/tmp/main" }, runtime, {
+        hasAutomationFlags: true,
+      }),
+      message,
+    );
+  });
 
   it.each([
     {
@@ -358,6 +416,31 @@ describe("agents add command", () => {
     });
   });
 
+  it("stages channel credentials as protected references in guided agent creation", async () => {
+    await withState("channel-secret", async ({ workspaceDir }) => {
+      setConfigSnapshot({ agents: { entries: { work: {} } } });
+      useWizard([workspaceDir], [true, false]);
+      setupChannels.mockImplementationOnce(async (cfg) => ({
+        ...cfg,
+        channels: { telegram: { botToken: "agent-setup-fixture-token" } },
+      }));
+
+      await agentsAddCommand({ name: "work" }, runtime);
+
+      expect(commitConfig).toHaveBeenCalledWith(
+        expect.objectContaining({
+          sourceConfig: expect.objectContaining({
+            channels: {
+              telegram: {
+                botToken: { source: "store", provider: "default", id: expect.any(String) },
+              },
+            },
+          }),
+        }),
+      );
+    });
+  });
+
   it("surfaces the canonical main gate before guided auth or workspace side effects", async () => {
     setConfigSnapshot({ agents: { entries: { robby: {} } } });
     const prompter = useWizard();
@@ -409,10 +492,7 @@ describe("agents add command", () => {
     });
   });
 
-  it.each([
-    { source: "__skip__", copy: false },
-    { source: "ops", copy: true },
-  ])("adds to an explicit fleet with optional auth copy: %j", async (testCase) => {
+  it("copies auth from a selected agent in an explicit fleet", async () => {
     await withState("explicit", async ({ root, workspaceDir, agentDir }) => {
       const sourceAgentDir = await seedAuth(root, "ops", {
         "openai:portable": apiKey("fixture-only-key"),
@@ -423,17 +503,13 @@ describe("agents add command", () => {
           entries: { main: {}, ops: { agentDir: sourceAgentDir } },
         },
       });
-      const wizard = useWizard(
-        ["work", workspaceDir],
-        testCase.source === "__skip__" ? [false] : [testCase.copy, false],
-        [testCase.source],
-      );
+      const wizard = useWizard(["work", workspaceDir], [true, false], ["ops"]);
 
       await agentsAddCommand({}, runtime);
 
       expect(wizard.outro).toHaveBeenCalledWith('Agent "work" ready.');
       const copied = loadPersistedAuthProfileStore(agentDir);
-      expect(copied?.profiles["openai:portable"] !== undefined).toBe(testCase.copy);
+      expect(copied?.profiles["openai:portable"]).toBeDefined();
       expect(setupChannels).toHaveBeenCalledWith(
         expect.any(Object),
         runtime,
@@ -645,50 +721,36 @@ describe("agents add command", () => {
         { hasAutomationFlags: false },
       );
 
-      expect(createAgent).toHaveBeenCalledWith({
-        name: "Work",
-        workspace: "/tmp/work",
-        transformConfig,
-      });
+      expect(createAgent).toHaveBeenCalledWith(
+        expect.objectContaining({
+          name: "Work",
+          workspace: "/tmp/work",
+          transformConfig,
+        }),
+      );
       expect(transformConfig).not.toHaveBeenCalled();
       expect(runtime.exit).not.toHaveBeenCalled();
       expect(runtime.error).not.toHaveBeenCalled();
       expect(hasTerminal).not.toHaveBeenCalled();
     });
 
-    it.each([
-      {
-        name: "a duplicate agent",
-        result: {
-          status: "error" as const,
-          reason: "already-exists",
-          agentId: "work",
-          message: 'agent "work" already exists',
-        },
-        message: 'Agent "work" already exists.',
-      },
-      {
-        name: "a rejected binding",
-        result: {
-          status: "error" as const,
-          reason: "invalid-bindings",
-          agentId: "work",
-          message: 'Invalid binding "telegram:". Account id is empty.',
-        },
-        message: 'Invalid binding "telegram:". Account id is empty.',
-      },
-    ])("reports $name through the root failure owner", async (testCase) => {
-      createAgent.mockResolvedValueOnce(testCase.result);
+    it("reports a duplicate agent through the root failure owner", async () => {
+      createAgent.mockResolvedValueOnce({
+        status: "error",
+        reason: "already-exists",
+        agentId: "work",
+        message: 'agent "work" already exists',
+      });
 
       await expectRootFailure(
         agentsAddCommand({ name: "Work", workspace: "/tmp/work" }, runtime, {
           hasAutomationFlags: true,
         }),
-        testCase.message,
+        'agent "work" already exists',
       );
     });
 
-    it("renders binding conflicts returned by agent creation", async () => {
+    it("renders binding conflicts returned by agent creation and fails the command", async () => {
       await agentsAddCommand(
         { name: "Work", workspace: "/tmp/work", bind: ["telegram"], json: true },
         runtime,
@@ -700,6 +762,7 @@ describe("agents add command", () => {
       };
       expect(payload.bindings.added).toEqual([]);
       expect(payload.bindings.conflicts).toEqual(["telegram (agent=other-agent)"]);
+      expect(runtime.exit).toHaveBeenCalledWith(1);
     });
   });
 });

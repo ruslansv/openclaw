@@ -2,6 +2,7 @@ import { normalizeOptionalString } from "@openclaw/normalization-core/string-coe
 import { resolveAgentIdentity } from "../../agents/identity.js";
 import { resolveSessionModelRef } from "../../agents/session-model-ref.js";
 import { readConversationBindingRouteFacts } from "../../channels/conversation-binding-route-facts.js";
+import { scopeCommandTranscriptId } from "../../config/sessions/command-transcript.js";
 import { logVerbose } from "../../globals.js";
 import { getSessionBindingService } from "../../infra/outbound/session-binding-service.js";
 import {
@@ -13,7 +14,10 @@ import {
 } from "../../plugins/conversation-binding.js";
 import { withClaimingHookAdmission } from "../../plugins/hook-claim-admission.js";
 import { getGlobalPluginRegistry } from "../../plugins/hook-runner-global.js";
-import { resolveCommandAuthorization } from "../command-auth.js";
+import { createDeferredCore } from "../../shared/deferred.js";
+import { resolveCommandAuthorizationAsync } from "../command-auth.js";
+import { registerReplyDispatcherSettledTask } from "../dispatch-dispatcher.js";
+import { setReplyPayloadMetadata } from "../reply-payload.js";
 import type { ReplyPayload } from "../reply-payload.js";
 import {
   DispatchReplyOperationAbortedError,
@@ -25,8 +29,13 @@ import {
   loadAbortRuntime,
   loadFastApproveRuntime,
 } from "./dispatch-from-config.runtime-loaders.js";
+import {
+  captureDeliveredTranscriptMirror,
+  mirrorDeliveredReplyToTranscript,
+} from "./dispatch-from-config.transcript.js";
 import { DispatchSessionRefreshRequiredError } from "./dispatch-session-refresh-error.js";
 import { REPLY_ADMISSION_TICKET } from "./reply-admission-ticket.js";
+import { waitForReplyBarrierSettlement } from "./reply-run-registry.state.js";
 import { extractShortModelName } from "./response-prefix-template.js";
 import { assertPreparedConversationBindingRouteCurrent } from "./session-conversation-binding.js";
 
@@ -63,6 +72,7 @@ export async function prepareDispatchOperation(state: PrepareDispatchOperationCo
   if (!fastAbortResolver || !formatAbortReplyTextResolver) {
     throw new Error("abort runtime unavailable");
   }
+  const admissionTicket = params.replyOptions?.[REPLY_ADMISSION_TICKET];
   const finishFastCommand = async (fast: {
     payload?: ReplyPayload;
     reason: "fast_abort" | "before_dispatch_handled";
@@ -91,13 +101,38 @@ export async function prepareDispatchOperation(state: PrepareDispatchOperationCo
         modelFull: `${selectedModel.provider}/${selectedModel.model}`,
         thinkingLevel: modelSelection.thinkLevel ?? "off",
       };
+      const commandId = scopeCommandTranscriptId(
+        normalizeOptionalString(state.messageIdForHook),
+        state.hookState.inboundClaimContext,
+      );
+      const metadata =
+        sessionKey && commandId
+          ? {
+              sessionKey,
+              agentId: sessionAgentId,
+              expectedSessionId: sessionStoreEntry.entry?.sessionId,
+              commandText: ctx.commandText,
+              commandId,
+              text: fast.payload.text,
+              preferText: true,
+              idempotencyKey: `${fast.logKind}:${commandId}`,
+            }
+          : undefined;
       // Routed delivery owns its destination-scoped prefix. Direct dispatchers already own
       // their prefix, so seed that live context only when no cross-channel route is used.
-      const result = await state.routeReplyToOriginating(fast.payload, { responsePrefixContext });
+      const result = await state.routeReplyToOriginating(fast.payload, {
+        responsePrefixContext,
+        ...(metadata ? { mirror: false } : {}),
+      });
       if (result) {
         queuedFinal = result.ok;
         if (state.isRoutedReplyDelivered(result)) {
           routedFinalCount += 1;
+          await mirrorDeliveredReplyToTranscript({
+            metadata,
+            cfg,
+            waitForStopExchange: fast.reason === "fast_abort",
+          });
         }
         if (!result.ok) {
           logVerbose(
@@ -107,7 +142,44 @@ export async function prepareDispatchOperation(state: PrepareDispatchOperationCo
       } else {
         state.markInboundDedupeReplayUnsafe();
         params.replyOptions?.onModelSelected?.(modelSelection);
-        queuedFinal = dispatcher.sendFinalReply(fast.payload);
+        const captureToken = {};
+        const delivered = captureDeliveredTranscriptMirror({
+          dispatcher,
+          metadata,
+          captureToken,
+        });
+        setReplyPayloadMetadata(fast.payload, { finalDeliveryCapture: captureToken });
+        const sent = turnLedger.sendQueued("final", fast.payload);
+        queuedFinal = sent.queued;
+        if (sent.queued && sent.outcome) {
+          // The ticket already covers Stop's cancellation. Keep it past dispatch
+          // return until the direct acknowledgement is delivered and mirrored.
+          const stopSettlement =
+            fast.reason === "fast_abort" && metadata && admissionTicket
+              ? createDeferredCore()
+              : undefined;
+          if (stopSettlement) {
+            admissionTicket?.holdUntil(
+              waitForReplyBarrierSettlement(
+                stopSettlement.promise,
+                dispatcher.resolveFollowupAdmissionBarrierTimeoutPolicy?.(),
+              ),
+            );
+          }
+          registerReplyDispatcherSettledTask(dispatcher, async () => {
+            try {
+              if ((await sent.outcome) === "delivered") {
+                await mirrorDeliveredReplyToTranscript({
+                  metadata: delivered(),
+                  cfg,
+                  waitForStopExchange: fast.reason === "fast_abort",
+                });
+              }
+            } finally {
+              stopSettlement?.resolve();
+            }
+          });
+        }
       }
     } else if (suppressDelivery) {
       logVerbose(
@@ -165,7 +237,6 @@ export async function prepareDispatchOperation(state: PrepareDispatchOperationCo
   }
   // Own the session before plugin-bound handlers or message hooks can perform
   // work. Fast abort, fast approval, and inbound dedupe remain ahead of this gate.
-  const admissionTicket = params.replyOptions?.[REPLY_ADMISSION_TICKET];
   if (
     !state.activeRunSafeCommandTurn &&
     admissionTicket &&
@@ -268,7 +339,7 @@ export async function prepareDispatchOperation(state: PrepareDispatchOperationCo
       );
       // Bound native runtimes need the current owner decision, not stale bind-time identity.
       // The resolver folds internal operator.admin authority into this owner decision.
-      const bindingAuthorization = resolveCommandAuthorization({
+      const bindingAuthorization = await resolveCommandAuthorizationAsync({
         ctx,
         cfg,
         commandAuthorized: ctx.CommandAuthorized,
@@ -301,15 +372,11 @@ export async function prepareDispatchOperation(state: PrepareDispatchOperationCo
             state.trackDispatchLifecycleWork(claim);
             return await claim;
           })()
-        : (() => {
-            const pluginLoaded =
-              getGlobalPluginRegistry()?.plugins.some(
-                (plugin) => plugin.id === pluginOwnedBinding.pluginId && plugin.status === "loaded",
-              ) ?? false;
-            return pluginLoaded
-              ? ({ status: "no_handler" } as const)
-              : ({ status: "missing_plugin" } as const);
-          })();
+        : getGlobalPluginRegistry()?.plugins.some(
+              (plugin) => plugin.id === pluginOwnedBinding.pluginId && plugin.status === "loaded",
+            )
+          ? ({ status: "no_handler" } as const)
+          : ({ status: "missing_plugin" } as const);
       if (isPreDispatchOperationAborted()) {
         return { status: "complete" as const, result: finishReplyOperationAbortedDispatch() };
       }
@@ -336,12 +403,11 @@ export async function prepareDispatchOperation(state: PrepareDispatchOperationCo
             targetedClaimOutcome.status === "missing_plugin"
               ? "plugin-bound-fallback-missing-plugin"
               : "plugin-bound-fallback-no-handler";
-          const isUnmentionedGroupFallback =
+          const shouldSuppressUnmentionedFallback =
             (chatType === "group" || chatType === "channel") &&
             ctx.WasMentioned === false &&
-            !state.explicitCommandTurnCtx;
-          const shouldSuppressUnmentionedFallback =
-            isUnmentionedGroupFallback && ctx.GroupRequireMention !== false;
+            !state.explicitCommandTurnCtx &&
+            ctx.GroupRequireMention !== false;
           if (shouldSuppressUnmentionedFallback) {
             markIdle("plugin_binding_fallback_unmentioned");
             recordProcessed("completed", { reason: state.bindingState.pluginFallbackReason });

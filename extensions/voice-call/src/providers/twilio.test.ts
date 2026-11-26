@@ -1,4 +1,5 @@
 // Voice Call tests cover twilio plugin behavior.
+import { createHmac } from "node:crypto";
 import { expectDefined } from "openclaw/plugin-sdk/expect-runtime";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -11,6 +12,7 @@ vi.mock("./shared/guarded-json-api.js", async (importOriginal) => ({
   guardedJsonApiRequest: guardedJsonApiRequestMock,
 }));
 
+import { VoiceCallConfigSchema } from "../config.js";
 import type { WebhookContext } from "../types.js";
 import { TwilioProvider } from "./twilio.js";
 import { TwilioApiError } from "./twilio/api.js";
@@ -165,6 +167,130 @@ function configureTelephonyTwiMlFallback(params: { providerCallId: string; strea
 }
 
 describe("TwilioProvider", () => {
+  it.each(["leave-message", "hang-up"] as const)(
+    "requests asynchronous AMD for %s and parses its dedicated callback",
+    async (onMachine) => {
+      const provider = createProvider();
+      const apiRequest = createApiRequestMock(async () => ({ sid: "CA-amd", status: "queued" }));
+      (provider as unknown as { apiRequest: TwilioApiRequest }).apiRequest = apiRequest;
+      await provider.initiateCall({
+        callId: "call-amd",
+        from: "+14155550100",
+        to: "+14155550123",
+        webhookUrl: "https://example.ngrok.app/voice/webhook",
+        voicemail: VoiceCallConfigSchema.parse({
+          voicemail: {
+            detection: "twilio",
+            onMachine,
+            ...(onMachine === "hang-up"
+              ? {
+                  machineDetectionSpeechThresholdMs: 5500,
+                  machineDetectionSpeechEndThresholdMs: 1500,
+                  machineDetectionSilenceTimeoutMs: 8000,
+                  machineDetectionTimeoutMs: 59000,
+                }
+              : {}),
+          },
+        }).voicemail,
+      });
+      const body = new URLSearchParams(apiRequest.mock.calls[0]?.[1] as Record<string, string>);
+      expect(body.get("MachineDetection")).toBe(
+        onMachine === "leave-message" ? "DetectMessageEnd" : "Enable",
+      );
+      expect(body.get("AsyncAmd")).toBe("true");
+      expect(body.get("AsyncAmdStatusCallback")).toBe(
+        "https://example.ngrok.app/voice/webhook?callId=call-amd&type=amd",
+      );
+      expect(body.get("AsyncAmdStatusCallbackMethod")).toBe("POST");
+      expect(body.get("MachineDetectionSpeechThreshold")).toBe(
+        onMachine === "hang-up" ? "5500" : "6000",
+      );
+      expect(body.get("MachineDetectionSpeechEndThreshold")).toBe(
+        onMachine === "hang-up" ? "1500" : "1200",
+      );
+      expect(body.get("MachineDetectionSilenceTimeout")).toBe(
+        onMachine === "hang-up" ? "8000" : "5000",
+      );
+      expect(body.get("MachineDetectionTimeout")).toBe(onMachine === "hang-up" ? "59" : "30");
+      provider.setPublicUrl("https://example.ngrok.app/voice/webhook");
+      const log = vi.spyOn(console, "log").mockImplementation(() => {});
+      try {
+        for (const answeredBy of ["machine_start", "machine_end_other"]) {
+          const callbackUrl = expectDefined(body.get("AsyncAmdStatusCallback"), "AMD callback URL");
+          const rawBody = `CallSid=CA-amd&AnsweredBy=${answeredBy}`;
+          const signature = createHmac("sha1", "secret")
+            .update(`${callbackUrl}AnsweredBy${answeredBy}CallSidCA-amd`)
+            .digest("base64");
+          const context: WebhookContext = {
+            ...createContext(rawBody, { callId: "call-amd", type: "amd" }),
+            url: callbackUrl,
+            headers: { "x-twilio-signature": signature },
+          };
+          const verification = provider.verifyWebhook(context);
+          expect(verification.ok).toBe(true);
+          const result = provider.parseWebhookEvent(context, {
+            verifiedRequestKey: verification.verifiedRequestKey,
+          });
+          expect(result.events).toMatchObject([
+            { type: "call.amd", callId: "call-amd", answeredBy },
+          ]);
+          expect(result.providerResponseBody).toBe(
+            '<?xml version="1.0" encoding="UTF-8"?><Response></Response>',
+          );
+        }
+        expect(log.mock.calls.map(([message]) => message)).toEqual([
+          expect.stringMatching(
+            /^\[voice-call\] AMD classification callId=call-amd answeredBy=machine_start at=\d+$/,
+          ),
+          expect.stringMatching(
+            /^\[voice-call\] AMD classification callId=call-amd answeredBy=machine_end_other at=\d+$/,
+          ),
+        ]);
+      } finally {
+        log.mockRestore();
+      }
+    },
+  );
+
+  it("preserves terminal status callbacks carrying AnsweredBy", () => {
+    const provider = createProvider();
+    const result = provider.parseWebhookEvent(
+      createContext("CallSid=CA-finished&CallStatus=completed&AnsweredBy=machine_end_beep", {
+        callId: "finished",
+        type: "status",
+      }),
+    );
+    expect(result.events).toMatchObject([
+      { type: "call.ended", reason: "completed", answeredBy: "machine_end_beep" },
+    ]);
+  });
+
+  it("normalizes an initial inbound request without CallStatus for manager admission", () => {
+    const provider = createProvider();
+    const result = provider.parseWebhookEvent(
+      createContext("CallSid=CA-inbound&Direction=inbound&From=%2B15550000002&To=%2B15550000000"),
+    );
+    expect(result.events).toMatchObject([
+      { type: "call.initiated", providerCallId: "CA-inbound", direction: "inbound" },
+    ]);
+    expect(provider.parseWebhookEvent(createContext("Direction=inbound")).events).toEqual([]);
+  });
+
+  it("leaves carrier voicemail with Say followed by Hangup and no speech gather", async () => {
+    const provider = createProvider();
+    const apiRequest = createApiRequestMock();
+    (provider as unknown as { apiRequest: TwilioApiRequest }).apiRequest = apiRequest;
+    await provider.playMessageAndHangup({
+      callId: "voicemail",
+      providerCallId: "CA-message",
+      text: "Call back about A&B.",
+    });
+    const [endpoint, params] = expectDefined(apiRequest.mock.calls[0], "voicemail API request");
+    expect(endpoint).toBe("/Calls/CA-message.json");
+    expect(params.Twiml).toMatch(/<Say[^>]*>Call back about A&amp;B.<\/Say>\s*<Hangup\/>/);
+    expect(params.Twiml).not.toContain("<Gather");
+  });
+
   it("redacts turnToken query params from failed verification warnings", () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
 
@@ -515,6 +641,74 @@ describe("TwilioProvider", () => {
     expect(expectDefined(apiRequest.mock.calls[0], "Twilio API call")[1]).toMatchObject({
       Twiml: expect.stringContaining('action="https://example.ngrok.app/voice/twilio"'),
     });
+  });
+
+  it("keeps direct Say playback separate from conversation silence recovery", async () => {
+    const provider = new TwilioProvider({ accountSid: "AC123", authToken: "secret" });
+    guardedJsonApiRequestMock.mockResolvedValue({ sid: "CA-direct", status: "queued" });
+    await provider.initiateCall({
+      callId: "direct",
+      from: "+15550000000",
+      to: "+15550000001",
+      webhookUrl: "https://example.test/voice",
+    });
+    await provider.playTts({
+      callId: "direct",
+      providerCallId: "CA-direct",
+      text: "A&B",
+      voice: "alice",
+    });
+    const request = guardedJsonApiRequestMock.mock.calls.at(-1)?.[0];
+    expect(request.body.get("Twiml")).toBe(`<?xml version="1.0" encoding="UTF-8"?>
+<Response>
+  <Say voice="Polly.Joanna" language="en-US">A&amp;B</Say>
+  <Gather input="speech" speechTimeout="auto" action="https://example.test/voice?callId=direct" method="POST">
+    <Say>.</Say>
+  </Gather>
+</Response>`);
+  });
+
+  it("renews explicit listening with its language and turn token", async () => {
+    const provider = new TwilioProvider({ accountSid: "AC123", authToken: "secret" });
+    guardedJsonApiRequestMock.mockResolvedValue({ sid: "CA-listen", status: "queued" });
+    await provider.initiateCall({
+      callId: "listen",
+      from: "+15550000000",
+      to: "+15550000001",
+      webhookUrl: "https://example.test/voice",
+    });
+    await provider.startListening({
+      callId: "listen",
+      providerCallId: "CA-listen",
+      language: "es-ES",
+      turnToken: "turn-1",
+    });
+    const request = guardedJsonApiRequestMock.mock.calls.at(-1)?.[0];
+    const twiml = request.body.get("Twiml");
+    expect(twiml).toContain('timeout="120"');
+    expect(twiml).toContain('language="es-ES"');
+    expect(twiml).toContain("turnToken=turn-1");
+    const redirect = twiml.match(/<Redirect method="POST">([^<]+)<\/Redirect>/)?.[1];
+    expect(redirect).toBeDefined();
+    const url = new URL(String(redirect).replaceAll("&amp;", "&"));
+    const result = provider.parseWebhookEvent({
+      ...createContext("CallSid=CA-listen&CallStatus=in-progress&Direction=outbound-api"),
+      url: url.toString(),
+      query: Object.fromEntries(url.searchParams),
+    });
+    expect(result.events).toEqual([]);
+    expect(result.providerResponseBody).toContain('timeout="120"');
+    expect(result.providerResponseBody).toContain('language="es-ES"');
+    expect(result.providerResponseBody).toContain("turnToken=turn-1");
+    expect(result.providerResponseBody).not.toContain("<Pause");
+    for (const status of ["completed", "in-progress"]) {
+      const ended = provider.parseWebhookEvent({
+        ...createContext(`CallSid=CA-listen&CallStatus=${status}&Direction=outbound-api`),
+        url: url.toString(),
+        query: Object.fromEntries(url.searchParams),
+      });
+      expect(ended.providerResponseBody).not.toContain("<Gather");
+    }
   });
 
   it("uses a stable fallback dedupeKey for identical request payloads", () => {

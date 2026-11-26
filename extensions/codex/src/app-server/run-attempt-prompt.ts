@@ -5,7 +5,7 @@ import {
   formatErrorMessage,
   resolveAgentHarnessBeforePromptBuildResult,
 } from "openclaw/plugin-sdk/agent-harness-runtime";
-import { getSessionEntry } from "openclaw/plugin-sdk/session-store-runtime";
+import { getSessionEntryAsync } from "openclaw/plugin-sdk/session-store-runtime";
 import { asOptionalRecord } from "openclaw/plugin-sdk/string-coerce-runtime";
 import {
   buildCodexSystemPromptReport,
@@ -30,17 +30,14 @@ import type { CodexAttemptContext } from "./run-attempt-context.js";
 import { estimateCodexAppServerProjectedTurnTokens } from "./run-attempt-lifecycle.js";
 import { prependCurrentInboundContext } from "./run-attempt-state.js";
 import { rotateOversizedCodexAppServerStartupBinding } from "./startup-binding.js";
+import { buildContextEngineBinding } from "./thread-context-engine.js";
 import {
-  buildContextEngineBinding,
-  buildTurnCollaborationMode,
   codexDynamicToolsFingerprint,
   codexLegacyDynamicToolsFingerprint,
-} from "./thread-lifecycle.js";
+} from "./thread-fingerprints.js";
+import { resolveCodexProjectionStartupBinding } from "./thread-restricted-resume.js";
 import { hasCodexMirrorOrigin } from "./transcript-mirror-attestation.js";
-import {
-  buildCodexHistoryProvenancePrefix,
-  buildCodexParentLocalInstructions,
-} from "./turn-params.js";
+import { buildCodexHistoryProvenancePrefix, buildTurnCollaborationMode } from "./turn-params.js";
 import { readMirrorIdentity } from "./upstream-prompt-provenance.js";
 
 export async function prepareCodexAttemptPrompt(context: CodexAttemptContext) {
@@ -81,17 +78,22 @@ export async function prepareCodexAttemptPrompt(context: CodexAttemptContext) {
     sandbox,
   } = connection;
   const { toolBridge } = attemptTools;
+  const availableToolNames = () =>
+    flattenCodexDynamicToolFunctions(toolBridge.availableSpecs)
+      .map((tool) => tool.name)
+      .filter(isNonEmptyString);
   const nativeHistoryProvenancePrefix =
     params.trigger === "user" ? buildCodexHistoryProvenancePrefix(params) : undefined;
   const forkedSession =
     !mutable.startupBinding?.threadId && params.sessionTarget
-      ? getSessionEntry({
+      ? await getSessionEntryAsync({
           ...params.sessionTarget,
           sessionKey: contextSessionKey,
           hydrateSkillPromptRefs: false,
           readConsistency: "latest",
         })
       : undefined;
+  connection.assertCurrent();
   // A copied spawn transcript promises completed tool evidence to this child.
   const preserveForkedToolResults = Boolean(
     forkedSession?.sessionId === params.sessionId &&
@@ -161,10 +163,11 @@ export async function prepareCodexAttemptPrompt(context: CodexAttemptContext) {
   };
   const applyContinuityProjection = async (messages: typeof historyState.messages) => {
     const projection = await projectContextEngineAssemblyForCodex({
-      assembledMessages: messages,
+      assembledMessages: [...messages, ...(params.continuation?.messages ?? [])],
       prompt: params.prompt,
       maxRenderedContextChars: codexContinuityProjectionMaxChars,
       toolPayloadMode:
+        params.continuation ||
         params.pluginRuntimeRefreshMessages ||
         preserveForkedToolResults ||
         mutable.rotatedForByteLimit
@@ -173,6 +176,7 @@ export async function prepareCodexAttemptPrompt(context: CodexAttemptContext) {
       ...(mutable.rotatedForByteLimit ? { maxHistoricalImageBytes: 0 } : {}),
       prepareFileContext,
       currentUserTurnIdempotencyKey,
+      currentUserMessage: admittedMessage,
     });
     assertProjectionCurrent();
     contextImageGroups = projection.imageGroups ?? [];
@@ -180,6 +184,10 @@ export async function prepareCodexAttemptPrompt(context: CodexAttemptContext) {
     promptState.promptContextRange = projection.promptContextRange;
     promptState.noEngineContinuityProjectionApplied = true;
   };
+  let preparedBootstrapProjection:
+    | (() => ReturnType<typeof projectContextEngineAssemblyForCodex>)
+    | undefined;
+  let contextEngineBootstrapPromptApplied = false;
   const applyActiveContextEngineProjection = async (
     decisionStartupBinding: typeof mutable.startupBinding,
   ) => {
@@ -193,11 +201,7 @@ export async function prepareCodexAttemptPrompt(context: CodexAttemptContext) {
         sessionKey: contextSessionKey,
         messages: historyState.messages,
         tokenBudget: effectiveContextTokenBudget,
-        availableTools: new Set(
-          flattenCodexDynamicToolFunctions(toolBridge.availableSpecs)
-            .map((tool) => tool.name)
-            .filter(isNonEmptyString),
-        ),
+        availableTools: new Set(availableToolNames()),
         citationsMode: params.config?.memory?.citations,
         sandboxed: sandbox?.enabled === true,
         modelId: effectiveRuntimeModelId,
@@ -216,35 +220,44 @@ export async function prepareCodexAttemptPrompt(context: CodexAttemptContext) {
       const contextEngineProjection = readContextEngineThreadBootstrapProjection(
         assembled.contextProjection,
       );
-      const projectionDecision = contextEngineProjection
-        ? resolveContextEngineBootstrapProjectionDecision({
-            startupBinding: decisionStartupBinding,
-            expectedBinding: buildContextEngineBinding(
-              { ...runtimeParams },
-              contextEngineProjection,
-            ),
-            projection: contextEngineProjection,
-            dynamicToolsFingerprint: codexDynamicToolsFingerprint(toolBridge.specs),
-            legacyDynamicToolsFingerprint: codexLegacyDynamicToolsFingerprint(toolBridge.specs),
-          })
-        : { project: true, reason: "per-turn-projection" };
-      const projection = await projectContextEngineAssemblyForCodex({
-        assembledMessages: assembled.messages,
-        prompt: params.prompt,
-        systemPromptAddition: assembled.systemPromptAddition,
-        maxRenderedContextChars: codexContextProjectionMaxChars,
-        toolPayloadMode:
-          contextEngineProjection ||
-          params.pluginRuntimeRefreshMessages ||
-          preserveForkedToolResults ||
-          mutable.rotatedForByteLimit
-            ? "preserve"
-            : "elide",
-        ...(mutable.rotatedForByteLimit ? { maxHistoricalImageBytes: 0 } : {}),
-        ...(projectionDecision.project ? { prepareFileContext } : {}),
-        currentUserTurnIdempotencyKey,
-      });
+      const projectionDecision =
+        contextEngineProjection && !params.continuation
+          ? resolveContextEngineBootstrapProjectionDecision({
+              startupBinding: decisionStartupBinding,
+              expectedBinding: buildContextEngineBinding(
+                { ...runtimeParams },
+                contextEngineProjection,
+              ),
+              projection: contextEngineProjection,
+              dynamicToolsFingerprint: codexDynamicToolsFingerprint(toolBridge.specs),
+              legacyDynamicToolsFingerprint: codexLegacyDynamicToolsFingerprint(toolBridge.specs),
+            })
+          : { project: true, reason: "per-turn-projection" };
+      const renderProjection = (includeAttachments: boolean) =>
+        projectContextEngineAssemblyForCodex({
+          assembledMessages: [...assembled.messages, ...(params.continuation?.messages ?? [])],
+          prompt: params.prompt,
+          systemPromptAddition: assembled.systemPromptAddition,
+          maxRenderedContextChars: codexContextProjectionMaxChars,
+          toolPayloadMode:
+            contextEngineProjection ||
+            params.continuation ||
+            params.pluginRuntimeRefreshMessages ||
+            preserveForkedToolResults ||
+            mutable.rotatedForByteLimit
+              ? "preserve"
+              : "elide",
+          ...(mutable.rotatedForByteLimit ? { maxHistoricalImageBytes: 0 } : {}),
+          ...(includeAttachments ? { prepareFileContext } : {}),
+          currentUserTurnIdempotencyKey,
+          currentUserMessage: admittedMessage,
+        });
+      const projection = await renderProjection(projectionDecision.project);
       assertProjectionCurrent();
+      preparedBootstrapProjection = contextEngineProjection
+        ? () => renderProjection(true)
+        : undefined;
+      contextEngineBootstrapPromptApplied = projectionDecision.project;
       contextImageGroups = projectionDecision.project ? (projection.imageGroups ?? []) : [];
       embeddedAgentLog.info("codex app-server context-engine projection decision", {
         sessionId: params.sessionId,
@@ -276,6 +289,7 @@ export async function prepareCodexAttemptPrompt(context: CodexAttemptContext) {
     } catch (assembleErr) {
       if (
         assembleErr instanceof CodexContextAttachmentError ||
+        params.continuation ||
         params.pluginRuntimeRefreshMessages
       ) {
         throw assembleErr;
@@ -288,7 +302,11 @@ export async function prepareCodexAttemptPrompt(context: CodexAttemptContext) {
   };
   if (activeContextEngine) {
     await applyActiveContextEngineProjection(
-      runtime.nativeToolSurfaceEnabled ? mutable.startupBinding : undefined,
+      resolveCodexProjectionStartupBinding({
+        params,
+        binding: mutable.startupBinding,
+        nativeToolSurfaceEnabled: runtime.nativeToolSurfaceEnabled,
+      }),
     );
   }
   // Refresh changes the transport prompt, but retains the admitted request's recorder.
@@ -312,10 +330,7 @@ export async function prepareCodexAttemptPrompt(context: CodexAttemptContext) {
       bootstrapContextRunKind: params.bootstrapContextRunKind,
       toolAuthority: {
         fingerprint: params.toolAuthorityFingerprint,
-        activeToolNames: () =>
-          flattenCodexDynamicToolFunctions(toolBridge.availableSpecs)
-            .map((tool) => tool.name)
-            .filter(isNonEmptyString),
+        activeToolNames: availableToolNames,
         // Shipped prompt-hook capabilities revalidate synchronously after awaits.
         assertActive: connection.assertLegacyCurrent,
       },
@@ -436,39 +451,33 @@ export async function prepareCodexAttemptPrompt(context: CodexAttemptContext) {
     codexTurnPromptText: decorateCodexTurnPromptText(firstPromptBuild),
   };
   let parentLocalEgress = false;
-  const parentLocalContext = {
-    personaInstructions: workspaceBootstrapContext.personaInstructions,
-    memoryInstructions: workspaceBootstrapContext.memoryInstructions,
-  };
-  // Observability view of the whole developer surface the model sees (reports,
-  // trajectory, size estimates). The lifecycle receives the generic policy and the
-  // refreshable instructions separately; joining them here must never feed thread requests.
+  let inferenceInstructions: string | undefined;
+  // Diagnostics reuse the exact registered relay text, not a second rendering.
+  // This projection is not the full provider prompt and never feeds native requests.
   const buildRenderedCodexDeveloperInstructions = () =>
-    joinPresentSections(
-      turnState.promptBuild.developerInstructions,
-      parentLocalEgress ? undefined : refreshableInstructions,
-      (parentLocalEgress
-        ? buildCodexParentLocalInstructions(params, { ...parentLocalContext, skillsInstructions })
-        : buildTurnCollaborationMode(params).settings.developer_instructions) ?? undefined,
-    );
-  const rebuildCodexPromptBuildFromCurrentProjection = async () => {
-    turnState.promptBuild = await buildPromptFromCurrentInputs();
-    turnState.codexTurnPromptText = decorateCodexTurnPromptText(turnState.promptBuild);
-  };
-  const rebuildCodexTurnPromptTextFromCurrentProjection = async () => {
+    inferenceInstructions !== undefined
+      ? joinPresentSections(turnState.promptBuild.developerInstructions, inferenceInstructions)
+      : joinPresentSections(
+          turnState.promptBuild.developerInstructions,
+          refreshableInstructions,
+          buildTurnCollaborationMode(params).settings.developer_instructions ?? undefined,
+        );
+  const rebuildCodexPromptBuildFromCurrentProjection = async (preserveInstructions = false) => {
     const nextPromptBuild = await buildPromptFromCurrentInputs();
-    turnState.promptBuild = {
-      ...turnState.promptBuild,
-      prompt: nextPromptBuild.prompt,
-      promptInputRange: nextPromptBuild.promptInputRange,
-    };
+    turnState.promptBuild = preserveInstructions
+      ? {
+          ...turnState.promptBuild,
+          prompt: nextPromptBuild.prompt,
+          promptInputRange: nextPromptBuild.promptInputRange,
+        }
+      : nextPromptBuild;
     turnState.codexTurnPromptText = decorateCodexTurnPromptText(nextPromptBuild);
   };
-  const selectNewerVisibleHistoryAfterBinding = (
+  const applyResumeStaleBindingContinuityProjection = async (
     binding: NonNullable<typeof mutable.startupBinding>,
   ) => {
     const cutoff = Date.parse(binding.historyCoveredThrough ?? "");
-    return historyState.messages.filter((message) => {
+    const newerVisibleMessages = historyState.messages.filter((message) => {
       if (
         message.role !== "user" &&
         message.role !== "assistant" &&
@@ -495,31 +504,30 @@ export async function prepareCodexAttemptPrompt(context: CodexAttemptContext) {
         timestamp > (Number.isFinite(cutoff) ? cutoff : 0)
       );
     });
-  };
-  const applyResumeStaleBindingContinuityProjection = async (
-    binding: NonNullable<typeof mutable.startupBinding>,
-  ) => {
-    const newerVisibleMessages = selectNewerVisibleHistoryAfterBinding(binding);
     if (newerVisibleMessages.length === 0) {
       return false;
     }
     await applyContinuityProjection(newerVisibleMessages);
     return true;
   };
+  let staleBindingContinuityForcedFreshStart = false;
+  let inactiveThreadBootstrapBindingForcedFreshStart =
+    connection.initialInactiveThreadBootstrapBindingForcedFreshStart;
   const precomputeNoContextEngineStaleBindingProjection = async () => {
-    promptState.precomputedStaleBindingContinuityProjectionApplied = false;
-    promptState.staleBindingContinuityForcedFreshStart = false;
     const binding = mutable.startupBinding;
-    if (activeContextEngine || !binding?.threadId || binding.pendingSupervisionBranch) {
+    if (
+      activeContextEngine ||
+      params.continuation ||
+      !binding?.threadId ||
+      binding.pendingSupervisionBranch
+    ) {
       return false;
     }
     if (isInactiveThreadBootstrapBinding(binding)) {
-      promptState.inactiveThreadBootstrapBindingForcedFreshStart = true;
+      inactiveThreadBootstrapBindingForcedFreshStart = true;
       return false;
     }
-    const projected = await applyResumeStaleBindingContinuityProjection(binding);
-    promptState.precomputedStaleBindingContinuityProjectionApplied = projected;
-    return projected;
+    return await applyResumeStaleBindingContinuityProjection(binding);
   };
   const applyNoContextEngineContinuityProjection = async (
     action: "started" | "resumed" | "forked",
@@ -538,16 +546,38 @@ export async function prepareCodexAttemptPrompt(context: CodexAttemptContext) {
             (message.role === "assistant" &&
               message.content.some((part) => part.type === "text" && part.text.trim())))),
     );
-    if (activeContextEngine || (!hasContinuity && !params.pluginRuntimeRefreshMessages?.length)) {
+    if (activeContextEngine) {
+      if (
+        action !== "started" ||
+        contextEngineBootstrapPromptApplied ||
+        !preparedBootstrapProjection
+      ) {
+        return false;
+      }
+      // Policy can select a successor after assembly chose native reuse. Replay that
+      // admitted snapshot, including attachments, without another engine assembly.
+      const projection = await preparedBootstrapProjection();
+      assertProjectionCurrent();
+      contextImageGroups = projection.imageGroups ?? [];
+      promptState.promptText = projection.promptText;
+      promptState.promptContextRange = projection.promptContextRange;
+      contextEngineBootstrapPromptApplied = true;
+      return true;
+    }
+    if (params.continuation) {
+      await applyContinuityProjection(action === "started" ? historyState.messages : []);
+      return true;
+    }
+    if (!hasContinuity && !params.pluginRuntimeRefreshMessages?.length) {
       return false;
     }
-    if (action === "resumed" && promptState.precomputedStaleBindingContinuityProjectionApplied) {
+    if (action === "resumed" && precomputedStaleBindingContinuityProjectionApplied) {
       return true;
     }
-    if (action === "started" && promptState.staleBindingContinuityForcedFreshStart) {
+    if (action === "started" && staleBindingContinuityForcedFreshStart) {
       return true;
     }
-    if (action === "started" && promptState.inactiveThreadBootstrapBindingForcedFreshStart) {
+    if (action === "started" && inactiveThreadBootstrapBindingForcedFreshStart) {
       return false;
     }
     if (action === "resumed" && binding) {
@@ -559,7 +589,9 @@ export async function prepareCodexAttemptPrompt(context: CodexAttemptContext) {
     }
     return false;
   };
-  if (await precomputeNoContextEngineStaleBindingProjection()) {
+  const precomputedStaleBindingContinuityProjectionApplied =
+    await precomputeNoContextEngineStaleBindingProjection();
+  if (precomputedStaleBindingContinuityProjectionApplied) {
     await rebuildCodexPromptBuildFromCurrentProjection();
   }
   const rotateStartupBindingForProjectedTurn = async () => {
@@ -591,12 +623,12 @@ export async function prepareCodexAttemptPrompt(context: CodexAttemptContext) {
     if (mutable.startupBinding?.threadId) {
       return;
     }
-    promptState.inactiveThreadBootstrapBindingForcedFreshStart = hadInactiveThreadBootstrapBinding;
-    promptState.staleBindingContinuityForcedFreshStart =
-      promptState.precomputedStaleBindingContinuityProjectionApplied &&
-      !promptState.inactiveThreadBootstrapBindingForcedFreshStart;
+    inactiveThreadBootstrapBindingForcedFreshStart = hadInactiveThreadBootstrapBinding;
+    staleBindingContinuityForcedFreshStart =
+      precomputedStaleBindingContinuityProjectionApplied &&
+      !inactiveThreadBootstrapBindingForcedFreshStart;
     if (
-      promptState.staleBindingContinuityForcedFreshStart ||
+      staleBindingContinuityForcedFreshStart ||
       (!activeContextEngine && mutable.rotatedForByteLimit)
     ) {
       await applyContinuityProjection(historyState.messages);
@@ -643,12 +675,14 @@ export async function prepareCodexAttemptPrompt(context: CodexAttemptContext) {
         workspaceReferencesIncluded = include;
       }
     },
-    setParentLocalEgress: () => {
-      parentLocalEgress = true;
+    setInferenceInstructions: (instructions: string) => {
+      inferenceInstructions = instructions;
+      parentLocalEgress = !usesSupervisionConnection;
       Object.assign(systemPromptReport, buildSystemPromptReport(!workspaceReferencesIncluded));
     },
     buildRenderedCodexDeveloperInstructions,
-    rebuildCodexTurnPromptTextFromCurrentProjection,
+    rebuildCodexTurnPromptTextFromCurrentProjection: () =>
+      rebuildCodexPromptBuildFromCurrentProjection(true),
     applyNoContextEngineContinuityProjection,
     systemPromptReport,
   };

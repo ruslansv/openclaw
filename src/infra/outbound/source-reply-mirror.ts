@@ -46,6 +46,8 @@ type SourceReplyTranscriptMirrorParams = {
   sourceReplyFinal?: boolean;
   toolCallId?: string;
   deliveredPayload?: unknown;
+  /** Actual local delivery content; absent for legacy Gateway request projections. */
+  deliveredPayloads?: readonly ReplyPayload[];
   replyToIsExplicit?: boolean;
 };
 
@@ -81,10 +83,6 @@ type SourceReplyThreadPlacement = "match" | "mismatch" | "unknown";
 
 function resolveSourceReplyTarget(params: Record<string, unknown>): string | undefined {
   return readTrimmedStringAlias(params, ["target", "to", "channelId", "chatId"]);
-}
-
-function resolveSourceReplyThreadId(params: SourceReplyTranscriptMirrorParams): string | undefined {
-  return readTrimmedStringAlias(params.actionParams, ["threadId", "messageThreadId"]);
 }
 
 function resolveDeliveryReceipt(
@@ -150,33 +148,10 @@ function resolveSourceReplyThreadPlacement(
   return currentThreadId ? "unknown" : "match";
 }
 
-function resolveThreadedSourceTarget(
+/** Arms the fail-closed state before a terminal source reply can reach a provider. */
+export async function beginTerminalSourceReplyDelivery(
   params: SourceReplyTranscriptMirrorParams,
-  requestedTarget: string,
-): string {
-  const threadId = resolveSourceReplyThreadId(params);
-  if (!threadId) {
-    return requestedTarget;
-  }
-  return (
-    normalizeOptionalString(
-      getChannelPlugin(params.channel as ChannelId)?.threading?.resolveCurrentChannelId?.({
-        to: requestedTarget,
-        threadId,
-      }),
-    ) ?? requestedTarget
-  );
-}
-
-function resolveCurrentSourceTurnId(
-  toolContext: InternalChannelThreadingToolContext | undefined,
-): string | undefined {
-  return normalizeOptionalString(toolContext?.currentSourceTurnId);
-}
-
-function resolveTerminalSourceReplyDeliveryReceipt(
-  params: SourceReplyTranscriptMirrorParams,
-): TerminalSourceReplyDeliveryReceipt | undefined {
+): Promise<TerminalSourceReplyDeliveryStart> {
   const toolCallId = normalizeOptionalString(params.toolCallId);
   if (params.sourceReplyFinal !== true) {
     return undefined;
@@ -187,30 +162,20 @@ function resolveTerminalSourceReplyDeliveryReceipt(
   if (!params.sessionId || !isCurrentSourceConversation(params)) {
     return undefined;
   }
-  const sourceTurnId = resolveCurrentSourceTurnId(params.toolContext);
+  const sourceTurnId = normalizeOptionalString(params.toolContext?.currentSourceTurnId);
   if (!sourceTurnId) {
     return undefined;
   }
   const agentId = params.agentId ?? resolveAgentIdFromSessionKey(params.sessionKey);
   // Agent admission promotes legacy aliases before the run starts. The signed
   // runtime session key therefore owns both the active claim and transcript.
-  return {
+  const receipt: TerminalSourceReplyDeliveryReceipt = {
     sessionId: params.sessionId,
     sessionKey: params.sessionKey,
     sourceTurnId,
     storePath: resolveSessionStorePathCore(params.cfg.session?.store, { agentId }),
     toolCallId,
   };
-}
-
-/** Arms the fail-closed state before a terminal source reply can reach a provider. */
-export async function beginTerminalSourceReplyDelivery(
-  params: SourceReplyTranscriptMirrorParams,
-): Promise<TerminalSourceReplyDeliveryStart> {
-  const receipt = resolveTerminalSourceReplyDeliveryReceipt(params);
-  if (!receipt) {
-    return undefined;
-  }
   const result = await beginRestartRecoveryTerminalDelivery(receipt);
   if (result === "not-applicable") {
     return undefined;
@@ -251,15 +216,10 @@ export async function reconcileTerminalSourceReplyDelivery(params: {
     await cancelRestartRecoveryTerminalDelivery(params.receipt);
     return "not-delivered";
   }
+  const deliveredMirror = { ...params.mirror, deliveredPayload: params.deliveredPayload };
   if (
-    !matchesDeliveredSourceTargets(
-      { ...params.mirror, deliveredPayload: params.deliveredPayload },
-      deliveryFact,
-    ) ||
-    !isExactCurrentSourceConversation({
-      ...params.mirror,
-      deliveredPayload: params.deliveredPayload,
-    })
+    !matchesDeliveredSourceTargets(deliveredMirror, deliveryFact) ||
+    !isCurrentSourceConversation(deliveredMirror, true)
   ) {
     return "not-source";
   }
@@ -267,25 +227,9 @@ export async function reconcileTerminalSourceReplyDelivery(params: {
   return "delivered";
 }
 
-function resolveTranscriptMirrorIdempotencyKey(params: {
-  idempotencyKey?: string;
-  sourceReplyFinal?: boolean;
-  sourceTurnId?: string;
-}): string | undefined {
-  if (params.sourceReplyFinal !== true || !params.idempotencyKey || !params.sourceTurnId) {
-    return params.idempotencyKey;
-  }
-  // Progress and terminal mirrors may share provider idempotency. Transcript
-  // receipts need distinct keys so a progress row cannot mask the terminal marker.
-  return `${params.idempotencyKey}:terminal-receipt:${params.sourceTurnId}`;
-}
-
 function hasCurrentSourceContext(params: SourceReplyTranscriptMirrorParams): boolean {
-  if (!params.sessionKey?.trim()) {
-    return false;
-  }
   const toolContext = params.toolContext;
-  if (!toolContext) {
+  if (!params.sessionKey?.trim() || !toolContext) {
     return false;
   }
   const accountId = normalizeOptionalString(params.accountId);
@@ -299,15 +243,15 @@ function hasCurrentSourceContext(params: SourceReplyTranscriptMirrorParams): boo
     }
   }
   const currentChannel = normalizeOptionalLowercaseString(toolContext.currentChannelProvider);
-  if (!currentChannel || currentChannel !== normalizeOptionalLowercaseString(params.channel)) {
-    return false;
-  }
-  return true;
+  return Boolean(
+    currentChannel && currentChannel === normalizeOptionalLowercaseString(params.channel),
+  );
 }
 
 function matchesCurrentSourceTarget(
   params: SourceReplyTranscriptMirrorParams,
   threadPlacement: SourceReplyThreadPlacement,
+  targetMode: "send" | "reply" = "send",
 ): boolean {
   const toolContext = params.toolContext;
   if (!toolContext) {
@@ -317,7 +261,7 @@ function matchesCurrentSourceTarget(
     normalizeOptionalString(toolContext.currentMessagingTarget),
     normalizeOptionalString(toolContext.currentChannelId),
   ].filter((target): target is string => Boolean(target));
-  if (currentTargets.length === 0) {
+  if (currentTargets.length === 0 && targetMode === "send") {
     return false;
   }
   const requestedTarget = resolveSourceReplyTarget(params.actionParams);
@@ -327,7 +271,18 @@ function matchesCurrentSourceTarget(
   if (threadPlacement === "mismatch") {
     return false;
   }
-  const threadedTarget = resolveThreadedSourceTarget(params, requestedTarget);
+  const threadId =
+    targetMode === "send"
+      ? readTrimmedStringAlias(params.actionParams, ["threadId", "messageThreadId"])
+      : undefined;
+  const threadedTarget = threadId
+    ? (normalizeOptionalString(
+        getChannelPlugin(params.channel as ChannelId)?.threading?.resolveCurrentChannelId?.({
+          to: requestedTarget,
+          threadId,
+        }),
+      ) ?? requestedTarget)
+    : requestedTarget;
   const plugin = getChannelPlugin(params.channel as ChannelId);
   const matchesToolContextTarget = plugin?.threading?.matchesToolContextTarget;
   if (
@@ -344,13 +299,19 @@ function matchesCurrentSourceTarget(
   ) {
     return true;
   }
+  const normalize = (target: string) =>
+    normalizeTargetForProvider(params.channel, target, plugin) ??
+    (targetMode === "reply" ? target : undefined);
   const normalizedTargets = new Set(
-    [requestedTarget, threadedTarget]
-      .map((target) => normalizeTargetForProvider(params.channel, target, plugin))
-      .filter((target): target is string => Boolean(target)),
+    (targetMode === "reply" ? [requestedTarget] : [requestedTarget, threadedTarget])
+      .map(normalize)
+      .filter(
+        (target): target is string =>
+          target !== undefined && (targetMode === "reply" || Boolean(target)),
+      ),
   );
   return currentTargets.some((target) => {
-    const normalized = normalizeTargetForProvider(params.channel, target, plugin);
+    const normalized = normalize(target);
     return normalized !== undefined && normalizedTargets.has(normalized);
   });
 }
@@ -390,30 +351,21 @@ function matchesDeliveredSourceTargets(
 
 function isCurrentSourceConversation(
   params: SourceReplyTranscriptMirrorParams,
+  requireExactThread = false,
 ): params is MirrorableSourceReplyTranscriptParams {
   // Polls share the send target contract. Transcript mirroring stays send-only
   // because poll params carry no message text to mirror.
-  if (params.action !== "send" && params.action !== "poll") {
-    return false;
-  }
-  if (!hasCurrentSourceContext(params)) {
+  if ((params.action !== "send" && params.action !== "poll") || !hasCurrentSourceContext(params)) {
     return false;
   }
   const threadPlacement = resolveSourceReplyThreadPlacement(
     params,
     resolveChannelThreadAddressing(params.channel),
   );
-  return matchesCurrentSourceTarget(params, threadPlacement);
-}
-
-function isExactCurrentSourceConversation(
-  params: SourceReplyTranscriptMirrorParams,
-): params is MirrorableSourceReplyTranscriptParams {
-  const threadPlacement = resolveSourceReplyThreadPlacement(
-    params,
-    resolveChannelThreadAddressing(params.channel),
+  return (
+    (!requireExactThread || threadPlacement === "match") &&
+    matchesCurrentSourceTarget(params, threadPlacement)
   );
-  return threadPlacement === "match" && isCurrentSourceConversation(params);
 }
 
 type SourceReplyMatch = boolean | (() => Promise<boolean>);
@@ -508,7 +460,7 @@ function resolveDeliveredCurrentSourceReply(
       // Send variants share destination proof, not transcript or restart-receipt ownership.
       return (
         (isMessageToolSendActionName(params.action) || params.action === "poll") &&
-        isExactCurrentSourceConversation({ ...params, action: "send" })
+        isCurrentSourceConversation({ ...params, action: "send" }, true)
       );
   }
 }
@@ -549,27 +501,8 @@ function isDeliveredCurrentSourceReplyAction(params: SourceReplyTranscriptMirror
   // Delegate equivalence to the channel plugin first so provider-normalized
   // forms (for example `C123` vs `channel:C123`) are recognized like sends.
   const requestedTarget = resolveSourceReplyTarget(params.actionParams);
-  if (requestedTarget) {
-    const channelPlugin = getChannelPlugin(params.channel as ChannelId);
-    const matchesToolContextTarget = channelPlugin?.threading?.matchesToolContextTarget;
-    if (!matchesToolContextTarget?.({ target: requestedTarget, toolContext })) {
-      const currentTargets = [
-        normalizeOptionalString(toolContext.currentMessagingTarget),
-        normalizeOptionalString(toolContext.currentChannelId),
-      ].filter((target): target is string => Boolean(target));
-      const normalizedTarget =
-        normalizeTargetForProvider(params.channel, requestedTarget, channelPlugin) ??
-        requestedTarget;
-      if (
-        !currentTargets.some(
-          (target) =>
-            (normalizeTargetForProvider(params.channel, target, channelPlugin) ?? target) ===
-            normalizedTarget,
-        )
-      ) {
-        return false;
-      }
-    }
+  if (requestedTarget && !matchesCurrentSourceTarget(params, "match", "reply")) {
+    return false;
   }
   const repliedToMessageId = normalizeMessageIdValue(
     params.action === "react"
@@ -580,6 +513,11 @@ function isDeliveredCurrentSourceReplyAction(params: SourceReplyTranscriptMirror
   return Boolean(repliedToMessageId && currentMessageId && repliedToMessageId === currentMessageId);
 }
 
+/** Selects the source mirror before dispatch under the same requested-route policy as settlement. */
+export function ownsSourceReplyTranscript(params: SourceReplyTranscriptMirrorParams): boolean {
+  return isCurrentSourceConversation(params, params.sourceReplyFinal === true);
+}
+
 /** Mirrors successful outbound source replies into the owning session transcript. */
 export async function mirrorDeliveredSourceReplyToTranscript(
   params: SourceReplyTranscriptMirrorParams,
@@ -587,45 +525,38 @@ export async function mirrorDeliveredSourceReplyToTranscript(
   const deliveryFact = projectPluginMessageDeliveryFact(params.deliveredPayload);
   if (
     (deliveryFact && (deliveryFact.status !== "settled" || deliveryFact.partialDelivery)) ||
-    !matchesDeliveredSourceTargets(params, deliveryFact)
+    !matchesDeliveredSourceTargets(params, deliveryFact) ||
+    !isCurrentSourceConversation(params, params.sourceReplyFinal === true)
   ) {
     return false;
   }
-  const threadPlacement = resolveSourceReplyThreadPlacement(
-    params,
-    resolveChannelThreadAddressing(params.channel),
-  );
-  if (!isCurrentSourceConversation(params)) {
-    return false;
-  }
-  if (params.sourceReplyFinal === true && threadPlacement !== "match") {
-    return false;
-  }
 
-  const plan = createOutboundPayloadPlan([
-    {
-      text:
-        readTrimmedStringAlias(params.actionParams, ["message", "content", "text", "caption"]) ??
-        "",
-      mediaUrl: readTrimmedStringAlias(params.actionParams, [
-        "mediaUrl",
-        "media",
-        "path",
-        "filePath",
-        "fileUrl",
-      ]),
-      mediaUrls: normalizeOptionalTrimmedStringList(params.actionParams.mediaUrls),
-      presentation: params.actionParams.presentation as ReplyPayload["presentation"],
-      interactive: params.actionParams.interactive as ReplyPayload["interactive"],
-      channelData: params.actionParams.channelData as ReplyPayload["channelData"],
-      location: normalizeOutboundLocation(params.actionParams.location),
-    },
-  ]);
+  const plan = createOutboundPayloadPlan(
+    params.deliveredPayloads ?? [
+      {
+        text:
+          readTrimmedStringAlias(params.actionParams, ["message", "content", "text", "caption"]) ??
+          "",
+        mediaUrl: readTrimmedStringAlias(params.actionParams, [
+          "mediaUrl",
+          "media",
+          "path",
+          "filePath",
+          "fileUrl",
+        ]),
+        mediaUrls: normalizeOptionalTrimmedStringList(params.actionParams.mediaUrls),
+        presentation: params.actionParams.presentation as ReplyPayload["presentation"],
+        interactive: params.actionParams.interactive as ReplyPayload["interactive"],
+        channelData: params.actionParams.channelData as ReplyPayload["channelData"],
+        location: normalizeOutboundLocation(params.actionParams.location),
+      },
+    ],
+  );
   const mirror = projectOutboundPayloadPlanForMirror(plan);
   if (!mirror.text && mirror.mediaUrls.length === 0) {
     return false;
   }
-  const sourceTurnId = resolveCurrentSourceTurnId(params.toolContext);
+  const sourceTurnId = normalizeOptionalString(params.toolContext?.currentSourceTurnId);
   const writerFence = getOwnedSessionTranscriptWriterFence({ sessionKey: params.sessionKey });
   const result = await appendAssistantMessageToSessionTranscript({
     agentId: params.agentId,
@@ -637,11 +568,12 @@ export async function mirrorDeliveredSourceReplyToTranscript(
     ...(writerFence ? { expectedWriterRunId: writerFence.expectedWriterRunId } : {}),
     text: mirror.text,
     mediaUrls: mirror.mediaUrls.length ? mirror.mediaUrls : undefined,
-    idempotencyKey: resolveTranscriptMirrorIdempotencyKey({
-      idempotencyKey: params.idempotencyKey,
-      sourceReplyFinal: params.sourceReplyFinal,
-      sourceTurnId,
-    }),
+    // Progress and terminal mirrors may share provider idempotency. Keep their transcript
+    // receipts distinct so a progress row cannot mask the terminal marker.
+    idempotencyKey:
+      params.sourceReplyFinal === true && params.idempotencyKey && sourceTurnId
+        ? `${params.idempotencyKey}:terminal-receipt:${sourceTurnId}`
+        : params.idempotencyKey,
     ...(params.sourceReplyFinal !== undefined
       ? {
           deliveryMirror: {

@@ -4,6 +4,10 @@ import path from "node:path";
 import { expect, it, vi } from "vitest";
 import { createDeferred } from "../../test/helpers/promise.js";
 import {
+  clearRuntimeConfigSnapshot,
+  setRuntimeConfigSnapshot,
+} from "../config/runtime-snapshot.js";
+import {
   loadSessionEntry,
   replaceSessionEntry,
   patchSessionEntryCore,
@@ -24,12 +28,109 @@ import { cancelGatewayWorkerSessionWork } from "./server-worker-placement-cancel
 import { createGatewayWorkerPlacementReclaimBarriers } from "./server-worker-placement-reclaim.js";
 import { admitWorkerStopChat } from "./server-worker-placement.test-harness.js";
 import * as lifecycleState from "./session-lifecycle-state.js";
+import { resolveGatewaySessionStoreTargetInWorker } from "./session-utils-store-worker.js";
+import { resolveCanonicalSessionEntryFromStoreKeys } from "./session-utils-store.js";
 import { closeSessionSqliteDatabasesForTest } from "./session-utils.test-support.js";
-const routing = vi.hoisted(() => ({ load: vi.fn() }));
-vi.mock("./session-utils.js", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("./session-utils.js")>()),
-  loadSessionEntry: routing.load,
+const routing = vi.hoisted(() => ({
+  load: vi.fn<
+    typeof import("./session-utils-store-worker.js").loadGatewaySessionEntryReadOnlyInWorker
+  >(),
 }));
+vi.mock("./session-utils-store-worker.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./session-utils-store-worker.js")>()),
+  loadGatewaySessionEntryReadOnlyInWorker: routing.load,
+}));
+
+it("preserves admitted work when cancellation authority is revoked before the effect", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "worker-stop-revoked-"));
+  const cfg = {};
+  setRuntimeConfigSnapshot(cfg);
+  const sessionKey = "agent:main:revoked-worker-stop";
+  const storePath = path.join(root, "sessions.json");
+  const target = { storePath, sessionKey };
+  const sessionId = "revoked-worker-stop-session";
+  const runId = "revoked-worker-stop-run";
+  const entry = { sessionId, updatedAt: Date.now() };
+  const context = {
+    dedupe: new Map(),
+    chatRunState: createChatRunState(),
+    chatAbortControllers: new Map(),
+    chatQueuedTurns: new Map(),
+    agentRunSeq: new Map(),
+    getRuntimeConfig: () => cfg,
+    removeChatRun: vi.fn(),
+    broadcast: vi.fn(),
+    nodeSendToSession: vi.fn(),
+    cancelRunBoundApprovals: vi.fn(),
+  } as unknown as import("./server-methods/types.js").GatewayRequestContext;
+  const { loadGatewaySessionEntryReadOnlyInWorker } = await vi.importActual<
+    typeof import("./session-utils-store-worker.js")
+  >("./session-utils-store-worker.js");
+  routing.load.mockImplementation((params) =>
+    loadGatewaySessionEntryReadOnlyInWorker({
+      ...params,
+      cfg: { ...params.cfg, session: { ...params.cfg.session, store: storePath } },
+    }),
+  );
+  let admitted: Awaited<ReturnType<typeof admitChatSend>> | undefined;
+  try {
+    await replaceSessionEntry(target, entry);
+    admitted = await (
+      await admitWorkerStopChat({
+        context,
+        storePath,
+        sessionKey,
+        sessionId,
+        agentId: "main",
+        entry,
+        runId,
+      })
+    ).promise;
+    expect(admitted.ok).toBe(true);
+    if (!admitted.ok) {
+      throw new Error("worker Stop admission missing");
+    }
+    const owned = admitted.value;
+    if (!owned.activeRunAbort.entry) {
+      throw new Error("worker Stop source missing");
+    }
+
+    expect(owned.activeRunAbort.markExecutionStarted()).toBe(true);
+    owned.activeRunAbort.controller.signal.addEventListener(
+      "abort",
+      () => {
+        owned.cleanupAdmittedRun();
+      },
+      { once: true },
+    );
+    const revoked = new Error("worker Stop authority revoked");
+    let current = true;
+    const failure = await cancelGatewayWorkerSessionWork(context, {
+      sessionId,
+      sessionKeys: [sessionKey],
+      agentId: "main",
+      assertCurrent: () => {
+        if (!current) {
+          throw revoked;
+        }
+        queueMicrotask(() => {
+          current = false;
+        });
+      },
+    }).catch((error: unknown) => error);
+    expect(owned.activeRunAbort.controller.signal.aborted).toBe(false);
+    expect(failure).toBe(revoked);
+  } finally {
+    if (admitted?.ok) {
+      admitted.value.cleanupAdmittedRun();
+      clearAgentRunContext(runId, admitted.value.lifecycleGeneration);
+    }
+    await closeSessionSqliteDatabasesForTest();
+    clearRuntimeConfigSnapshot();
+    routing.load.mockReset();
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
 
 it.each(["success", "failed-write", "setup-failed-write"] as const)(
   "Stop preserves canonical terminal ownership through %s",
@@ -39,9 +140,11 @@ it.each(["success", "failed-write", "setup-failed-write"] as const)(
       outcome === "success"
         ? undefined
         : vi
-            .spyOn(lifecycleState, "persistGatewaySessionLifecycleEvent")
-            .mockImplementation(() => terminalWrite.promise);
+            .spyOn(lifecycleState, "prepareGatewaySessionLifecycleEvent")
+            .mockReturnValue(() => terminalWrite.promise);
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "worker-stop-terminal-"));
+    const cfg = {};
+    setRuntimeConfigSnapshot(cfg);
     const target = {
       storePath: path.join(root, "sessions.json"),
       sessionKey: "agent:main:terminal-stop",
@@ -78,20 +181,22 @@ it.each(["success", "failed-write", "setup-failed-write"] as const)(
       chatAbortControllers: new Map(),
       chatQueuedTurns: new Map(),
       agentRunSeq: new Map(),
-      getRuntimeConfig: () => ({}),
+      getRuntimeConfig: () => cfg,
       removeChatRun: vi.fn(),
       broadcast: vi.fn(),
       nodeSendToSession: vi.fn(),
       cancelRunBoundApprovals: vi.fn(),
       logGateway: log,
     } as unknown as import("./server-methods/types.js").GatewayRequestContext;
-    routing.load.mockImplementation(() => ({
-      ...target,
-      agentId: "main",
-      canonicalKey: target.sessionKey,
-      cfg: {},
-      entry: loadSessionEntry(target),
-    }));
+    const { loadGatewaySessionEntryReadOnlyInWorker } = await vi.importActual<
+      typeof import("./session-utils-store-worker.js")
+    >("./session-utils-store-worker.js");
+    routing.load.mockImplementation((params) =>
+      loadGatewaySessionEntryReadOnlyInWorker({
+        ...params,
+        cfg: { ...params.cfg, session: { ...params.cfg.session, store: target.storePath } },
+      }),
+    );
     let subscriptions: ReturnType<typeof startGatewayEventSubscriptions> | undefined;
     let heldWriter: Promise<unknown> | undefined;
     let reclaim: Promise<unknown> | undefined;
@@ -117,16 +222,18 @@ it.each(["success", "failed-write", "setup-failed-write"] as const)(
         });
       }
     });
-    const admit = (id: string) =>
-      admitWorkerStopChat({
-        context,
-        storePath: target.storePath,
-        sessionKey: target.sessionKey,
-        sessionId,
-        agentId: "main",
-        entry,
-        runId: id,
-      }).promise;
+    const admit = async (id: string) =>
+      (
+        await admitWorkerStopChat({
+          context,
+          storePath: target.storePath,
+          sessionKey: target.sessionKey,
+          sessionId,
+          agentId: "main",
+          entry,
+          runId: id,
+        })
+      ).promise;
     try {
       await replaceSessionEntry(target, entry);
       subscriptions = startGatewayEventSubscriptions({
@@ -157,7 +264,6 @@ it.each(["success", "failed-write", "setup-failed-write"] as const)(
       }
       await replaceSessionEntry(target, {
         ...entry,
-        status: "running",
         lifecycleRunId: runId,
         startedAt: Date.now(),
       });
@@ -171,34 +277,39 @@ it.each(["success", "failed-write", "setup-failed-write"] as const)(
         },
         { once: true },
       );
-      heldWriter = patchSessionEntryCore(target, async () => {
-        writerEntered.resolve();
-        await releaseWriter.promise;
-        return null;
-      });
-      await writerEntered.promise;
-      const sessionTarget = {
-        storePath: target.storePath,
-        canonicalKey: target.sessionKey,
-        storeKeys: [target.sessionKey],
-        agentId: "main",
-        store: { [target.sessionKey]: entry },
-      };
       const barriers = createGatewayWorkerPlacementReclaimBarriers({
-        placements: { get: () => placement as never, waitForTurnClaimRelease: async () => {} },
-        loadSessionRuntime: async () =>
-          ({
-            managedWorktrees: {
-              findLiveByOwner: () => ({
-                id: "terminal-worktree",
-                ownerId: target.sessionKey,
-                path: root,
-              }),
-            },
-            resolveGatewaySessionStoreTargetWithStore: () => sessionTarget,
-            resolveCanonicalSessionEntryFromStoreKeys: () => entry,
-          }) as never,
-        cancelSessionWork: (request) => cancelGatewayWorkerSessionWork(context, request),
+        placements: {
+          get: () => placement as never,
+          getAsync: async () => placement as never,
+          waitForTurnClaimRelease: async () => {},
+        },
+        loadSessionRuntime: async () => ({
+          managedWorktrees: {
+            findLiveByOwner: async () => ({
+              id: "terminal-worktree",
+              ownerId: target.sessionKey,
+              path: root,
+            }),
+          },
+          resolveGatewaySessionStoreTargetInWorker: (params) =>
+            resolveGatewaySessionStoreTargetInWorker({
+              ...params,
+              cfg: {
+                ...params.cfg,
+                session: { ...params.cfg.session, store: target.storePath },
+              },
+            }),
+          resolveCanonicalSessionEntryFromStoreKeys,
+        }),
+        cancelSessionWork: async (request) => {
+          heldWriter = patchSessionEntryCore(target, async () => {
+            writerEntered.resolve();
+            await releaseWriter.promise;
+            return null;
+          });
+          await writerEntered.promise;
+          await cancelGatewayWorkerSessionWork(context, request);
+        },
         revokeSessionAuthority: vi.fn(),
       });
       reclaim = barriers.runReclaimBarrier({
@@ -221,7 +332,7 @@ it.each(["success", "failed-write", "setup-failed-write"] as const)(
       expect(context.chatAbortControllers.has(runId)).toBe(true);
       expect(owned.activeRunAbort.entry?.projectSessionTerminalPersistence).toBeInstanceOf(Promise);
       expect(reclaimEffectStarted).toBe(false);
-      expect(loadSessionEntry(target)?.status).toBe("running");
+      expect(loadSessionEntry(target)?.status).toBeUndefined();
       const late = await admit("during-terminal-write");
       expect(late.ok).toBe(false);
       expect(
@@ -251,7 +362,7 @@ it.each(["success", "failed-write", "setup-failed-write"] as const)(
         await heldWriter;
         await rejected;
         expect(reclaimEffectStarted).toBe(false);
-        expect(loadSessionEntry(target)?.status).toBe("running");
+        expect(loadSessionEntry(target)?.status).toBeUndefined();
         return;
       }
       releaseWriter.resolve();
@@ -286,6 +397,7 @@ it.each(["success", "failed-write", "setup-failed-write"] as const)(
       subscriptions?.transcriptUnsub();
       subscriptions?.lifecycleUnsub();
       await closeSessionSqliteDatabasesForTest();
+      clearRuntimeConfigSnapshot();
       persistenceSpy?.mockRestore();
       routing.load.mockReset();
       await fs.rm(root, { recursive: true, force: true });

@@ -2,6 +2,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { afterEach, beforeEach, expect, it, vi, type MockInstance } from "vitest";
 import { useAutoCleanupTempDirTracker } from "../../../test/helpers/temp-dir.js";
+import * as doctorMaintenance from "../../commands/doctor-maintenance.js";
 import { GatewayServiceStopUnsafeError } from "../../daemon/service-inspection-error.js";
 import {
   readDeferredPluginMigrations,
@@ -10,18 +11,23 @@ import {
 import { GATEWAY_SERVICE_STOP_TIMEOUT_MS } from "../../infra/gateway-shutdown-budget.js";
 import * as ports from "../../infra/ports-inspect.js";
 import * as updateCheck from "../../infra/update-check.js";
+import { DoctorMaintenanceRefusalError } from "../../infra/update-doctor-result.js";
+import { prepareUpdateFailureReport } from "../../infra/update-failure-report-prepare.js";
 import {
+  adoptUpdateRun,
   createUpdateRun,
   finishUpdateRun,
   getUpdateRun,
   listUpdateRuns,
 } from "../../infra/update-run-ledger.js";
-import { defaultRuntime } from "../../runtime.js";
+import { renderUpdateRunReport } from "../../infra/update-run-report.js";
+import { defaultRuntime, ExitError } from "../../runtime.js";
 import { closeOpenClawStateDatabaseForTest } from "../../state/openclaw-state-db.js";
 import * as utils from "../../utils.js";
 import * as restartHealth from "../daemon-cli/restart-health.js";
 import * as shared from "./shared.js";
 import { verifyUpdateFailureRecovery } from "./update-command-failure-recovery.js";
+import { updateFinalizeCommand } from "./update-command-finalize.js";
 import * as freshDoctor from "./update-command-fresh-doctor.js";
 import { validConfigSnapshot } from "./update-command-lifecycle.test-support.js";
 import * as plugins from "./update-command-plugins.js";
@@ -223,45 +229,113 @@ afterEach(() => {
   vi.unstubAllEnvs();
 });
 
-it("restores a stopped service and defers non-serving contention", async () => {
-  const old = createUpdateRun({ trigger: "cli" });
-  const history = finishUpdateRun(old.runId, { status: "failed", reason: "abandoned" });
-  await updateRepairCommand({ json: true, yes: true, deferCompletionCache: true });
-  expect(native.events).toEqual([
-    "running-holder",
-    "stop-verified",
-    "non-serving-holder",
-    "non-serving-holder",
-    "restart",
-    "restart-verified",
-  ]);
-  expect(native.elapsedMs).toBe(GATEWAY_SERVICE_STOP_TIMEOUT_MS);
-  expect(defaultRuntime.writeJson).toHaveBeenCalledWith(
-    expect.objectContaining({
-      status: "warning",
-      postUpdate: {
-        doctor: {
+it.each([true, false])(
+  "restores a stopped service and reports pending repair (json=%s)",
+  async (json) => {
+    vi.stubEnv("OPENCLAW_PROFILE", "repair-test");
+    const nextAction =
+      "Stop the Gateway through its service owner (`openclaw --profile repair-test gateway stop --force` for the managed service), stop other OpenClaw processes using this state, then rerun `openclaw --profile repair-test update repair`.";
+    const old = createUpdateRun({ trigger: "cli" });
+    const history = finishUpdateRun(old.runId, { status: "failed", reason: "abandoned" });
+    await expect(
+      updateRepairCommand({ json, yes: true, deferCompletionCache: true }),
+    ).rejects.toEqual(new ExitError(2));
+    expect(native.events).toEqual([
+      "running-holder",
+      "stop-verified",
+      "non-serving-holder",
+      "non-serving-holder",
+      "restart",
+      "restart-verified",
+    ]);
+    expect(native.elapsedMs).toBe(GATEWAY_SERVICE_STOP_TIMEOUT_MS);
+    if (json) {
+      expect(defaultRuntime.writeJson).toHaveBeenCalledWith(
+        expect.objectContaining({
           status: "warning",
-          warnings: [expect.stringContaining("openclaw update repair")],
-        },
-      },
-    }),
-  );
-  const run = listUpdateRuns()[0]!;
-  expect(run.status).toBe("succeeded");
-  expect(run.steps).toContainEqual(
-    expect.objectContaining({ step: "warning:finalize:doctor:0", status: "completed" }),
-  );
-  expect(run.steps.some((step) => step.status === "failed")).toBe(false);
-  expect(getUpdateRun(old.runId)).toEqual(history);
-  expect(readDeferredPluginMigrations()).toEqual([pending]);
-  expect(freshDoctor.runUpdateFinalizationDoctorInFreshProcess).not.toHaveBeenCalled();
-  expect(plugins.updatePluginsAfterCoreUpdate).not.toHaveBeenCalled();
-});
+          nextAction,
+          postUpdate: {
+            doctor: {
+              status: "warning",
+              warnings: [expect.stringContaining("update repair")],
+            },
+          },
+        }),
+      );
+    } else {
+      expect(defaultRuntime.log).toHaveBeenCalledWith(
+        expect.stringContaining(`Doctor maintenance remains pending. ${nextAction}`),
+      );
+    }
+    const run = listUpdateRuns()[0]!;
+    expect(run).toMatchObject({
+      status: "skipped",
+      reason: "doctor-maintenance-pending",
+      origin: { nextAction },
+    });
+    const report = renderUpdateRunReport(run);
+    expect(report.headline).toBe(
+      "ℹ️ OpenClaw repair pending: Doctor maintenance remains unfinished.",
+    );
+    expect(report.markdown).toContain(nextAction);
+    expect(report.markdown.indexOf(nextAction)).toBeLessThan(report.markdown.indexOf("Details:"));
+    expect(run.steps).toContainEqual(
+      expect.objectContaining({ step: "warning:finalize:doctor:0", status: "completed" }),
+    );
+    expect(run.steps.some((step) => step.status === "failed")).toBe(false);
+    expect(getUpdateRun(old.runId)).toEqual(history);
+    expect(readDeferredPluginMigrations()).toEqual([pending]);
+    expect(freshDoctor.runUpdateFinalizationDoctorInFreshProcess).not.toHaveBeenCalled();
+    expect(plugins.updatePluginsAfterCoreUpdate).not.toHaveBeenCalled();
+  },
+);
 
-it.each(["stop", "doctor", "headless", "source"] as const)(
-  "preserves the repair failure and recovery policy at %s",
-  async (stage) => {
+it.each(["coordinator-contention", "admission-unavailable"] as const)(
+  "keeps deferred finalization successful for an inherited update driver (%s)",
+  async (reason) => {
+    const run = createUpdateRun({ trigger: "cli" });
+    adoptUpdateRun(run.runId);
+    vi.stubEnv("OPENCLAW_UPDATE_RUN_ID", run.runId);
+    vi.mocked(freshDoctor.runUpdateFinalizationDoctorInFreshProcess).mockRejectedValueOnce(
+      new DoctorMaintenanceRefusalError("Synthetic maintenance contention", {
+        kind: "deferred",
+        reason,
+      }),
+    );
+
+    await expect(
+      updateFinalizeCommand({ json: true, yes: true, deferCompletionCache: true }),
+    ).resolves.toBeUndefined();
+
+    expect(defaultRuntime.writeJson).toHaveBeenCalledWith(
+      expect.objectContaining({
+        status: "warning",
+        nextAction: expect.stringContaining("openclaw update repair"),
+        postUpdate: { doctor: { status: "warning", warnings: expect.any(Array) } },
+      }),
+    );
+    expect(verifyUpdateFailureRecovery).not.toHaveBeenCalled();
+    expect(getUpdateRun(run.runId)?.verification.rollbackOutcome).toBeUndefined();
+    expect(getUpdateRun(run.runId)?.status).toBe("running");
+    expect(readDeferredPluginMigrations()).toEqual([pending]);
+    expect(plugins.updatePluginsAfterCoreUpdate).not.toHaveBeenCalled();
+  },
+);
+
+it.each([
+  ["stop", false],
+  ["doctor", false],
+  ["headless", false],
+  ["source", false],
+  ["source", true],
+] as const)(
+  "preserves the repair failure and recovery policy at %s (inherited=%s)",
+  async (stage, inherited) => {
+    if (inherited) {
+      const run = createUpdateRun({ trigger: "cli" });
+      adoptUpdateRun(run.runId);
+      vi.stubEnv("OPENCLAW_UPDATE_RUN_ID", run.runId);
+    }
     const failure =
       stage === "stop"
         ? new GatewayServiceStopUnsafeError("An admitted migration write is incomplete.")
@@ -315,8 +389,29 @@ it.each(["stop", "doctor", "headless", "source"] as const)(
       await operation.toBe(failure);
     }
     const run = listUpdateRuns()[0]!;
-    expect(run.status).toBe("failed");
+    expect(run.status).toBe(inherited ? "running" : "failed");
+    if (!inherited && stage !== "stop") {
+      expect(run.reason).toBe("repair-failed");
+    }
     if (stage === "source") {
+      const reason = inherited ? "update-failed" : "repair-failed";
+      expect(verifyUpdateFailureRecovery).toHaveBeenLastCalledWith(
+        expect.objectContaining({ result: expect.objectContaining({ reason }) }),
+      );
+      if (!inherited) {
+        expect(run.reason).toBe(reason);
+        expect(renderUpdateRunReport(run).headline).toBe(
+          "⚠️ OpenClaw repair failed: repair-failed.",
+        );
+        expect(renderUpdateRunReport(run).markdown).toContain("diagnose this repair failure");
+        const report = await prepareUpdateFailureReport({
+          attemptId: run.runId,
+          recordedRun: run,
+          result: { status: "error", mode: "unknown", steps: [], durationMs: 1 },
+        });
+        expect(report.body).toContain("Reason code: repair-failed");
+        expect(report.body).not.toContain("Reason code: update-failed");
+      }
       expect(native.inspecting).toBe(false);
       expect(freshDoctor.runUpdateFinalizationDoctorInFreshProcess).not.toHaveBeenCalled();
       expect(inspect).toHaveBeenCalledExactlyOnceWith(19483, expect.anything());
@@ -344,5 +439,54 @@ it.each(["stop", "doctor", "headless", "source"] as const)(
         expect(run.verification.readyz).not.toBe(true);
       }
     }
+  },
+);
+
+it.each([false, true])(
+  "parks the managed Gateway before repairing source artifacts (stop refusal=%s)",
+  async (failStop) => {
+    // Keep wall-clock deadlines aligned with the controlled monotonic budget.
+    const startedAt = Date.now();
+    vi.spyOn(Date, "now").mockImplementation(() => startedAt + native.elapsedMs);
+    native.contend = false;
+    native.failStop = failStop;
+    const maintenance = vi.spyOn(doctorMaintenance, "beginDoctorMaintenance");
+    let runtimeStartedAt = 0;
+    let runtimeTimeoutMs = 0;
+    vi.mocked(updateCheck.resolveUpdateInstallKind).mockResolvedValue("git");
+    const afterPublication = new Error("Synthetic Doctor failure after runtime publication");
+    vi.spyOn(sourceRuntime, "completeSourceUpdateRuntime").mockImplementationOnce(
+      async ({ beforePublication, timeoutMs }) => {
+        runtimeStartedAt = Date.now();
+        runtimeTimeoutMs = timeoutMs;
+        await beforePublication?.();
+        if (!native.stopped) {
+          throw new Error("Runtime artifacts require an offline Gateway");
+        }
+        native.events.push("publish");
+        return { changed: true };
+      },
+    );
+    vi.mocked(freshDoctor.runUpdateFinalizationDoctorInFreshProcess).mockRejectedValueOnce(
+      afterPublication,
+    );
+
+    await expect(
+      updateRepairCommand({ json: true, yes: true, deferCompletionCache: true, timeout: "3600" }),
+    ).rejects.toThrow(
+      failStop ? "An admitted migration write is incomplete." : afterPublication.message,
+    );
+    expect(native.events).toEqual(
+      failStop
+        ? ["running-holder"]
+        : ["running-holder", "stop-verified", "publish", "restart", "restart-verified"],
+    );
+    expect(freshDoctor.runUpdateFinalizationDoctorInFreshProcess).toHaveBeenCalledTimes(
+      failStop ? 0 : 1,
+    );
+    expect(maintenance).toHaveBeenCalledTimes(1);
+    const inspectionDeadline = maintenance.mock.calls[0]?.[0].serviceInspectionDeadlineAtMs;
+    expect(inspectionDeadline).toBeGreaterThan(runtimeStartedAt);
+    expect(inspectionDeadline).toBeLessThanOrEqual(runtimeStartedAt + runtimeTimeoutMs);
   },
 );

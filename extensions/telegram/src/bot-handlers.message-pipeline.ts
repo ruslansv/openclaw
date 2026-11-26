@@ -49,6 +49,18 @@ import {
 } from "./prompt-media-path.js";
 
 const HOUR_MS = 60 * 60_000;
+// Attachment hydration plus reply-chain hydration must fit before ingress adoption stalls.
+const TELEGRAM_MEDIA_BATCH_BUDGET_MS = 2 * 60_000;
+
+function createMediaBatchBudget(): AbortSignal {
+  const timer = new AbortController();
+  // The unref'd timer cannot keep shutdown alive when a batch completes early.
+  setTimeout(
+    () => timer.abort(new Error("Telegram media batch budget expired")),
+    TELEGRAM_MEDIA_BATCH_BUDGET_MS,
+  ).unref?.();
+  return timer.signal;
+}
 
 function resolveRetainedTelegramMedia(params: {
   media?: TelegramResolvedMedia;
@@ -116,6 +128,7 @@ export function createTelegramMessagePipeline({
     return {
       ...mediaRuntimeOptions,
       abortSignal: abortSignals.length > 1 ? AbortSignal.any(abortSignals) : abortSignals[0],
+      budget: createMediaBatchBudget(),
     };
   };
   const sessionRuntime = createTelegramMessageSessionRuntime({
@@ -160,10 +173,6 @@ export function createTelegramMessagePipeline({
   ) => {
     await commitTelegramMessageDispatchReplay({ guard: replayGuard, claims, ...options });
   };
-  const buildFailedProcessingResult = (error: unknown): TelegramMessageProcessingResult => ({
-    kind: "failed-retryable",
-    error,
-  });
   const settleSpooledReplayParticipants = (
     participants: readonly TelegramSpooledReplayDeferredParticipant[],
     result: TelegramMessageProcessingResult,
@@ -176,12 +185,15 @@ export function createTelegramMessagePipeline({
     participants: readonly TelegramSpooledReplayDeferredParticipant[],
   ) => {
     const holds: TelegramSpooledReplaySettlementHold[] = [];
+    const releaseHolds: TelegramSpooledReplaySettlementHold["release"] = (mode) => {
+      for (const hold of holds) {
+        hold.release(mode);
+      }
+    };
     for (const participant of new Set(participants)) {
       const hold = participant.beginSettlementHold();
       if (!hold) {
-        for (const acquired of holds) {
-          acquired.release("replay-pending");
-        }
+        releaseHolds("replay-pending");
         const reason = participant.abortSignal.reason;
         throw reason instanceof Error
           ? reason
@@ -191,18 +203,8 @@ export function createTelegramMessagePipeline({
       }
       holds.push(hold);
     }
-    return (mode: Parameters<TelegramSpooledReplaySettlementHold["release"]>[0]) => {
-      for (const hold of holds) {
-        hold.release(mode);
-      }
-    };
+    return releaseHolds;
   };
-  const createSpooledReplayParticipantForBufferedWork = (key: string) =>
-    createTelegramSpooledReplayDeferredParticipant(key) ?? undefined;
-  const spooledReplayOptions = (
-    participants: readonly TelegramSpooledReplayDeferredParticipant[],
-  ): Pick<TelegramMessageContextOptions, "spooledReplay"> =>
-    participants.length > 0 ? { spooledReplay: true } : {};
   const claimMessageDispatchDedupe = async (
     msg: Message,
     botUserId: number,
@@ -535,10 +537,8 @@ export function createTelegramMessagePipeline({
           spooledReplayAbortSignal: params.spooledReplayAbortSignal,
           spooledReplayParticipant: processingParticipant,
           finalizeSpooledReplayResult,
-          completeSpooledReplayAfterIrrevocableAdoption: async () => {
-            const completed = { kind: "completed" } satisfies TelegramMessageProcessingResult;
-            return await finalizeSpooledReplayResult(completed);
-          },
+          completeSpooledReplayAfterIrrevocableAdoption: async () =>
+            await finalizeSpooledReplayResult({ kind: "completed" }),
         },
         options: params.options,
         replyMedia,
@@ -556,7 +556,7 @@ export function createTelegramMessagePipeline({
       return result;
     } catch (err) {
       if (spooledReplay) {
-        return await finalizeSpooledReplayResult(buildFailedProcessingResult(err));
+        return await finalizeSpooledReplayResult({ kind: "failed-retryable", error: err });
       }
       if (!dispatchDedupeCommitted) {
         releaseDispatchDedupeClaims(params.dispatchDedupeClaims ?? [], err);
@@ -569,10 +569,7 @@ export function createTelegramMessagePipeline({
     resolveMediaRuntime,
     mergeDispatchDedupeClaims,
     releaseDispatchDedupeClaims,
-    buildFailedProcessingResult,
     settleSpooledReplayParticipants,
-    createSpooledReplayParticipantForBufferedWork,
-    spooledReplayOptions,
     claimMessageDispatchDedupe,
     resolveTelegramSessionState,
     resolvePromptContextAmbientWatermark,
@@ -584,3 +581,4 @@ export function createTelegramMessagePipeline({
 }
 
 export type TelegramMessagePipeline = ReturnType<typeof createTelegramMessagePipeline>;
+export type TelegramMediaRuntime = ReturnType<TelegramMessagePipeline["resolveMediaRuntime"]>;

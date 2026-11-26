@@ -3,11 +3,18 @@ import { setImmediate as nextTurn } from "node:timers/promises";
 import { toStringifiedError } from "@openclaw/normalization-core/error-coercion";
 import { captureRuntimeConfig } from "../config/runtime-source-projection.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
+import { inspectDatabasePathIdentitySync } from "../infra/sqlite-worker-identity.js";
 import { runAbortableTimeout } from "../node-host/with-timeout.js";
 import { getPluginMetadataSnapshotCache } from "../plugins/plugin-cache.js";
 import { settlePluginNativeAdmissions } from "../plugins/plugin-native-admission-state.js";
 import { createDeferredCore } from "../shared/deferred.js";
+import { readAgentDatabaseAdmissionRefusal } from "../state/agent-database-admission.js";
+import { prepareOpenClawAgentDatabaseExecution } from "../state/openclaw-agent-execution.js";
 import { runTasksWithConcurrency } from "../utils/run-with-concurrency.js";
+import {
+  resolveAuthProfileDatabaseOwnerId,
+  resolveAuthProfileDatabasePath,
+} from "./auth-profiles/sqlite.js";
 import { collectConfiguredAgentHarnessRuntimes } from "./harness-runtimes.js";
 import {
   createFullModelCatalogAccess,
@@ -18,18 +25,18 @@ import type {
   PreparedModelRuntimeCatalogFacts,
   PreparedModelRuntimeCatalogSource,
 } from "./prepared-model-runtime.catalog-contract.js";
+import { prepareConfiguredModelFacts } from "./prepared-model-runtime.configured-facts.js";
 import {
   assertPreparedModelRuntimeInputCurrent,
   assertPreparedModelRuntimeCandidatesCurrent,
   PreparedModelRuntimePublicationSupersededError,
 } from "./prepared-model-runtime.errors.js";
 import {
-  fingerprintPreparedRuntimeFacts,
-  prepareConfiguredModelFacts,
   prepareConfiguredRuntimeFactsBatch,
   prepareWorkspaceBuildGroup,
   type PreparedConfiguredModelRegistries,
 } from "./prepared-model-runtime.facts.js";
+import { fingerprintPreparedRuntimeFacts } from "./prepared-model-runtime.fingerprint.js";
 import {
   createPreparedModelRuntimeSnapshot,
   prepareFullCatalogFacts,
@@ -99,6 +106,7 @@ async function buildSnapshotBatch(
   onStage?: (stage: string) => void,
   onPrepared?: (input: PreparedModelRuntimeInput, result: PreparedModelRuntimeBuildResult) => void,
   signal?: AbortSignal,
+  providerDiscoveryTimeoutMs?: number,
 ): Promise<PreparedModelRuntimeBuildResult[]> {
   const configs = new Map<
     OpenClawConfig,
@@ -135,6 +143,7 @@ async function buildSnapshotBatch(
   ) => {
     const catalogAccess = await createFullModelCatalogAccess(
       {
+        catalogOwner: candidate.catalogOwner,
         agentFacts,
         nativeConfigFingerprint: candidate.nativeConfigFingerprint,
         catalogFacts,
@@ -235,7 +244,34 @@ async function buildSnapshotBatch(
       // Already-resolved promises do not let timers or Gateway I/O run.
       await nextTurn();
       for (const candidate of groupCandidates) {
-        assertBuildCurrent(candidate.input);
+        const { input, inventoryOwner } = candidate;
+        assertBuildCurrent(input);
+        if (
+          inventoryOwner?.provenance !== "configured" ||
+          input.readOnly ||
+          (!inventoryOwner.catalogInventory &&
+            !inventoryOwner.catalogAttempt &&
+            input.config.gateway?.controlUi?.enabled === false)
+        ) {
+          continue;
+        }
+        const agentId = input.agentId ?? resolveAuthProfileDatabaseOwnerId(input.agentDir);
+        const env = input.env ?? process.env;
+        const path = resolveAuthProfileDatabasePath(input.agentDir);
+        if (
+          !readAgentDatabaseAdmissionRefusal(agentId, { env }) &&
+          inspectDatabasePathIdentitySync(path)?.key.startsWith("path:")
+        ) {
+          // First-birth initialization can publish auth facts. Finish it before
+          // this owner captures credentials, and leave existing stores to their
+          // own admission and recovery paths.
+          await prepareOpenClawAgentDatabaseExecution(
+            { agentId, path, env },
+            () => assertBuildCurrent(input),
+            signal,
+          );
+          assertBuildCurrent(input);
+        }
       }
       const prepareInboundPluginRegistry = groupCandidates.some(
         (candidate) => candidate.prepareInboundPluginRegistry,
@@ -344,6 +380,8 @@ async function buildSnapshotBatch(
               agentFacts,
               pluginGeneration,
               catalogMode,
+              true,
+              { providerDiscoveryTimeoutMs },
             );
             assertPreparedModelRuntimeInputCurrent(input, candidate.isBuildCurrent);
             catalogSources.set(input, catalogSource);
@@ -470,6 +508,7 @@ export function startSerializedSnapshotBuildBatch(
     onPrepared: (input: PreparedModelRuntimeInput, result: PreparedModelRuntimeBuildResult) => void;
   },
   acquisitionSignal?: AbortSignal,
+  providerDiscoveryTimeoutMs?: number,
 ): {
   pending: Promise<PreparedModelRuntimeBuildResult[]>;
   completion: Promise<void>;
@@ -535,6 +574,7 @@ export function startSerializedSnapshotBuildBatch(
           }
         : undefined,
       signal,
+      providerDiscoveryTimeoutMs,
     );
   })();
   let abandoned = false;
